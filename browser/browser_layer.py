@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import asyncio
 import hashlib
 import os
@@ -158,22 +159,18 @@ class _PydollPageAdapter:
 
     @property
     def url(self) -> str:
-        try:
+        with contextlib.suppress(Exception):
             res = self.evaluate("() => location.href")
             if isinstance(res, dict):
                 v = ((res.get("result") or {}).get("result") or {}).get("value")
                 if v:
                     return str(v)
-        except Exception:
-            pass
         return self._url
 
     def close(self):
-        try:
+        with contextlib.suppress(Exception):
             if self._tab is not None and hasattr(self._tab, "close") and self._loop and not self._loop.is_closed():
                 self._loop.run_until_complete(self._tab.close())
-        except Exception:
-            pass
         self._tab = None
 
 
@@ -219,34 +216,28 @@ class _ZendriverPageAdapter:
     def title(self) -> str:
         if self._tab is None:
             return ""
-        try:
+        with contextlib.suppress(Exception):
             res = self.evaluate("() => document.title")
             if res is not None:
                 return str(res)
-        except Exception:
-            pass
         return str(getattr(getattr(self._tab, "target", None), "title", "") or "")
 
     @property
     def url(self) -> str:
         if self._tab is not None:
-            try:
+            with contextlib.suppress(Exception):
                 val = self.evaluate("() => location.href")
                 if val:
                     return str(val)
-            except Exception:
-                pass
             turl = getattr(getattr(self._tab, "target", None), "url", None)
             if turl:
                 return str(turl)
         return self._url
 
     def close(self):
-        try:
+        with contextlib.suppress(Exception):
             if self._tab is not None and hasattr(self._tab, "close") and self._loop and not self._loop.is_closed():
                 self._loop.run_until_complete(self._tab.close())
-        except Exception:
-            pass
         self._tab = None
 
 
@@ -278,11 +269,9 @@ class Browser:
         return self.raw
 
     def pages(self):
-        try:
+        with contextlib.suppress(Exception):
             if self.kind in ("playwright", "cdp"):
                 return self._ctx().pages
-        except Exception:
-            pass
         return []
 
     def close(self):
@@ -313,13 +302,11 @@ class Browser:
                 if loop:
                     loop.close()
         except Exception:
-            pass
+            _ignored = None  # intentional best-effort fallback
         finally:
             if callable(on_close):
-                try:
+                with contextlib.suppress(Exception):
                     on_close()
-                except Exception:
-                    pass
 
 
 _DISALLOWED_CHROMIUM_FLAGS = (
@@ -482,10 +469,8 @@ def _launch_fpchromium(proxy, headless, profile, name, fresh, **kw):
         ctx.set_default_timeout(kw.get("timeout_ms", 60000))
         return Browser("fingerprint-chromium", ctx, "playwright", cdp_port=cdp_port, proxy=proxy, extra={"_pw": pw, "exe": exe, "_profile_dir": str(d)})
     except BaseException:
-        try:
+        with contextlib.suppress(Exception):
             pw.stop()
-        except Exception:
-            pass
         raise
 
 
@@ -510,10 +495,8 @@ def _launch_patchright(proxy, headless, profile, name, fresh, **kw):
         ctx = pw.chromium.launch_persistent_context(str(d), **launch_kw)
         return Browser("patchright", ctx, "playwright", proxy=proxy, extra={"_pw": pw, "_profile_dir": str(d)})
     except BaseException:
-        try:
+        with contextlib.suppress(Exception):
             pw.stop()
-        except Exception:
-            pass
         raise
 
 

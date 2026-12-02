@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from typing import Any
@@ -207,7 +208,7 @@ def _parse_rsc_flight_stream(stream_text: str) -> list[Any]:
         if rest.startswith("T"):
             comma = rest.find(",")
             if comma > 1:
-                try:
+                with contextlib.suppress(ValueError):
                     tlen = int(rest[1:comma], 16)
                     start_off = pos + colon + 1 + comma + 1
                     chunk = stream_text[start_off : start_off + tlen]
@@ -215,8 +216,6 @@ def _parse_rsc_flight_stream(stream_text: str) -> list[Any]:
                         parsed.append(chunk)
                     pos = max(next_pos, start_off + tlen)
                     continue
-                except ValueError:
-                    pass
         if rest[0] in "{[\"":
             try:
                 parsed.append(json.loads(rest))
@@ -270,11 +269,9 @@ def extract_xhr_json_markdown(payloads: list[dict[str, Any] | str]) -> tuple[str
             if not s:
                 continue
             if s[0] in "{[":
-                try:
+                with contextlib.suppress(Exception):
                     _harvest_strings(json.loads(s), entries, seen=seen)
                     continue
-                except Exception:
-                    pass
             rsc_chunks.append(s)
         elif isinstance(item, dict):
             _harvest_strings(item, entries, seen=seen)

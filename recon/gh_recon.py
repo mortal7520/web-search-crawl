@@ -9,6 +9,7 @@ Channels:
 
 from __future__ import annotations
 
+import contextlib
 import argparse
 import datetime as dt
 import json
@@ -84,12 +85,10 @@ def load_token() -> str | None:
             ]
             gh_cli = shutil.which("gh", path=os.pathsep.join(path_parts))
     if gh_cli and pathlib.Path(gh_cli).is_file():
-        try:
+        with contextlib.suppress(Exception):
             r = subprocess.run([gh_cli, "auth", "token"], capture_output=True, text=True, timeout=5)
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()
-        except Exception:
-            pass
     return None
 
 

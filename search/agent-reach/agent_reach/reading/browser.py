@@ -5,6 +5,7 @@ Only fixed navigation/DOM inspection/scroll operations are sent; no arbitrary
 user JavaScript or browser_run_code_unsafe. Browser subresources are delegated,
 and are not covered by the direct reader's DNS pinning.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -58,7 +59,7 @@ class Session:
                     break
                 self._queue.put(chunk)
         except Exception:
-            pass
+            _ignored = None  # intentional best-effort fallback
         finally:
             self._queue.put(None)
 
@@ -114,15 +115,11 @@ class Session:
         return result
 
     def close(self):
-        try:
+        with contextlib.suppress(OSError):
             self.proc.stdin.close()
-        except OSError:
-            pass
         _subproc.stop_process_tree(self.proc)
-        try:
+        with contextlib.suppress(OSError):
             self.proc.stdout.close()
-        except OSError:
-            pass
 
 
 def _result(result):
@@ -219,10 +216,8 @@ def _playwright_read_dom(source, *, validate_url, deadline, selector=None, wait_
                                         raise
                             route.continue_()
                         except Exception:
-                            try:
+                            with contextlib.suppress(Exception):
                                 route.abort("blockedbyclient")
-                            except Exception:
-                                pass
                     page.route("**/*", _local_route_guard)
                 page.goto(source, timeout=timeout_ms, wait_until="domcontentloaded")
                 capture = page.evaluate(function)

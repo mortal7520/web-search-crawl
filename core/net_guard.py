@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import re
 import socket
@@ -92,10 +93,8 @@ def install_playwright_route_guard(page, *, allow_private: bool = False) -> bool
                     raise NetGuardError("Blocked unsafe subresource URL")
             route.continue_()
         except NetGuardError:
-            try:
+            with contextlib.suppress(Exception):
                 route.abort("blockedbyclient")
-            except Exception:
-                pass
 
     page.route("**/*", _handle)
     return True
@@ -105,10 +104,8 @@ def _parse_obfuscated_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Add
     """Catch integer, hex, octal, Unicode-dot, and inet_aton shorthand IPv4 literals."""
     h = host.strip("[]")
     h_norm = h.translate(str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."}))
-    try:
+    with contextlib.suppress(ValueError):
         return ipaddress.ip_address(h_norm)
-    except ValueError:
-        pass
     parts = [p for p in h_norm.split(".") if p != ""] if h_norm.endswith(".") and h_norm.count(".") <= 4 else h_norm.split(".")
     if not (1 <= len(parts) <= 4):
         return None

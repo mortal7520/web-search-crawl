@@ -8,6 +8,7 @@ Usage:
     agent-reach configure --from-browser chrome --platform xueqiu
 """
 
+import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple, TypedDict
@@ -239,11 +240,9 @@ def extract_all(
     # Try rookiepy first (Rust-based, more stable), fallback to browser_cookie3
     use_rookiepy = False
     if cookie_file is None:
-        try:
+        with contextlib.suppress(ImportError):
             import rookiepy
             use_rookiepy = True
-        except ImportError:
-            pass
     if not use_rookiepy:
         try:
             import browser_cookie3

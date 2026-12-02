@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -19,13 +20,11 @@ from core.env import VENV_DIR, ensure_utf8_stdio  # noqa: E402
 
 def _build_env() -> dict[str, str]:
     env = dict(os.environ)
-    try:
+    with contextlib.suppress(Exception):
         from agent_reach.channels.twitter import twitter_cli_child_env
         from agent_reach.config import Config
 
         env.update(twitter_cli_child_env(Config()))
-    except Exception:
-        pass
     return env
 
 

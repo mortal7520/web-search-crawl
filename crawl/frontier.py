@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import random
 import re
 import sqlite3
@@ -229,10 +230,8 @@ class Frontier:
                 self.db.execute("COMMIT")
                 return True
             except Exception:
-                try:
+                with contextlib.suppress(Exception):
                     self.db.execute("ROLLBACK")
-                except Exception:
-                    pass
                 return False
 
     def done_urls(self) -> set[str]:
@@ -429,10 +428,8 @@ class Frontier:
 
     def close(self) -> None:
         with self._lock:
-            try:
+            with contextlib.suppress(Exception):
                 self.db.close()
-            except Exception:
-                pass
 
 
 class Robots:

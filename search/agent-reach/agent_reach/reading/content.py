@@ -1,5 +1,6 @@
 """Dependency-free HTML extraction. Returned metadata is evidence, not verification."""
 
+import contextlib
 import codecs
 import hashlib
 import json
@@ -65,10 +66,8 @@ def _encoding(label):
              "gbk": "gb18030", "x-gbk": "gb18030"}.get(label, label)
     try:
         name = codecs.lookup(label).name
-        try:
+        with contextlib.suppress(UnicodeError):
             b"x".decode(name)  # Empty bytes bypass Python's non-text check.
-        except UnicodeError:
-            pass  # Multibyte text encodings can reject this incomplete probe.
         return name
     except (LookupError, ValueError, TypeError):
         return None
@@ -266,13 +265,11 @@ def _public_link(value, url):
         return ""
     if len(value) > MAX_LINK_CHARS or len(url) > MAX_LINK_CHARS:
         raise ContentLimitError('link_chars', MAX_LINK_CHARS)
-    try:
+    with contextlib.suppress(ValueError):
         value = urljoin(url, value.strip())
         parsed = urlsplit(value)
         if parsed.scheme.lower() in {"http", "https"} and parsed.hostname and not parsed.username and not parsed.password:
             return value
-    except ValueError:
-        pass
     return ""
 
 

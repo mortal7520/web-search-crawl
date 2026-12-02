@@ -530,10 +530,8 @@ def fetch(url, *, conditional=None, allow_configured_host=False, expected_origin
                             cooldown = int(retry[-1].strip())
                         except ValueError:
                             from email.utils import parsedate_to_datetime
-                            try:
+                            with contextlib.suppress(ValueError, TypeError, OverflowError):
                                 cooldown = (parsedate_to_datetime(retry[-1].strip()) - dt.datetime.now(dt.timezone.utc)).total_seconds()
-                            except (ValueError, TypeError, OverflowError):
-                                pass
                     state_call('cooldown', provider, max(1, min(cooldown, MAX_TTL)))
                     raise Failure('rate_limited', f'HTTP {code}; provider cooldown set', provider=provider)
                 if code >= 400:
@@ -611,7 +609,7 @@ class _ShellEvidence(HTMLParser):
             if tag == 'input' and attrs.get('type', '').lower() == 'password' and self.in_form:
                 self.controls.add('password_form')
             if tag in {'script', 'iframe'}:
-                try:
+                with contextlib.suppress(ValueError):
                     target = urlsplit(attrs.get('src', ''))
                     host = target.hostname or ''
                     if (target.path.startswith('/cdn-cgi/challenge-platform/') or
@@ -619,8 +617,6 @@ class _ShellEvidence(HTMLParser):
                             (host in {'www.google.com', 'www.recaptcha.net', 'www.gstatic.com'} and target.path.startswith('/recaptcha/')) or
                             host == 'hcaptcha.com' or host.endswith('.hcaptcha.com')):
                         self.controls.add('challenge_resource')
-                except ValueError:
-                    pass
         if tag not in {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'}:
             self.stack.append((tag, self.ignored, self.in_form))
             self.ignored = self.ignored or inert
@@ -1587,7 +1583,7 @@ def _search_web_with_fallback(query, *, site=None, after=None, before=None, lang
             return raw, meta
         any_clean_empty = True
         engine_failures['exa'] = {'state': 'empty', 'reason': '0 matching rows'}
-        try:
+        with contextlib.suppress(Exception):
             from . import router as _router_mod
 
             _router_mod.BanditRouter().record_outcome(
@@ -1596,13 +1592,11 @@ def _search_web_with_fallback(query, *, site=None, after=None, before=None, lang
                 usable=False,
                 total_ms=(time.monotonic() - t_exa) * 1000.0,
             )
-        except Exception:
-            pass
     except Failure as exc:
         if exc.state not in fallback_states:
             raise
         engine_failures['exa'] = {'state': exc.state, 'reason': exc.reason}
-        try:
+        with contextlib.suppress(Exception):
             from . import router as _router_mod
 
             _router_mod.BanditRouter().record_outcome(
@@ -1612,8 +1606,6 @@ def _search_web_with_fallback(query, *, site=None, after=None, before=None, lang
                 total_ms=(time.monotonic() - t_exa) * 1000.0,
                 blocked=(exc.state in {'rate_limited', 'blocked', 'cooldown'}),
             )
-        except Exception:
-            pass
 
     # Stage 1b: Headless X/Twitter fast-path (avoids slow unindexed web race on x.com / twitter.com).
     tried_headless_cli: set[str] = set()
@@ -2006,7 +1998,7 @@ def _search(platform, query, *, site=None, after=None, before=None, language=Non
                     if cache_info:
                         result.update(cache_info)
                 record_operation('search', meta.get('provider') or provider, 'read_ok', started)
-                try:
+                with contextlib.suppress(Exception):
                     from . import router as _router_mod
 
                     _router_mod.BanditRouter().record_outcome(
@@ -2017,8 +2009,6 @@ def _search(platform, query, *, site=None, after=None, before=None, language=Non
                         returned=len(rows),
                         cache_hit=1 if result.get('cache_hit') else 0,
                     )
-                except Exception:
-                    pass
                 return result
         except Failure as exc:
             record_operation('search', provider, exc.state, started)

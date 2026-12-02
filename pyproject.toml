@@ -1,0 +1,115 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "web-search-crawl"
+version = "2.0.0"
+description = "Windows-native 5-layer AI web search, crawl, anti-detect browser, and local research stack with Go thin CLI, Rust compute wheels, Vulkan GPU sidecar, and Streamable HTTP MCP 2025-11-25."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "mortal7520" }]
+keywords = [
+    "mcp",
+    "ai-agents",
+    "web-scraping",
+    "crawler",
+    "rag",
+    "warc",
+    "windows",
+    "sqlite-vec",
+    "usearch",
+    "vulkan",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+    "Topic :: Software Development :: Libraries",
+]
+
+# Permissive-only core runtime dependencies (enforced by scripts/license_audit.py --strict)
+dependencies = [
+    "orjson>=3.10.0",
+    "msgspec>=0.19.0",
+    "xxhash>=3.5.0",
+    "selectolax>=1.0.0",
+    "html-to-markdown>=3.0.0",
+    "trafilatura>=2.0.0",
+    "curl_cffi>=0.10.0",
+    "wreq>=0.13.0",
+    "impit>=0.15.0",
+    "protego>=0.5.0",
+    "warcio>=1.7.5",
+    "sqlite-vec>=0.1.6",
+    "usearch>=2.17.0",
+    "rensa>=0.5.0",
+    "simsimd>=6.0.0",
+    "datasketch>=1.6.0",
+    "ddgs>=9.0.0",
+    "mcp>=1.10.0",
+]
+
+[project.optional-dependencies]
+docs = [
+    "pdf-oxide>=0.3.70",
+    "xberg>=1.5.0",
+    "markitdown>=0.1.0",
+]
+browser = [
+    "patchright>=1.55.0",
+    "playwright>=1.55.0",
+    "scrapling>=0.5.0",
+    "crawl4ai>=0.9.0",
+    "camoufox>=0.5.0",
+    "cloakbrowser>=0.7.0",
+    "pydoll-python>=3.0.0",
+]
+rerank = [
+    "flashrank>=0.2.10",
+]
+media = [
+    "yt-dlp>=2025.1.0",
+]
+full = [
+    "web-search-crawl[docs,browser,rerank,media]",
+]
+dev = [
+    "pytest>=8.0.0",
+    "anyio>=4.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/mortal7520/web-search-crawl"
+Repository = "https://github.com/mortal7520/web-search-crawl"
+Issues = "https://github.com/mortal7520/web-search-crawl/issues"
+Changelog = "https://github.com/mortal7520/web-search-crawl/blob/main/CHANGELOG.md"
+Security = "https://github.com/mortal7520/web-search-crawl/blob/main/SECURITY.md"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = [
+    "core*",
+    "daemon*",
+    "gpu*",
+    "crawl*",
+    "memory*",
+    "extract*",
+    "watch*",
+    "media*",
+    "browser*",
+    "recon*",
+    "telemetry*",
+    "evals*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

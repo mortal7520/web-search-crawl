@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Any
 
@@ -34,15 +35,13 @@ def err_envelope(error: str | Exception, *, state: str = "error", **extra: Any) 
 
 
 def _fast_dumps(obj: Any, *, indent: int | None = 2) -> str:
-    try:
+    with contextlib.suppress(Exception):
         import orjson
 
         if indent == 2:
             return orjson.dumps(obj, option=orjson.OPT_INDENT_2).decode("utf-8")
         if indent is None:
             return orjson.dumps(obj).decode("utf-8")
-    except Exception:
-        pass
     return json.dumps(obj, ensure_ascii=False, indent=indent)
 
 

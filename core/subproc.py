@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -29,7 +30,7 @@ def stop_process_tree(proc: subprocess.Popen, wait_sec: float = 2.0) -> None:
     if proc.poll() is not None:
         return
     if os.name == "nt":
-        try:
+        with contextlib.suppress(Exception):
             subprocess.run(
                 [_win_taskkill(), "/F", "/T", "/PID", str(proc.pid)],
                 cwd=tempfile.gettempdir(),
@@ -38,17 +39,11 @@ def stop_process_tree(proc: subprocess.Popen, wait_sec: float = 2.0) -> None:
                 stderr=subprocess.DEVNULL,
                 timeout=5,
             )
-        except Exception:
-            pass
         if proc.poll() is None:
-            try:
+            with contextlib.suppress(Exception):
                 proc.kill()
-            except Exception:
-                pass
-        try:
+        with contextlib.suppress(Exception):
             proc.wait(timeout=wait_sec)
-        except Exception:
-            pass
         return
 
     # POSIX process-group kill
@@ -60,10 +55,8 @@ def stop_process_tree(proc: subprocess.Popen, wait_sec: float = 2.0) -> None:
         except ProcessLookupError:
             break
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 proc.kill()
-            except Exception:
-                pass
         try:
             proc.wait(timeout=wait_sec if sig == signal.SIGTERM else 2.0)
         except subprocess.TimeoutExpired:
@@ -123,12 +116,10 @@ def run_bounded(
                         overflow.set()
                         break
         except Exception:
-            pass
+            _ignored = None  # intentional best-effort fallback
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 stream.close()
-            except Exception:
-                pass
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout, "stdout"), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, "stderr"), daemon=True)

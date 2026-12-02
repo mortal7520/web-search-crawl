@@ -5,6 +5,7 @@ skills, global rules, and User PATH for Antigravity (AGY), Codex, and Claude Cod
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import datetime as dt
 import json
@@ -190,12 +191,10 @@ def backup_configs() -> Path:
             ("wsl_codex_AGENTS.md", WSL_CODEX_AGENTS),
         ])
     for idx, (label, src) in enumerate(targets):
-        try:
+        with contextlib.suppress(OSError):
             if src.is_file():
                 dst = bdir / f"{idx:02d}_{label}"
                 shutil.copy2(src, dst)
-        except OSError:
-            pass
     existing = sorted(
         (p for p in BACKUPS_DIR.iterdir() if p.is_dir() and p.name.startswith("pre-install-")),
         key=lambda p: p.name,
@@ -212,10 +211,8 @@ def _atomic_write(path: Path, content: str) -> None:
         with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
             fh.flush()
-            try:
+            with contextlib.suppress(OSError):
                 os.fsync(fh.fileno())
-            except OSError:
-                pass
         last_err: OSError | None = None
         for attempt in range(3):
             try:
@@ -229,11 +226,9 @@ def _atomic_write(path: Path, content: str) -> None:
         if last_err is not None:
             raise last_err
     finally:
-        try:
+        with contextlib.suppress(OSError):
             if tmp.exists():
                 tmp.unlink()
-        except OSError:
-            pass
 
 
 def _find_sentinel_lines(lines: list[str]) -> tuple[list[int], list[int]]:
@@ -534,15 +529,11 @@ def _copy_skill_tree(dst: Path) -> None:
         os.replace(staging, dst)
     finally:
         if os.path.lexists(old_bak) and dst.exists():
-            try:
+            with contextlib.suppress(OSError):
                 _remove_tree_or_link(old_bak)
-            except OSError:
-                pass
         if os.path.lexists(staging):
-            try:
+            with contextlib.suppress(OSError):
                 _remove_tree_or_link(staging)
-            except OSError:
-                pass
 
 
 def sync_skills() -> dict[str, list[str]]:
@@ -555,11 +546,9 @@ def sync_skills() -> dict[str, list[str]]:
     wsl_synced: list[str] = []
     if _wsl_home_available():
         for dst in WSL_SKILL_DESTS:
-            try:
+            with contextlib.suppress(OSError):
                 _copy_skill_tree(dst)
                 wsl_synced.append(str(dst))
-            except OSError:
-                pass
     return {"windows": win_synced, "wsl": wsl_synced}
 
 
@@ -603,15 +592,13 @@ def sync_user_path() -> dict[str, Any]:
 
 def _broadcast_env_change() -> None:
     """Notify running shells/Explorer of HKCU Environment changes (non-fatal timeout)."""
-    try:
+    with contextlib.suppress(Exception):
         HWND_BROADCAST = 0xFFFF
         WM_SETTINGCHANGE = 0x001A
         SMTO_ABORTIFHUNG = 0x0002
         ctypes.windll.user32.SendMessageTimeoutW(
             HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 2000, None
         )
-    except Exception:
-        pass
 
 
 def sync_user_env() -> dict[str, Any]:

@@ -17,6 +17,7 @@ Rules & Boundaries:
 6. Content update detection via content_hash (not just is_new).
 """
 
+import contextlib
 import datetime as dt
 import email.utils
 import hashlib
@@ -86,13 +87,11 @@ def _parse_duration(duration_str: Any) -> Optional[int]:
     if val.isdigit():
         return int(val)
     parts = val.split(":")
-    try:
+    with contextlib.suppress(ValueError, TypeError):
         if len(parts) == 3:
             return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(float(parts[2]))
         if len(parts) == 2:
             return int(parts[0]) * 60 + int(float(parts[1]))
-    except (ValueError, TypeError):
-        pass
     return None
 
 
@@ -100,13 +99,11 @@ def _parse_date(date_str: Optional[str]) -> Optional[str]:
     """Parse RFC 2822 or ISO pubDate string into ISO 8601 UTC timestamp."""
     if not date_str or not isinstance(date_str, str):
         return None
-    try:
+    with contextlib.suppress(Exception):
         parsed_dt = email.utils.parsedate_to_datetime(date_str)
         if parsed_dt.tzinfo is None:
             parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
         return parsed_dt.astimezone(dt.timezone.utc).isoformat()
-    except Exception:
-        pass
     try:
         parsed_dt = dt.datetime.fromisoformat(date_str)
         if parsed_dt.tzinfo is None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import random
 import sqlite3
@@ -76,10 +77,8 @@ def _connect(path: Path) -> sqlite3.Connection:
 def close_connections() -> None:
     with _LOCK:
         for conn in list(_CONNS.values()):
-            try:
+            with contextlib.suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
         _CONNS.clear()
 
 

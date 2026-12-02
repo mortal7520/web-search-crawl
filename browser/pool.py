@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import atexit
 import concurrent.futures
 import os
@@ -70,16 +71,12 @@ class PatchrightPool:
             nonlocal pw, browser, browser_proxy, contexts_since_launch
             self._active = False
             if browser is not None:
-                try:
+                with contextlib.suppress(Exception):
                     browser.close()
-                except Exception:
-                    pass
                 browser = None
             if pw is not None:
-                try:
+                with contextlib.suppress(Exception):
                     pw.stop()
-                except Exception:
-                    pass
                 pw = None
             browser_proxy = None
             contexts_since_launch = 0
@@ -213,15 +210,11 @@ class PatchrightPool:
                 def _asset_filter(route) -> None:
                     rtype = getattr(route.request, "resource_type", "")
                     if rtype in _BLOCKED_RESOURCE_TYPES:
-                        try:
+                        with contextlib.suppress(Exception):
                             route.abort("blockedbyclient")
-                        except Exception:
-                            pass
                         return
-                    try:
+                    with contextlib.suppress(Exception):
                         route.fallback()
-                    except Exception:
-                        pass
 
                 pg.route("**/*", _asset_filter)
 
@@ -230,7 +223,7 @@ class PatchrightPool:
                     nonlocal captured_bytes
                     if len(captured_chunks) >= _MAX_XHR_CHUNKS or captured_bytes >= _MAX_XHR_BYTES:
                         return
-                    try:
+                    with contextlib.suppress(Exception):
                         rurl = str(resp.url or "")
                         if not is_safe_subresource_url(rurl, allow_private=private):
                             return
@@ -243,8 +236,6 @@ class PatchrightPool:
                         if txt and len(txt) <= 200_000:
                             captured_chunks.append(txt)
                             captured_bytes += len(txt)
-                    except Exception:
-                        pass
 
                 pg.on("response", _on_response)
 
@@ -288,15 +279,11 @@ class PatchrightPool:
             p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
         finally:
             if pg is not None:
-                try:
+                with contextlib.suppress(Exception):
                     pg.close()
-                except Exception:
-                    pass
             if ctx is not None:
-                try:
+                with contextlib.suppress(Exception):
                     ctx.close()
-                except Exception:
-                    pass
         p.elapsed = time.time() - t0
         return p
 
@@ -326,11 +313,9 @@ class PatchrightPool:
             fut: concurrent.futures.Future = concurrent.futures.Future()
             self._queue.put(_PoolRequest(kind="shutdown", kwargs={}, fut=fut))
             t = self._thread
-        try:
+        with contextlib.suppress(Exception):
             fut.result(timeout=timeout)
             t.join(timeout=2.0)
-        except Exception:
-            pass
         with self._lock:
             self._thread = None
             self._queue = None

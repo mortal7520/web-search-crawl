@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -132,7 +133,7 @@ def _prune_boilerplate_html(html: str) -> str:
     """Strip nav/header/footer/aside/cookie boilerplate via selectolax, preferring <main>/<article> if dense."""
     if not html:
         return ""
-    try:
+    with contextlib.suppress(Exception):
         from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
         tree = HTMLParser(html)
@@ -154,8 +155,6 @@ def _prune_boilerplate_html(html: str) -> str:
                     return best.html or html
         if tree.body and tree.body.html:
             return tree.body.html
-    except Exception:
-        pass
     return re.sub(
         r"(?is)<(script|style|noscript|svg|template|nav|header|footer|aside)\b[^>]*>.*?</\1>",
         "",
@@ -294,15 +293,13 @@ def fast_html_to_markdown(html: str, *, prune: bool = True) -> str:
     if not html:
         return ""
     cleaned = _prune_boilerplate_html(html) if prune else html
-    try:
+    with contextlib.suppress(Exception):
         from html_to_markdown import convert
 
         res = convert(cleaned)
         cand = str(getattr(res, "content", res) or "")
         if cand.strip():
             return re.sub(r"\n{3,}", "\n\n", cand).strip()
-    except Exception:
-        pass
     try:
         from markdownify import markdownify as _md
 
@@ -323,7 +320,7 @@ def to_markdown(
         return "", ""
     md = ""
     txt = ""
-    try:
+    with contextlib.suppress(Exception):
         import trafilatura
 
         md = (
@@ -340,11 +337,9 @@ def to_markdown(
             or ""
         )
         txt = trafilatura.extract(html, url=url, include_comments=False) or ""
-    except Exception:
-        pass
 
     if len(md) < 120:
-        try:
+        with contextlib.suppress(Exception):
             from crawl.hydration import extract_hydration_markdown
 
             h_md, h_txt, _h_kind = extract_hydration_markdown(html, url, min_chars=100)
@@ -352,12 +347,10 @@ def to_markdown(
                 md = h_md
                 if len(h_txt) > len(txt):
                     txt = h_txt
-        except Exception:
-            pass
 
     if len(md) < 120:
         cleaned_html = _prune_boilerplate_html(html) if prune else html
-        try:
+        with contextlib.suppress(Exception):
             import html_to_markdown
 
             res = html_to_markdown.convert(cleaned_html)
@@ -365,20 +358,16 @@ def to_markdown(
             cand = re.sub(r"\n{3,}", "\n\n", cand).strip()
             if cand and len(cand) > len(md):
                 md = cand
-        except Exception:
-            pass
 
     if len(md) < 80:
         cleaned_html = _prune_boilerplate_html(html) if prune else html
-        try:
+        with contextlib.suppress(Exception):
             from markdownify import markdownify as mdfy
 
             cand = mdfy(cleaned_html, heading_style="ATX", strip=["script", "style", "noscript"])
             cand = re.sub(r"\n{3,}", "\n\n", cand).strip()
             if cand and len(cand) > len(md):
                 md = cand
-        except Exception:
-            pass
 
     if query and md:
         md = _query_bm25_prune_markdown(md, query)
@@ -394,7 +383,7 @@ def extract_links(html: str, base: str) -> list[str]:
     if not html:
         return []
     out, seen = [], set()
-    try:
+    with contextlib.suppress(Exception):
         from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
         tree = HTMLParser(html)
@@ -407,8 +396,6 @@ def extract_links(html: str, base: str) -> list[str]:
                 seen.add(u)
                 out.append(u)
         return out
-    except Exception:
-        pass
     for m in re.finditer(r"""<a\b[^>]*?href\s*=\s*["']([^"'#]+)["']""", html, re.I):
         u = normalize_url(m.group(1), base)
         if u and u not in seen:
@@ -503,8 +490,6 @@ def extract_jsonld(html: str) -> list:
         re.S | re.I,
     ):
         raw = m.group(1).strip()
-        try:
+        with contextlib.suppress(Exception):
             out.append(json.loads(raw))
-        except Exception:
-            pass
     return out

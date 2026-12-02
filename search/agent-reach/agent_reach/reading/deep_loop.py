@@ -9,6 +9,7 @@ cleanly alongside Windows-native `MemoryStore` and `FlashRank`.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import math
@@ -722,7 +723,7 @@ def run_iterative(
     # Optional Round-0 warm hit lookup from local MemoryStore
     memory_hits: Dict[str, List[Dict[str, Any]]] = {}
     if memory_dir:
-        try:
+        with contextlib.suppress(Exception):
             from memory import store as mem_store
 
             for q in questions:
@@ -732,8 +733,6 @@ def run_iterative(
                         {"url": it.get("url"), "title": it.get("title"), "score": it.get("score")}
                         for it in mq["items"]
                     ]
-        except Exception:
-            pass
 
     providers_status: Dict[str, Dict[str, Any]] = {}
     categorized_candidates: Dict[str, List[Dict[str, Any]]] = {}
@@ -984,10 +983,8 @@ def run_iterative(
                 consumed_chars += len(doc_text)
                 actual_url = rres.get("resolved_url") or url
                 if public_url and callable(public_url):
-                    try:
+                    with contextlib.suppress(Exception):
                         actual_url = public_url(actual_url)
-                    except Exception:
-                        pass
                 url_hash = hashlib.sha256(actual_url.encode("utf-8")).hexdigest()[:12]
                 doc_id = f"doc_{url_hash}"
                 offset = rres.get("offset", 0)

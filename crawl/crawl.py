@@ -13,6 +13,7 @@ Engines:
 
 from __future__ import annotations
 
+import contextlib
 import argparse
 import asyncio
 import json
@@ -99,7 +100,7 @@ def _telemetry_log_page(
     policy: str = "auto",
     allow_memory: bool = True,
 ) -> None:
-    try:
+    with contextlib.suppress(Exception):
         from crawl.models import estimate_boilerplate_ratio
 
         body = p.markdown or p.text or ""
@@ -125,8 +126,6 @@ def _telemetry_log_page(
         )
         if usable and allow_memory and policy not in {"cookie_browser"}:
             memory_store.ingest_page(p)
-    except Exception:
-        pass
 
 
 def fetch(url: str, engine: str = "auto", **kw) -> Page:

@@ -56,19 +56,15 @@ def file_lock(lock_path: str | Path, *, timeout: float = 15.0) -> Iterator[None]
                     yield
                 finally:
                     if locked:
-                        try:
+                        with contextlib.suppress(OSError):
                             handle.seek(0)
                             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                        except OSError:
-                            pass
         else:
             import fcntl
 
             with open(p, "a+", encoding="utf-8") as handle:
-                try:
+                with contextlib.suppress(OSError):
                     os.chmod(handle.name, 0o600)
-                except OSError:
-                    pass
                 fcntl.flock(handle, fcntl.LOCK_EX)
                 try:
                     yield
@@ -84,10 +80,8 @@ def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8") -
     tmp_path = Path(tmp_name)
     try:
         if os.name != "nt" and hasattr(os, "fchmod"):
-            try:
+            with contextlib.suppress(OSError):
                 os.fchmod(fd, 0o600)
-            except OSError:
-                pass
         with os.fdopen(fd, "w", encoding=encoding) as handle:
             fd = -1
             handle.write(text)
@@ -107,15 +101,11 @@ def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8") -
         return target
     finally:
         if fd >= 0:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def atomic_write_json(path: str | Path, data: Any, *, indent: int | None = 2) -> Path:

@@ -13,6 +13,7 @@ Design constraints:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -237,10 +238,8 @@ def _extract_json_payload(stdout: str) -> Any:
     txt = str(stdout or '').strip()
     if not txt:
         raise ValueError('empty stdout')
-    try:
+    with contextlib.suppress(ValueError):
         return json.loads(txt)
-    except ValueError:
-        pass
     first_obj = txt.find('{')
     first_arr = txt.find('[')
     candidates = [idx for idx in (first_obj, first_arr) if idx != -1]

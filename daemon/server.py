@@ -252,7 +252,7 @@ class WarmDaemon:
                 if path == "/ui":
                     router = daemon_ref._get_mcp_router()
                     if router is not None:
-                        html = router.render_ui_html()
+                        html = router.render_ui_html(self.path)
                         self._send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
                         return
                     self._send_bytes(

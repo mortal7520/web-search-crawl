@@ -20,6 +20,7 @@ Designed to be importable from channels (e.g. YouTubeChannel.transcribe).
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import math
 import shutil
@@ -184,10 +185,8 @@ def _literal_ip(host: str):
     grammar keeps those shorthands from slipping past the private-address
     check. This is literal parsing only — no name is resolved here.
     """
-    try:
+    with contextlib.suppress(ValueError):
         return ipaddress.ip_address(host)
-    except ValueError:
-        pass
     try:
         packed = socket.inet_aton(host)
     except OSError:

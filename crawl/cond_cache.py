@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -193,10 +194,8 @@ def _connect(path: Path) -> sqlite3.Connection:
 def close_connections() -> None:
     with _LOCK:
         for conn in list(_CONNS.values()):
-            try:
+            with contextlib.suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
         _CONNS.clear()
 
 
@@ -336,7 +335,7 @@ def store(
     norm = normalize_url(page.url) or page.url
     eff_ttl = float(ttl_sec if ttl_sec is not None else adaptive_ttl_for_url(norm))
     cur_now = float(time.time() if now is None else now)
-    try:
+    with contextlib.suppress(Exception):
         conn = _connect(get_cache_path(db_path))
         with _LOCK:
             prev = conn.execute(
@@ -384,6 +383,4 @@ def store(
                 ),
             )
         res["stored"] = True
-    except Exception:
-        pass
     return res

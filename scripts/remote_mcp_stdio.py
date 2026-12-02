@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import argparse
 import concurrent.futures
 import http.client
@@ -180,19 +181,15 @@ class RemoteMCPBridge:
         except urllib.error.HTTPError as exc:
             self._capture_headers(exc.headers)
             raw_err = ""
-            try:
+            with contextlib.suppress(Exception):
                 raw_err = exc.read().decode("utf-8", errors="replace").strip()
-            except Exception:
-                pass
             if not is_notification and raw_err:
-                try:
+                with contextlib.suppress(ValueError):
                     parsed = json.loads(raw_err)
                     if isinstance(parsed, dict) and "error" in parsed:
                         parsed.setdefault("jsonrpc", "2.0")
                         parsed["id"] = msg_id
                         return [parsed]
-                except ValueError:
-                    pass
             return [] if is_notification else [_make_jsonrpc_error(msg_id, -32000, f"HTTP {exc.code}: {raw_err[:240] or exc.reason}")]
         except (urllib.error.URLError, http.client.HTTPException, NetGuardError, OSError, ValueError) as exc:
             return [] if is_notification else [_make_jsonrpc_error(msg_id, -32000, str(exc))]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
 import os
@@ -397,18 +398,14 @@ class _StdioFuzzClient:
         raise TimeoutError(f"MCP fuzz rpc {method} id={rid} timed out")
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             if self.proc.stdin:
                 self.proc.stdin.close()
-        except Exception:
-            pass
         try:
             self.proc.wait(timeout=3)
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 self.proc.kill()
-            except Exception:
-                pass
 
 
 def check_mcp_fuzzing() -> tuple[bool, dict[str, Any]]:

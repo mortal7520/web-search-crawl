@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue
@@ -141,18 +142,14 @@ class _McpStdioClient:
         raise TimeoutError(f"MCP response id={target_id} timed out; stderr={stderr_tail!r}")
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             if self.proc.stdin:
                 self.proc.stdin.close()
-        except Exception:
-            pass
         try:
             self.proc.wait(timeout=3)
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 self.proc.kill()
-            except Exception:
-                pass
 
 
 def _mcp_handshake(

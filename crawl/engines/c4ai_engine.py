@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import asyncio
 import concurrent.futures
 import os
@@ -131,11 +132,9 @@ def run(
                                 os.fsync(sf.fileno())
                             os.replace(tmp_shot, shot_path)
                         finally:
-                            try:
+                            with contextlib.suppress(OSError):
                                 if tmp_shot.exists():
                                     tmp_shot.unlink()
-                            except OSError:
-                                pass
                 except Exception as exc:
                     p.meta["screenshot_error"] = f"{type(exc).__name__}: {exc}"
         p.status = 200 if getattr(res, "success", False) else 0

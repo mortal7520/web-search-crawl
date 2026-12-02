@@ -13,6 +13,7 @@ Features:
 - Claims binding to actual read passages with explicit quote_matched verification.
 """
 
+import contextlib
 import hashlib
 import inspect
 import math
@@ -794,10 +795,8 @@ def run(
             # Document identity must be hashed strictly from actual resolved/requested URL or public_url, not unverified canonical metadata
             actual_url = read_res.get("resolved_url") or url
             if public_url and callable(public_url):
-                try:
+                with contextlib.suppress(Exception):
                     actual_url = public_url(actual_url)
-                except Exception:
-                    pass
             url_hash = hashlib.sha256(actual_url.encode("utf-8")).hexdigest()[:12]
             doc_id = f"doc_{url_hash}"
 

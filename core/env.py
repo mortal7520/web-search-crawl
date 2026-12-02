@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from functools import lru_cache
 import json
 import os
@@ -11,8 +12,22 @@ import subprocess
 import sys
 from pathlib import Path
 
+def _default_app_root() -> Path:
+    env_val = (os.environ.get("WSC_APP_ROOT") or "").strip()
+    if env_val:
+        return Path(env_val)
+    legacy_d = Path(r"D:\Apps\WebSearchCrawl")
+    if legacy_d.exists():
+        return legacy_d
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return Path(base) / "WebSearchCrawl"
+    return Path.home() / ".local" / "share" / "web-search-crawl"
+
+
 SRC_ROOT = Path(os.environ.get("WSC_SRC_ROOT", str(Path(__file__).resolve().parents[1])))
-APP_ROOT = Path(os.environ.get("WSC_APP_ROOT", r"D:\Apps\WebSearchCrawl"))
+APP_ROOT = _default_app_root()
 VENV_DIR = APP_ROOT / "venv"
 BIN_DIR = APP_ROOT / "bin"
 CONFIG_DIR = APP_ROOT / "config"
@@ -42,10 +57,8 @@ def ensure_utf8_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
-            try:
+            with contextlib.suppress(Exception):
                 reconf(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
 
 
 def is_windows() -> bool:
@@ -56,11 +69,9 @@ def free_port(preferred: int | None = None, host: str = "127.0.0.1") -> int:
     """Return `preferred` if unbound on `host`, otherwise an OS-assigned ephemeral port."""
     if preferred is not None and 1 <= int(preferred) <= 65535:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            try:
+            with contextlib.suppress(OSError):
                 sock.bind((host, int(preferred)))
                 return int(preferred)
-            except OSError:
-                pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])

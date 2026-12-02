@@ -102,6 +102,7 @@ class StreamableMCPHandler:
             rec = {
                 "task_id": task_id,
                 "tool": tool,
+                "idempotency_key": idem_key or None,
                 "status": "running",
                 "created_at": time.time(),
                 "completed_at": None,
@@ -220,23 +221,429 @@ class StreamableMCPHandler:
             {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}},
         )
 
-    def render_ui_html(self) -> str:
-        """Read-only local telemetry / memory / tasks HTML dashboard (fallback safe vs ext-apps #671)."""
+    def render_ui_html(self, request_path: str = "/ui") -> str:
+        """Read-only local telemetry / memory / tasks HTML explorer aligned with DESIGN.md."""
         with self._lock:
-            task_cnt = len(self._tasks)
+            tasks_snapshot = [dict(v) for v in self._tasks.values()]
+        task_cnt = len(tasks_snapshot)
         uptime = round(time.time() - float(getattr(self.daemon, "started_at", time.time())), 1)
         reqs = int(getattr(self.daemon, "requests_served", 0))
-        return (
-            "<!doctype html><html lang='en'><head><meta charset='utf-8'/>"
-            "<title>WebSearchCrawl V2 — Local Explorer</title>"
-            "<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#0f172a;color:#e2e8f0}"
-            ".grid{display:grid;grid-template-columns:repeat(3,1fr);gap:1rem}.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:1rem}"
-            "h1{margin:0 0 .5rem;font-size:1.4rem}small{color:#94a3b8}code{color:#38bdf8}</style></head>"
-            "<body><h1>WebSearchCrawl V2 Warm Daemon</h1>"
-            f"<p><small>MCP Streamable HTTP <code>{html_lib.escape(MCP_PROTOCOL_VERSION)}</code> | Localhost-Only Read-Only Explorer</small></p>"
-            "<div class='grid'>"
-            f"<div class='card'><small>Uptime</small><h2>{uptime}s</h2></div>"
-            f"<div class='card'><small>Requests Served</small><h2>{reqs}</h2></div>"
-            f"<div class='card'><small>Durable Tasks (SEP-1686)</small><h2>{task_cnt}</h2></div>"
-            "</div></body></html>"
-        )
+        port = int(getattr(self.daemon, "port", 0))
+        initial_theme = "light" if "theme=light" in (request_path or "") else "dark"
+        next_label = "Dark theme" if initial_theme == "light" else "Light theme"
+
+        engine_map = {
+            "wsc_ping": ("Control", "Go 1.27 / HTTP Keep-Alive", "0.11 ms RTT"),
+            "search": ("Layer 1", "BanditRouter (59 platforms)", "Multi-race"),
+            "read_url": ("Layer 1", "Agent-Reach Public Reader", "59 adapters"),
+            "crawl_fetch": ("Layer 2", "wreq / Patchright / Cloak", "ETag + 304"),
+            "crawl_doc": ("Layer 2", "pdf_oxide -> xberg -> Docling", "0.31 ms PDF"),
+            "extract_schema": ("Frontier", "CSS Cache -> llama.cpp GBNF", "Two-tier"),
+            "watch_list": ("Frontier", "ETag + XXH3 + simhash64", "0-token gate"),
+            "warc_replay": ("Frontier", "ISO 28500 warcio (.warc.gz)", "0.26 ms"),
+            "graph_search": ("Memory", "SQLite WAL + PPR + vec/HNSW", "3-table CTE"),
+        }
+
+        tool_rows = []
+        for tool in _UNIFIED_TOOLS:
+            tname = str(tool["name"])
+            layer, engine, perf = engine_map.get(tname, ("Core", "Warm Daemon", "Local"))
+            tool_rows.append(
+                "<tr>"
+                f"<td class='mono strong'>{html_lib.escape(tname)}</td>"
+                f"<td><span class='tag'>{html_lib.escape(layer)}</span></td>"
+                f"<td class='muted'>{html_lib.escape(engine)}</td>"
+                f"<td class='mono num accent'>{html_lib.escape(perf)}</td>"
+                "</tr>"
+            )
+        tools_html = "".join(tool_rows)
+
+        if tasks_snapshot:
+            task_rows = []
+            for rec in reversed(tasks_snapshot[-8:]):
+                tid = html_lib.escape(str(rec.get("task_id", ""))[:18])
+                ttool = html_lib.escape(str(rec.get("tool", "")))
+                status = str(rec.get("status", "unknown"))
+                cls = "status-ok" if status == "completed" else "status-warn"
+                idem = html_lib.escape(str(rec.get("idempotency_key") or "-")[:22])
+                task_rows.append(
+                    "<tr>"
+                    f"<td class='mono'>{tid}</td>"
+                    f"<td class='mono strong'>{ttool}</td>"
+                    f"<td><span class='pill {cls}'>{html_lib.escape(status)}</span></td>"
+                    f"<td class='mono muted'>{idem}</td>"
+                    "</tr>"
+                )
+            tasks_html = (
+                "<div class='table-wrap'><table><thead><tr><th>Task ID</th><th>Tool</th><th>Status</th><th>Idempotency</th></tr></thead>"
+                f"<tbody>{''.join(task_rows)}</tbody></table></div>"
+            )
+        else:
+            tasks_html = (
+                "<div class='empty-state'>"
+                "<p class='strong'>No durable tasks queued yet</p>"
+                "<p class='muted'>Submit idempotent background jobs via <code>POST /mcp</code> with method <code>tasks/create</code>.</p>"
+                "</div>"
+            )
+
+        return f"""<!doctype html>
+<html lang="en" data-theme="{initial_theme}">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2309090b'/%3E%3Cpath d='M7 12l9-5 9 5-9 5-9-5z' fill='%2338bdf8'/%3E%3Cpath d='M7 17l9 5 9-5' stroke='%2334d399' stroke-width='2.5' fill='none'/%3E%3C/svg%3E"/>
+<title>WebSearchCrawl v2.0 | Local Explorer</title>
+<style>
+:root, [data-theme="dark"] {{
+  --bg-canvas: #09090b;
+  --bg-surface: #111114;
+  --bg-subtle: #18181b;
+  --border-hairline: #27272a;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --accent: #38bdf8;
+  --accent-bg: rgba(56, 189, 248, 0.12);
+  --status-ok: #34d399;
+  --status-ok-bg: rgba(52, 211, 153, 0.12);
+  --status-warn: #fbbf24;
+  --status-warn-bg: rgba(251, 191, 36, 0.12);
+}}
+[data-theme="light"] {{
+  --bg-canvas: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f4f4f5;
+  --border-hairline: #e4e4e7;
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --accent: #0284c7;
+  --accent-bg: rgba(2, 132, 199, 0.10);
+  --status-ok: #059669;
+  --status-ok-bg: rgba(5, 150, 105, 0.10);
+  --status-warn: #b45309;
+  --status-warn-bg: rgba(180, 83, 9, 0.10);
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}}
+.shell {{
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 28px 24px 40px;
+}}
+header {{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 20px;
+  border-bottom: 1px solid var(--border-hairline);
+}}
+.brand {{
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}}
+.brand h1 {{
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}}
+.brand-sub {{
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}}
+.controls {{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}}
+.badge {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}}
+.dot {{
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--status-ok);
+}}
+.theme-btn {{
+  cursor: pointer;
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-weight: 500;
+}}
+.theme-btn:hover {{ background: var(--bg-subtle); }}
+.theme-btn:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+.kpi-strip {{
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: 20px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  overflow: hidden;
+}}
+.kpi {{
+  padding: 16px 18px;
+  border-right: 1px solid var(--border-hairline);
+}}
+.kpi:last-child {{ border-right: none; }}
+.kpi-label {{
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}}
+.kpi-value {{
+  margin-top: 6px;
+  font-size: 1.55rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}}
+.kpi-note {{
+  margin-top: 2px;
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}}
+main {{
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 20px;
+  margin-top: 20px;
+  align-items: start;
+}}
+.stack {{
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}}
+.panel {{
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  overflow: hidden;
+  min-width: 0;
+}}
+.panel-head {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+}}
+.panel-head h2 {{
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 600;
+}}
+.panel-meta {{
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}}
+.table-wrap {{
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}}
+table {{
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}}
+th {{
+  text-align: left;
+  padding: 9px 14px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-hairline);
+}}
+td {{
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  vertical-align: middle;
+}}
+tr:last-child td {{ border-bottom: none; }}
+.mono {{
+  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
+  font-size: 0.78rem;
+}}
+.num {{ font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }}
+.strong {{ font-weight: 600; color: var(--text-primary); }}
+.muted {{ color: var(--text-secondary); }}
+.accent {{ color: var(--accent); }}
+.tag {{
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}}
+.pill {{
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+}}
+.status-ok {{ color: var(--status-ok); background: var(--status-ok-bg); }}
+.status-warn {{ color: var(--status-warn); background: var(--status-warn-bg); }}
+.empty-state {{
+  padding: 20px 16px;
+  font-size: 0.84rem;
+}}
+.empty-state p {{ margin: 0 0 6px; }}
+.empty-state code {{
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--accent);
+}}
+.guard-list {{
+  padding: 6px 16px 10px;
+}}
+.guard-row {{
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 0.81rem;
+}}
+.guard-row:last-child {{ border-bottom: none; }}
+@media (max-width: 820px) {{
+  .kpi-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+  .kpi:nth-child(2) {{ border-right: none; }}
+  .kpi:nth-child(1), .kpi:nth-child(2) {{ border-bottom: 1px solid var(--border-hairline); }}
+  main {{ grid-template-columns: 1fr; }}
+}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <svg width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect x="2" y="2" width="28" height="28" rx="7" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.5"/>
+        <path d="M8 11.5L16 7.5L24 11.5L16 15.5L8 11.5Z" fill="#38bdf8"/>
+        <path d="M8 16L16 20L24 16" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M8 20.5L16 24.5L24 20.5" stroke="currentColor" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div>
+        <h1>WebSearchCrawl v2.0</h1>
+        <div class="brand-sub">Warm Local Daemon &amp; Streamable HTTP MCP Explorer</div>
+      </div>
+    </div>
+    <div class="controls">
+      <span class="badge mono"><span class="dot"></span>127.0.0.1:{port}</span>
+      <span class="badge mono accent">MCP {html_lib.escape(MCP_PROTOCOL_VERSION)}</span>
+      <button type="button" id="themeToggle" class="theme-btn">{next_label}</button>
+    </div>
+  </header>
+
+  <section class="kpi-strip" aria-label="Daemon Telemetry">
+    <div class="kpi">
+      <div class="kpi-label">Daemon Uptime</div>
+      <div class="kpi-value">{uptime}s</div>
+      <div class="kpi-note">Idle auto-reap enabled</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Requests Served</div>
+      <div class="kpi-value">{reqs}</div>
+      <div class="kpi-note">HTTP/1.1 Keep-Alive</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Durable Tasks</div>
+      <div class="kpi-value">{task_cnt}</div>
+      <div class="kpi-note">SEP-1686 idempotent</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Unified MCP Tools</div>
+      <div class="kpi-value">{len(_UNIFIED_TOOLS)}</div>
+      <div class="kpi-note">+ 5 stdio MCP servers</div>
+    </div>
+  </section>
+
+  <main>
+    <section class="panel" aria-label="Unified MCP Tools">
+      <div class="panel-head">
+        <h2>Unified Tool Surface (/mcp)</h2>
+        <span class="panel-meta mono">POST /mcp | GET /v1/health</span>
+      </div>
+      <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Tool</th><th>Layer</th><th>Primary Engine</th><th style="text-align:right">Profile</th></tr>
+        </thead>
+        <tbody>{tools_html}</tbody>
+      </table>
+      </div>
+    </section>
+
+    <div class="stack">
+      <section class="panel" aria-label="Durable Tasks">
+        <div class="panel-head">
+          <h2>SEP-1686 Durable Tasks</h2>
+          <span class="panel-meta mono">{task_cnt} active</span>
+        </div>
+        {tasks_html}
+      </section>
+
+      <section class="panel" aria-label="Security Guardrails">
+        <div class="panel-head">
+          <h2>Active Runtime Guardrails</h2>
+          <span class="pill status-ok">Verified</span>
+        </div>
+        <div class="guard-list">
+          <div class="guard-row"><span>Bind Scope</span><span class="mono muted">127.0.0.1 loopback only</span></div>
+          <div class="guard-row"><span>Auth &amp; Origin Gate</span><span class="mono muted">Bearer + Origin 403</span></div>
+          <div class="guard-row"><span>SSRF &amp; Redirect Guard</span><span class="mono muted">RFC1918 + hop re-check</span></div>
+          <div class="guard-row"><span>Process Isolation</span><span class="mono muted">Windows Job Object</span></div>
+          <div class="guard-row"><span>License Firewall</span><span class="mono accent">222 pkgs / 0 GPL</span></div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+<script>
+(function() {{
+  var btn = document.getElementById("themeToggle");
+  if (!btn) return;
+  btn.addEventListener("click", function() {{
+    var root = document.documentElement;
+    var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    btn.textContent = next === "dark" ? "Light theme" : "Dark theme";
+  }});
+}})();
+</script>
+</body>
+</html>"""

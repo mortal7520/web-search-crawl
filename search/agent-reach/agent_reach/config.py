@@ -5,6 +5,7 @@ Stores settings in ~/.agent-reach/config.yaml. Reads never create files or
 directories; the private directory is created only on the first write.
 """
 
+import contextlib
 import os
 import stat
 import tempfile
@@ -137,19 +138,15 @@ def _atomic_write_yaml(target: Path, data: dict) -> None:
 
         # Persist the rename where directory fsync is supported.
         if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
-            try:
+            with contextlib.suppress(OSError):
                 dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
                 try:
                     os.fsync(dir_fd)
                 finally:
                     os.close(dir_fd)
-            except OSError:
-                pass
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
 
 

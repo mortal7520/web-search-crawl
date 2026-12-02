@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import ctypes
 from ctypes import wintypes
@@ -54,7 +55,7 @@ def _load_manifest(manifest_path: Path | None) -> tuple[dict[tuple[str, str], bo
         return _MANIFEST_CACHE[key]
     mapping: dict[tuple[str, str], bool] = {}
     known_sites: set[str] = set()
-    try:
+    with contextlib.suppress(OSError, ValueError):
         items = json.loads(manifest_path.read_text(encoding="utf-8"))
         if isinstance(items, list):
             for entry in items:
@@ -65,8 +66,6 @@ def _load_manifest(manifest_path: Path | None) -> tuple[dict[tuple[str, str], bo
                 if site and name:
                     mapping[(site, name)] = bool(entry.get("browser"))
                     known_sites.add(site)
-    except (OSError, ValueError):
-        pass
     _MANIFEST_CACHE[key] = (mapping, known_sites)
     return mapping, known_sites
 
@@ -239,10 +238,8 @@ def _chrome_pids(chrome_exe: str | None = None) -> set[int]:
     candidates: set[int] = set()
     for row in csv.reader(io.StringIO(proc.stdout or "")):
         if len(row) >= 2 and row[0].strip().lower() == "chrome.exe":
-            try:
+            with contextlib.suppress(ValueError):
                 candidates.add(int(row[1].strip()))
-            except ValueError:
-                pass
     if not candidates:
         return set()
 
@@ -270,7 +267,7 @@ def _chrome_pids(chrome_exe: str | None = None) -> set[int]:
 
 def _run_taskkill(args: list[str]) -> None:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(
             ["taskkill", *args],
             stdin=subprocess.DEVNULL,
@@ -279,8 +276,6 @@ def _run_taskkill(args: list[str]) -> None:
             creationflags=flags,
             timeout=10.0,
         )
-    except (OSError, subprocess.SubprocessError):
-        pass
 
 
 def _wait_new_chrome_empty(timeout_s: float, pids_before: set[int], chrome_exe: str | None) -> bool:

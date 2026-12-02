@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import os
 import random
@@ -39,19 +40,15 @@ def _parse_retry_after(raw: str) -> float | None:
     s = str(raw or "").strip()
     if not s:
         return None
-    try:
+    with contextlib.suppress(ValueError):
         return round(max(0.5, min(300.0, float(s))), 3)
-    except ValueError:
-        pass
-    try:
+    with contextlib.suppress(Exception):
         target = parsedate_to_datetime(s)
         if target.tzinfo is None:
             target = target.replace(tzinfo=dt.timezone.utc)
         delta = (target - dt.datetime.now(dt.timezone.utc)).total_seconds()
         if delta > 0:
             return round(max(0.5, min(300.0, delta)), 3)
-    except Exception:
-        pass
     return None
 
 
@@ -192,10 +189,8 @@ def _read_bounded_response(r, max_bytes: int = MAX_BODY_BYTES) -> bytes:
                     )
                 chunks.append(ch)
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 r.close()
-            except Exception:
-                pass
         return b"".join(chunks)
     raw = getattr(r, "content", None)
     if raw is None:
@@ -336,7 +331,7 @@ def run(
                     continue
                 p.status = int(r.status_code)
                 if p.status == 304 and allow_cache and cond_entry is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         from crawl import cond_cache
 
                         touched = cond_cache.touch_not_modified(
@@ -347,8 +342,6 @@ def run(
                         if touched is not None:
                             touched.elapsed = time.time() - t0
                             return touched
-                    except Exception:
-                        pass
                 if p.status in RETRYABLE_STATUSES and attempt < max_retries:
                     last_err = f"HTTP {p.status}"
                     break
@@ -392,7 +385,7 @@ def run(
                     )
                     if alt_page is not None and alt_page.ok() and not looks_challenged(alt_page.status, alt_page.html, alt_page.text):
                         if allow_cache:
-                            try:
+                            with contextlib.suppress(Exception):
                                 from crawl import cond_cache
 
                                 cond_cache.store(
@@ -400,19 +393,15 @@ def run(
                                     etag=alt_page.meta.get("etag", ""),
                                     last_modified=alt_page.meta.get("last_modified", ""),
                                 )
-                            except Exception:
-                                pass
                         return alt_page
                 if allow_cache and p.ok() and not is_chal:
-                    try:
+                    with contextlib.suppress(Exception):
                         from crawl import cond_cache
 
                         cinfo = cond_cache.store(p, etag=etag_val, last_modified=lm_val)
                         p.meta["sha256"] = cinfo.get("sha256", "")
                         p.meta["simhash64"] = cinfo.get("simhash64", "")
                         p.meta["content_changed"] = bool(cinfo.get("content_changed", True))
-                    except Exception:
-                        pass
                 p.elapsed = time.time() - t0
                 return p
             else:

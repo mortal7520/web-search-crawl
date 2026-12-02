@@ -104,13 +104,11 @@ def _ensure_cookies(config=None, timeout: float = _TIMEOUT) -> None:
     global _cookies_initialized, _cookie_mode, _current_identity
 
     cookie_str = None
-    try:
+    with contextlib.suppress(Exception):
         from ..config import Config
 
         cfg = config if config is not None else Config(read_only=True)
         cookie_str = cfg.get("xueqiu_cookie")
-    except Exception:
-        pass
 
     target_identity = ("config", cookie_str) if cookie_str else "anonymous"
 
@@ -192,21 +190,17 @@ def _get_json(
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             err_body = ""
-            try:
+            with contextlib.suppress(Exception):
                 err_body = err.read(4096).decode("utf-8", errors="replace")
-            except Exception:
-                pass
 
             is_400016 = False
             if err.code == 400 and err_body:
-                try:
+                with contextlib.suppress(json.JSONDecodeError, UnicodeDecodeError, ValueError):
                     err_payload = json.loads(err_body)
                     if isinstance(err_payload, dict):
                         code_val = err_payload.get("error_code")
                         if code_val in (400016, "400016"):
                             is_400016 = True
-                except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-                    pass
 
             # Failure isolation condition:
             # - must be a public operation
@@ -266,13 +260,11 @@ class XueqiuChannel(Channel):
     def check(self, config=None, timeout: float = _TIMEOUT, deadline: Any = None):
         self.active_backend = None
         had_config_cookie = False
-        try:
+        with contextlib.suppress(Exception):
             from ..config import Config
 
             cfg = config if config is not None else Config(read_only=True)
             had_config_cookie = bool(cfg.get("xueqiu_cookie"))
-        except Exception:
-            pass
 
         try:
             url = (

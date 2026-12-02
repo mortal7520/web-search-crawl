@@ -4,6 +4,7 @@ The callback validates the input URL. yt-dlp owns subsequent extractor/CDN
 requests; these are not pinned by the public HTML reader's DNS controls.
 """
 
+import contextlib
 import datetime as dt
 import html
 import json
@@ -195,7 +196,7 @@ def _track_signal(track):
     tlang = None
     kind = track.get("kind")
     if isinstance(url, str):
-        try:
+        with contextlib.suppress(Exception):
             parsed = urlsplit(url)
             qs = parse_qs(parsed.query)
             if "tlang" in qs:
@@ -204,8 +205,6 @@ def _track_signal(track):
                 kind = qs["kind"][0]
             if "ai_subtitle" in url or "ai-subtitle" in url:
                 kind = "asr"
-        except Exception:
-            pass
     if track.get("translated") or track.get("source") == "translated":
         tlang = tlang or "yes"
     if track.get("source") == "asr":
@@ -374,10 +373,8 @@ def _metadata(data, platform, target):
                   description=data["description"][:24000] if isinstance(data.get("description"), str) else "", webpage_url=target)
     timestamp = result["timestamp"]
     if timestamp is not None:
-        try:
+        with contextlib.suppress(ValueError, OverflowError, OSError):
             result["published"] = dt.datetime.fromtimestamp(timestamp, dt.timezone.utc).isoformat()
-        except (ValueError, OverflowError, OSError):
-            pass
     return result
 
 

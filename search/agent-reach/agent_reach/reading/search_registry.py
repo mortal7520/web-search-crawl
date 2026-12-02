@@ -39,6 +39,7 @@ Design constraints kept from the surrounding code
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import json
 import threading
@@ -788,15 +789,13 @@ def _xhs_cookie():
     if not raw:
         return None
     if raw.lstrip().startswith(('[', '{')):
-        try:
+        with contextlib.suppress(ValueError):
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 return {str(k): str(v) for k, v in parsed.items()}
             if isinstance(parsed, list):
                 return {str(c.get('name')): str(c.get('value'))
                         for c in parsed if isinstance(c, dict) and c.get('name')}
-        except ValueError:
-            pass
     jar = {}
     for part in raw.split(';'):
         if '=' in part:

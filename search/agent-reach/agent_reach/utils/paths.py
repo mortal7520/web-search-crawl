@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import os
@@ -356,7 +357,7 @@ def atomic_write_private_text(
                 raise PrivatePathError(f"无法验证私密文件仅限当前用户访问：{target}")
 
         if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
-            try:
+            with contextlib.suppress(OSError):
                 dir_fd = os.open(
                     parent,
                     os.O_RDONLY
@@ -367,18 +368,12 @@ def atomic_write_private_text(
                     os.fsync(dir_fd)
                 finally:
                     os.close(dir_fd)
-            except OSError:
-                pass
     except BaseException:
         if fd >= 0:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
     return target
 

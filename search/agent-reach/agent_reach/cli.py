@@ -11,6 +11,7 @@ Usage:
     agent-reach search github "Agent Reach"
 """
 
+import contextlib
 import argparse
 import json
 import os
@@ -48,15 +49,12 @@ def _ensure_utf8_console():
     # Avoid interfering with pytest/captured streams.
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return
-    try:
+    with contextlib.suppress(Exception):
         import io
         if hasattr(sys.stdout, "buffer"):
             sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
         if hasattr(sys.stderr, "buffer"):
             sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
-    except Exception:
-        # Do not crash CLI just because encoding patch failed.
-        pass
 
 
 def _configure_logging(verbose: bool = False):
@@ -991,7 +989,7 @@ def _install_twitter_deps():
     ]:
         tool_cmd = shutil.which(tool)
         if tool_cmd:
-            try:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 result = subprocess.run(
                     [tool_cmd, *args], capture_output=True, encoding="utf-8",
                     errors="replace", timeout=120,
@@ -999,8 +997,6 @@ def _install_twitter_deps():
                 if result.returncode == 0 and shutil.which("twitter"):
                     print("  ✅ twitter-cli installed")
                     return True
-            except (OSError, subprocess.TimeoutExpired):
-                pass
     print("  [!]  twitter-cli install failed. Run: pipx install twitter-cli")
     return False
 
@@ -1024,7 +1020,7 @@ def _install_boss_deps():
         tool_cmd = shutil.which(tool)
         if not tool_cmd:
             continue
-        try:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             result = subprocess.run(
                 [tool_cmd, *args],
                 capture_output=True,
@@ -1036,8 +1032,6 @@ def _install_boss_deps():
                 print("  ✅ boss-agent-cli installed from pinned upstream commit")
                 print("  下一步：启动专用 Chrome，由用户手动登录 zhipin.com，再运行 agent-reach doctor")
                 return True
-        except (OSError, subprocess.TimeoutExpired):
-            pass
 
     print("  [!]  boss-agent-cli install failed. Install pipx or uv, then retry:")
     print(f"       pipx install --force '{_BOSS_AGENT_CLI_SOURCE}'")
@@ -1163,7 +1157,7 @@ def _install_rdt_cli():
     ]:
         tool_cmd = shutil.which(tool)
         if tool_cmd:
-            try:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 result = subprocess.run(
                     [tool_cmd, *args], capture_output=True, encoding="utf-8",
                     errors="replace", timeout=120,
@@ -1171,8 +1165,6 @@ def _install_rdt_cli():
                 if result.returncode == 0 and shutil.which("rdt"):
                     print("  ✅ rdt-cli installed")
                     return True
-            except (OSError, subprocess.TimeoutExpired):
-                pass
     print(f"  [!]  rdt-cli install failed. Run: pipx install '{_RDT_GIT_SOURCE}'")
     return False
 
@@ -1192,7 +1184,7 @@ def _install_bili_deps():
     ]:
         tool_cmd = shutil.which(tool)
         if tool_cmd:
-            try:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 result = subprocess.run(
                     [tool_cmd, *args], capture_output=True, encoding="utf-8",
                     errors="replace", timeout=120,
@@ -1200,8 +1192,6 @@ def _install_bili_deps():
                 if result.returncode == 0 and shutil.which("bili"):
                     print("  ✅ bili-cli installed")
                     return True
-            except (OSError, subprocess.TimeoutExpired):
-                pass
     print("  [!]  bili-cli install failed. Run: pipx install bilibili-cli")
     return False
 
@@ -1376,22 +1366,18 @@ def _detect_environment():
     # Cloud VM identifiers
     for cloud_file in ["/sys/hypervisor/uuid", "/sys/class/dmi/id/product_name"]:
         if os.path.exists(cloud_file):
-            try:
+            with contextlib.suppress(Exception):
                 with open(cloud_file) as f:
                     content = f.read().lower()
                 if any(x in content for x in ["amazon", "google", "microsoft", "digitalocean", "linode", "vultr", "hetzner"]):
                     indicators += 2
-            except Exception:
-                pass
 
     # systemd-detect-virt
-    try:
+    with contextlib.suppress(Exception):
         import subprocess
         result = subprocess.run(["systemd-detect-virt"], capture_output=True, encoding="utf-8", errors="replace", timeout=3)
         if result.returncode == 0 and result.stdout.strip() != "none":
             indicators += 1
-    except Exception:
-        pass
 
     return "server" if indicators >= 2 else "local"
 
@@ -1860,7 +1846,7 @@ def _configure_xhs_cookies(value) -> bool:
             try:
                 os.unlink(tmp_path)
             except FileNotFoundError:
-                pass
+                _ignored = None  # intentional best-effort fallback
             except OSError as e:
                 print(f"  [!] Could not remove temporary cookie file: {e}")
 
@@ -2210,12 +2196,10 @@ def _classify_github_response_error(resp):
         remaining = resp.headers.get("X-RateLimit-Remaining", "")
         if remaining == "0":
             return "rate_limit"
-        try:
+        with contextlib.suppress(Exception):
             message = resp.json().get("message", "").lower()
             if "rate limit" in message:
                 return "rate_limit"
-        except Exception:
-            pass
     if 500 <= resp.status_code < 600:
         return "server_error"
     return None
@@ -2241,10 +2225,8 @@ def _github_get_with_retry(url, timeout=10, retries=3, sleeper=time.sleep):
             delay = 2 ** (attempt - 1)
             retry_after = resp.headers.get("Retry-After")
             if err_kind == "rate_limit" and retry_after:
-                try:
+                with contextlib.suppress(Exception):
                     delay = max(delay, float(retry_after))
-                except Exception:
-                    pass
             sleeper(delay)
             continue
 

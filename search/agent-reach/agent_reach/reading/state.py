@@ -137,11 +137,9 @@ class State:
                             yield
                         finally:
                             if locked:
-                                try:
+                                with contextlib.suppress(OSError):
                                     handle.seek(0)
                                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                                except OSError:
-                                    pass
                 else:
                     with lock_path.open('a', encoding='utf-8') as handle:
                         os.chmod(handle.name, 0o600)
@@ -187,10 +185,8 @@ class State:
             with os.fdopen(fd, 'wb') as handle:
                 handle.write(data)
                 handle.flush()
-                try:
+                with contextlib.suppress(OSError):
                     os.fsync(handle.fileno())
-                except OSError:
-                    pass
             for attempt in range(5):
                 try:
                     os.replace(name, path)
@@ -296,12 +292,10 @@ class State:
             directory.mkdir(exist_ok=True, mode=0o700)
             validated = self.clock()
             fetched = validated
-            try:
+            with contextlib.suppress(ValueError, TypeError, OverflowError):
                 original = dt.datetime.fromisoformat(result.get('fetched_at', '')).timestamp()
                 if math.isfinite(original) and 0 <= original <= validated:
                     fetched = original
-            except (ValueError, TypeError, OverflowError):
-                pass
             http = result.get('http', {})
             control = str(http.get('cache_control', '')).lower()
             vary = {x.strip().lower() for x in str(http.get('vary', '')).split(',') if x.strip()}
@@ -315,10 +309,8 @@ class State:
             if age:
                 apparent_age = 0
                 from email.utils import parsedate_to_datetime
-                try:
+                with contextlib.suppress(ValueError, TypeError, OverflowError):
                     apparent_age = max(0, validated - parsedate_to_datetime(http.get('date', '')).timestamp())
-                except (ValueError, TypeError, OverflowError):
-                    pass
                 try:
                     current_age = max(apparent_age, max(0, int(http.get('age', '0'))))
                 except (ValueError, TypeError, OverflowError):
