@@ -67,6 +67,8 @@ def _wrapper_text(exec_line: str) -> str:
 
 def install_wrappers() -> list[str]:
     BIN_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    (CONFIG_DIR / "src_root.txt").write_text(str(SRC_ROOT), encoding="utf-8")
     py_exe = VENV_DIR / "Scripts" / "python.exe"
     py_scripts = VENV_DIR / "Scripts"
     node_exe = Path(find_node() or r"C:\Program Files\nodejs\node.exe")

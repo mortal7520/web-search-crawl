@@ -149,7 +149,7 @@ def _check_default_first_rules() -> dict[str, Any]:
     md_targets: list[tuple[str, Path, bool]] = [
         ("win_codex", home / ".codex" / "AGENTS.md", True),
         ("win_claude", home / ".claude" / "CLAUDE.md", True),
-        ("workspace", Path(r"D:\workspace\AGENTS.md"), True),
+        ("workspace", SRC_ROOT.parent / "AGENTS.md", True),
         ("wsl_dsh", wsl_home / ".dsh" / "AGENTS.md", False),
         ("wsl_claude", wsl_home / ".claude" / "CLAUDE.md", False),
         ("wsl_codex", wsl_home / ".codex" / "AGENTS.md", False),

@@ -7,6 +7,7 @@
 
 <br/>
 
+[![Windows CI](https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/release-v2.0.0-0ea5e9?style=flat)](https://github.com/mortal7520/web-search-crawl/releases/tag/v2.0.0)
 [![Platform](https://img.shields.io/badge/platform-Windows_11_%2B_WSL2-2563eb?style=flat)](./ARCHITECTURE.md)
 [![MCP](https://img.shields.io/badge/MCP-2025--11--25_%2B_5_Stdio-6366f1?style=flat)](#connect-your-ai-clients-in-one-command)
@@ -109,8 +110,9 @@ crawl doc .\quarterly-report.pdf --backend auto
 `Watch + Diff` combines HTTP `ETag`/`304`, `XXH3` exact hashing, and `simhash64` Hamming distance so unchanged pages never spend a single LLM token:
 
 ```powershell
-crawl watch add https://modelcontextprotocol.io/specification --label mcp-spec
-crawl watch check
+crawl watch add https://modelcontextprotocol.io/specification --name mcp-spec
+crawl watch list
+crawl watch rss
 ```
 
 ### 5. Replay offline and query your own Knowledge Graph
@@ -119,8 +121,8 @@ Every archived crawl can be saved as standard ISO 28500 `.warc.gz` (with sensiti
 
 ```powershell
 crawl warc replay https://example.com
-crawl memory search "streamable http tasks" --limit 5
-crawl graph query "BanditRouter" --limit 8
+crawl memory search "streamable http tasks" --top-k 5
+crawl graph search "BanditRouter" --top-k 8
 ```
 
 ---

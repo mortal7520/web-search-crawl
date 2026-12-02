@@ -21,15 +21,38 @@ type daemonState struct {
 }
 
 func defaultAppRoot() string {
-	if v := os.Getenv("WSC_APP_ROOT"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("WSC_APP_ROOT")); v != "" {
 		return v
 	}
-	return `D:\Apps\WebSearchCrawl`
+	// Auto-detect <AppRoot> when wsc.exe runs from <AppRoot>\bin\wsc.exe
+	if exe, err := os.Executable(); err == nil {
+		binDir := filepath.Dir(exe)
+		if strings.EqualFold(filepath.Base(binDir), "bin") {
+			candidate := filepath.Dir(binDir)
+			if st, statErr := os.Stat(candidate); statErr == nil && st.IsDir() {
+				return candidate
+			}
+		}
+	}
+	legacy := `D:\Apps\WebSearchCrawl`
+	if st, err := os.Stat(legacy); err == nil && st.IsDir() {
+		return legacy
+	}
+	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+		return filepath.Join(localApp, "WebSearchCrawl")
+	}
+	return legacy
 }
 
 func defaultSrcRoot() string {
-	if v := os.Getenv("WSC_SRC_ROOT"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("WSC_SRC_ROOT")); v != "" {
 		return v
+	}
+	ptrPath := filepath.Join(defaultAppRoot(), "config", "src_root.txt")
+	if b, err := os.ReadFile(ptrPath); err == nil {
+		if resolved := strings.TrimSpace(string(b)); resolved != "" {
+			return resolved
+		}
 	}
 	return `D:\workspace\web-search-crawl`
 }

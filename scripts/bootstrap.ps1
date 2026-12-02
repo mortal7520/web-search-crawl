@@ -43,6 +43,23 @@ $BinDir  = Join-Path $AppRoot "bin"
 $GoDir   = Join-Path $SrcRoot "daemon\cli-go"
 $AgentReachSrc = Join-Path $SrcRoot "search\agent-reach"
 
+function Invoke-Native {
+    param(
+        [string]$Exe,
+        [string[]]$ArgList
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Exe @ArgList
+        if ($LASTEXITCODE -ne 0) {
+            throw "Command failed (exit $LASTEXITCODE): $Exe $($ArgList -join ' ')"
+        }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 function Invoke-Step {
     param([string]$Label, [scriptblock]$Action)
     Write-Host "[wsc-bootstrap] $Label" -ForegroundColor Cyan
@@ -61,11 +78,12 @@ Write-Host "  Profile : $Profile (WithBrowsers=$WithBrowsers, SyncClients=$SyncC
 $env:WSC_SRC_ROOT = $SrcRoot
 $env:WSC_APP_ROOT = $AppRoot
 
-# 1. Create runtime directory skeleton
+# 1. Create runtime directory skeleton and persist source root pointer
 Invoke-Step "Initialize isolated runtime directories under $AppRoot" {
     foreach ($sub in @("bin", "config", "state", "cache", "logs", "work", "browsers", "backups")) {
         New-Item -ItemType Directory -Force -Path (Join-Path $AppRoot $sub) | Out-Null
     }
+    Set-Content -Path (Join-Path $AppRoot "config\src_root.txt") -Value $SrcRoot -Encoding UTF8 -NoNewline
 }
 
 # 2. Provision Python 3.12 virtualenv (prefer uv for speed, fall back to python -m venv)
@@ -78,11 +96,11 @@ if (-not $uv -and -not $py) {
 if (-not (Test-Path $VenvPy)) {
     if ($uv) {
         Invoke-Step "Create Python virtualenv via uv" {
-            & $uv.Source venv --python 3.12 $VenvDir
+            Invoke-Native $uv.Source @("venv", "--python", "3.12", $VenvDir)
         }
     } else {
         Invoke-Step "Create Python virtualenv via python -m venv" {
-            & $py.Source -m venv $VenvDir
+            Invoke-Native $py.Source @("-m", "venv", $VenvDir)
         }
     }
 } else {
@@ -95,18 +113,17 @@ $extras = ".[$extraGroup]"
 $editableSpec = "${SrcRoot}[$extraGroup]"
 if ($uv) {
     Invoke-Step "Install WebSearchCrawl ($extras) and Agent-Reach via uv pip" {
-        & $uv.Source pip install --python $VenvPy --only-binary=:all: -e $SrcRoot
-        & $uv.Source pip install --python $VenvPy -e $editableSpec
+        Invoke-Native $uv.Source @("pip", "install", "--python", $VenvPy, "-e", $editableSpec)
         if (Test-Path (Join-Path $AgentReachSrc "pyproject.toml")) {
-            & $uv.Source pip install --python $VenvPy --no-deps -e $AgentReachSrc
+            Invoke-Native $uv.Source @("pip", "install", "--python", $VenvPy, "--no-deps", "-e", $AgentReachSrc)
         }
     }
 } else {
     Invoke-Step "Install WebSearchCrawl ($extras) and Agent-Reach via pip" {
-        & $VenvPy -m pip install --upgrade pip
-        & $VenvPy -m pip install -e $editableSpec
+        Invoke-Native $VenvPy @("-m", "pip", "install", "--upgrade", "pip")
+        Invoke-Native $VenvPy @("-m", "pip", "install", "--prefer-binary", "-e", $editableSpec)
         if (Test-Path (Join-Path $AgentReachSrc "pyproject.toml")) {
-            & $VenvPy -m pip install --no-deps -e $AgentReachSrc
+            Invoke-Native $VenvPy @("-m", "pip", "install", "--no-deps", "-e", $AgentReachSrc)
         }
     }
 }
@@ -115,7 +132,7 @@ if ($uv) {
 if ($WithBrowsers) {
     Invoke-Step "Install Patchright Chromium binary under $AppRoot\browsers\playwright" {
         $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $AppRoot "browsers\playwright"
-        & $VenvPy -m patchright install chromium
+        Invoke-Native $VenvPy @("-m", "patchright", "install", "chromium")
     }
 }
 
@@ -125,7 +142,7 @@ if (-not $SkipGo -and $go -and (Test-Path (Join-Path $GoDir "go.mod"))) {
     Invoke-Step "Compile native Go thin CLI -> $BinDir\wsc.exe" {
         Push-Location $GoDir
         try {
-            & $go.Source build -ldflags="-s -w" -o (Join-Path $BinDir "wsc.exe") .
+            Invoke-Native $go.Source @("build", "-ldflags=-s -w", "-o", (Join-Path $BinDir "wsc.exe"), ".")
         } finally {
             Pop-Location
         }
@@ -138,7 +155,7 @@ if (-not $SkipGo -and $go -and (Test-Path (Join-Path $GoDir "go.mod"))) {
 $wrapperScript = Join-Path $SrcRoot "scripts\install_wrappers.py"
 if (Test-Path $wrapperScript) {
     Invoke-Step "Generate CLI wrappers in $BinDir" {
-        & $VenvPy $wrapperScript
+        Invoke-Native $VenvPy @($wrapperScript)
     }
 }
 
@@ -146,14 +163,14 @@ if (Test-Path $wrapperScript) {
 if ($SyncClients) {
     $syncScript = Join-Path $SrcRoot "scripts\sync_mcp_and_skills.py"
     Invoke-Step "Sync MCP servers, skills, rules, and User PATH across local AI clients" {
-        & $VenvPy $syncScript
+        Invoke-Native $VenvPy @($syncScript)
     }
 }
 
 # 8. Run health diagnostics & license firewall
 Invoke-Step "Run health check (doctor.py --offline) and license firewall" {
-    & $VenvPy (Join-Path $SrcRoot "scripts\doctor.py") --offline
-    & $VenvPy (Join-Path $SrcRoot "scripts\license_audit.py") --strict
+    Invoke-Native $VenvPy @((Join-Path $SrcRoot "scripts\doctor.py"), "--offline")
+    Invoke-Native $VenvPy @((Join-Path $SrcRoot "scripts\license_audit.py"), "--strict")
 }
 
 Write-Host "`nBootstrap complete. Add '$BinDir' to PATH (or rerun with -SyncClients)." -ForegroundColor Green

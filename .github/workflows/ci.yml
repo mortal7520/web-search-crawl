@@ -1,0 +1,72 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-core:
+    name: Windows (Python 3.12 + Go Thin CLI)
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      WSC_APP_ROOT: ${{ runner.temp }}\wsc-runtime
+      WSC_SRC_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/cli-go/go.mod
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Provision isolated runtime and install core + docs deps
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:WSC_APP_ROOT\bin","$env:WSC_APP_ROOT\config","$env:WSC_APP_ROOT\state" | Out-Null
+          Set-Content -Path "$env:WSC_APP_ROOT\config\src_root.txt" -Value "$env:WSC_SRC_ROOT" -Encoding UTF8 -NoNewline
+          uv venv --python 3.12 "$env:WSC_APP_ROOT\venv"
+          uv pip install --python "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -e ".[docs,dev]"
+          uv pip install --python "$env:WSC_APP_ROOT\venv\Scripts\python.exe" --no-deps -e "./search/agent-reach"
+
+      - name: Build Go thin CLI (wsc.exe)
+        shell: pwsh
+        working-directory: daemon/cli-go
+        run: |
+          go build -ldflags="-s -w" -o "$env:WSC_APP_ROOT\bin\wsc.exe" .
+          & "$env:WSC_APP_ROOT\bin\wsc.exe" --help
+
+      - name: Verify bootstrap.ps1 dry-run on Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -DryRun -Profile full -WithBrowsers -SyncClients
+
+      - name: Run core, daemon, Rust compute, frontier, and license unit tests
+        shell: pwsh
+        run: |
+          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m pytest `
+            tests/test_core.py `
+            tests/test_v2_daemon_and_cli.py `
+            tests/test_v2_frontier_capabilities.py `
+            tests/test_v2_rust_compute.py `
+            tests/test_v2_slim_and_license.py `
+            -v --tb=short
+
+      - name: Enforce strict permissive License Firewall
+        shell: pwsh
+        run: |
+          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" scripts/license_audit.py --strict

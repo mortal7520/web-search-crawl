@@ -51,7 +51,7 @@ CODEX_TOML = HOME / ".codex" / "config.toml"
 CODEX_AGENTS = HOME / ".codex" / "AGENTS.md"
 CLAUDE_JSON = HOME / ".claude.json"
 CLAUDE_MD = HOME / ".claude" / "CLAUDE.md"
-WORKSPACE_AGENTS = Path(r"D:\workspace\AGENTS.md")
+WORKSPACE_AGENTS = SRC_ROOT.parent / "AGENTS.md"
 
 WSL_HOME = wsl_home_unc()
 WSL_DSH_AGENTS = WSL_HOME / ".dsh" / "AGENTS.md"
@@ -551,44 +551,6 @@ def sync_skills() -> dict[str, list[str]]:
                 wsl_synced.append(str(dst))
     return {"windows": win_synced, "wsl": wsl_synced}
 
-
-def sync_user_path() -> dict[str, Any]:
-    target = str(BIN_DIR)
-    target_norm = os.path.normcase(os.path.normpath(target))
-    with winreg.OpenKey(
-        winreg.HKEY_CURRENT_USER,
-        "Environment",
-        0,
-        winreg.KEY_READ | winreg.KEY_WRITE,
-    ) as key:
-        try:
-            cur_val, val_type = winreg.QueryValueEx(key, "Path")
-        except FileNotFoundError:
-            cur_val, val_type = "", winreg.REG_EXPAND_SZ
-        raw_str = str(cur_val or "")
-        parts = [p for p in raw_str.split(";") if p.strip()]
-        matches = [os.path.normcase(os.path.normpath(p.strip().strip('"'))) == target_norm for p in parts]
-        already = any(matches)
-        count_exact = sum(1 for m in matches if m)
-        if not already:
-            sep = "" if (not raw_str or raw_str.endswith(";")) else ";"
-            new_val = f"{raw_str}{sep}{target}"
-            reg_type = val_type if val_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) else winreg.REG_EXPAND_SZ
-            winreg.SetValueEx(key, "Path", 0, reg_type, new_val)
-        elif count_exact > 1:
-            # Remove duplicate occurrences of target only
-            kept: list[str] = []
-            seen_target = False
-            for p in parts:
-                is_t = os.path.normcase(os.path.normpath(p.strip().strip('"'))) == target_norm
-                if is_t:
-                    if seen_target:
-                        continue
-                    seen_target = True
-                kept.append(p)
-            new_val = ";".join(kept)
-            reg_type = val_type if val_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) else winreg.REG_EXPAND_SZ
-            winreg.SetValueEx(key, "Path", 0, reg_type, new_val)
 
 def _broadcast_env_change() -> None:
     """Notify running shells/Explorer of HKCU Environment changes (non-fatal timeout)."""

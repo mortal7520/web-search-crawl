@@ -7,6 +7,7 @@
 
 <br/>
 
+[![Windows CI](https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/release-v2.0.0-0ea5e9?style=flat)](https://github.com/mortal7520/web-search-crawl/releases/tag/v2.0.0)
 [![Platform](https://img.shields.io/badge/platform-Windows_11_%2B_WSL2-2563eb?style=flat)](./ARCHITECTURE.md)
 [![MCP](https://img.shields.io/badge/MCP-2025--11--25_%2B_5_Stdio-6366f1?style=flat)](#一行命令接入所有-ai-客户端)
@@ -109,8 +110,9 @@ crawl doc .\quarterly-report.pdf --backend auto
 `Watch + Diff` 串联 HTTP `ETag`/`304`、`XXH3` 精确哈希与 `simhash64` 汉明距离门控，页面没有实质变化时消耗零 LLM Token：
 
 ```powershell
-crawl watch add https://modelcontextprotocol.io/specification --label mcp-spec
-crawl watch check
+crawl watch add https://modelcontextprotocol.io/specification --name mcp-spec
+crawl watch list
+crawl watch rss
 ```
 
 ### 5. 离线回放与本地 GraphRAG 长期记忆
@@ -119,8 +121,8 @@ crawl watch check
 
 ```powershell
 crawl warc replay https://example.com
-crawl memory search "streamable http tasks" --limit 5
-crawl graph query "BanditRouter" --limit 8
+crawl memory search "streamable http tasks" --top-k 5
+crawl graph search "BanditRouter" --top-k 8
 ```
 
 ---
