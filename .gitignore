@@ -1,0 +1,64 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Virtual environments & Node modules
+.venv/
+venv/
+venvs/
+node_modules/
+
+# Secrets, credentials, cookies & local overrides
+.env
+.env.*
+*.key
+*.pem
+*cookies*.json
+*credentials*.json
+mcporter.json
+pinchtab.json
+*.local.json
+
+# Runtime state, databases, archives, binaries & caches
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.warc
+*.warc.gz
+*.usearch
+*.usearch.*
+*.exe
+*.dll
+*.zip
+*.gguf
+*.onnx
+*.safetensors
+*.mmdb
+backups/
+logs/
+state/
+work/
+cache/
+browsers/
+models/
+
+# Historical local machine inventory & rollout dumps
+search/agent-reach/managed/reports/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

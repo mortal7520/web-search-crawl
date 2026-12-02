@@ -1,0 +1,64 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "holdout-product",
+  "split": "holdout",
+  "page_type": "product",
+  "url": "https://holdout-product.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<main><h1>规格</h1><table><caption>内存单位</caption><tr><th colspan=\"2\">容量</th></tr><tr><th scope=\"row\">型号甲</th><td>8 GB</td></tr></table></main>",
+  "gold": {
+    "text": "规格\n内存单位\n容量\n型号甲 8 GB",
+    "with": [
+      "内存单位",
+      "型号甲",
+      "8 GB"
+    ],
+    "without": [],
+    "tables": [
+      {
+        "grid": [
+          [
+            "容量",
+            "容量"
+          ],
+          [
+            "型号甲",
+            "8 GB"
+          ]
+        ],
+        "cells": [
+          {
+            "row": 0,
+            "column": 0,
+            "text": "容量",
+            "header": true,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 2
+          },
+          {
+            "row": 1,
+            "column": 0,
+            "text": "型号甲",
+            "header": true,
+            "scope": "row",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 1,
+            "column": 1,
+            "text": "8 GB",
+            "header": false,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          }
+        ]
+      }
+    ]
+  }
+}

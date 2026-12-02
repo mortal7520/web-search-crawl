@@ -1,0 +1,20 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-listing",
+  "split": "dev",
+  "page_type": "listing",
+  "url": "https://dev-listing.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<main data-page-type=\"listing\"><h1>课程目录</h1><article><h2>基础课</h2><p>学习变量和函数。</p></article><article><h2>进阶课</h2><p>学习并发与测试。</p></article></main>",
+  "gold": {
+    "text": "课程目录\n基础课\n学习变量和函数。\n进阶课\n学习并发与测试。",
+    "with": [
+      "学习变量和函数",
+      "学习并发与测试"
+    ],
+    "without": []
+  }
+}

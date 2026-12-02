@@ -1,0 +1,22 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-forum",
+  "split": "dev",
+  "page_type": "forum",
+  "url": "https://dev-forum.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<main data-page-type=\"forum\"><h1>技术讨论</h1><article class=\"post\"><p>甲：保留第一条意见。</p></article><div class=\"comments\"><article><p>乙：还要核对相反意见。</p></article></div><nav>切换频道</nav></main>",
+  "gold": {
+    "text": "技术讨论\n甲：保留第一条意见。\n乙：还要核对相反意见。",
+    "with": [
+      "第一条意见",
+      "相反意见"
+    ],
+    "without": [
+      "切换频道"
+    ]
+  }
+}

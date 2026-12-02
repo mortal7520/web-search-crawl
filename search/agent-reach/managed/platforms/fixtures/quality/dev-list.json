@@ -1,0 +1,22 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-list",
+  "split": "dev",
+  "page_type": "documentation",
+  "url": "https://dev-list.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<main><h1>安装步骤</h1><ol><li>开始<ul><li>检查环境</li></ul>继续</li><li>完成</li></ol></main>",
+  "gold": {
+    "text": "安装步骤\n开始\n检查环境\n继续\n完成",
+    "with": [
+      "开始",
+      "检查环境",
+      "继续",
+      "完成"
+    ],
+    "without": []
+  }
+}

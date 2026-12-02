@@ -1,0 +1,20 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "holdout-forum",
+  "split": "holdout",
+  "page_type": "forum",
+  "url": "https://holdout-forum.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<script type=\"application/ld+json\">{\"@type\":\"DiscussionForumPosting\",\"headline\":\"方案讨论\"}</script><main><h1>方案讨论</h1><article><p>先保留原始信息。</p></article><article class=\"comment\"><p>再记录差异和限制。</p></article></main>",
+  "gold": {
+    "text": "方案讨论\n先保留原始信息。\n再记录差异和限制。",
+    "with": [
+      "原始信息",
+      "差异和限制"
+    ],
+    "without": []
+  }
+}

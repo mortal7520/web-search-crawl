@@ -1,0 +1,25 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-shell",
+  "split": "dev",
+  "page_type": "shell",
+  "url": "https://dev-shell.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<html><head><title>Loading</title></head><body><p>Please enable JavaScript</p><script>renderPrivateData()</script></body></html>",
+  "gold": {
+    "text": "Please enable JavaScript",
+    "with": [
+      "Please enable JavaScript"
+    ],
+    "without": [
+      "renderPrivateData"
+    ],
+    "metadata": {
+      "title": "Loading"
+    }
+  },
+  "content_kind": "requires_rendering"
+}

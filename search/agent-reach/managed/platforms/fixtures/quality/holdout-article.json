@@ -1,0 +1,27 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "holdout-article",
+  "split": "holdout",
+  "page_type": "article",
+  "url": "https://holdout-article.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<article><h1>简讯</h1><p>公开证据仍需人工核对。</p><aside>推荐阅读</aside></article>",
+  "gold": {
+    "text": "简讯\n公开证据仍需人工核对。",
+    "with": [
+      "公开证据仍需人工核对"
+    ],
+    "without": [
+      "推荐阅读"
+    ],
+    "metadata": {
+      "title": "简讯"
+    },
+    "sections": [
+      "简讯"
+    ]
+  }
+}

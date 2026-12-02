@@ -1,0 +1,29 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-zh",
+  "split": "dev",
+  "page_type": "article",
+  "url": "https://dev-zh.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<body><nav>导航广告</nav><article><h1>中文说明</h1><p>数据来源需要核对。</p><p>短句也有价值。</p></article><footer>订阅优惠</footer></body>",
+  "gold": {
+    "text": "中文说明\n数据来源需要核对。\n短句也有价值。",
+    "with": [
+      "数据来源需要核对。",
+      "短句也有价值。"
+    ],
+    "without": [
+      "导航广告",
+      "订阅优惠"
+    ],
+    "metadata": {
+      "title": "中文说明"
+    },
+    "sections": [
+      "中文说明"
+    ]
+  }
+}

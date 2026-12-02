@@ -1,0 +1,1278 @@
+[
+  {
+    "id": "web",
+    "scope": "公开静态网页正文；动态页面使用 shared-browser",
+    "next": "agent-reach read URL；提取后核对正文",
+    "probe": {
+      "op": "read",
+      "url": "https://example.com",
+      "expect": "Example Domain"
+    },
+    "hosts": [],
+    "operations": [
+      "route",
+      "read",
+      "search",
+      "batch"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "bing-cn",
+      "books",
+      "engines",
+      "images",
+      "news",
+      "web"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "jina",
+    "scope": "第三方公开网页提取；URL与页面会交给Jina",
+    "next": "显式 agent-reach read URL --via jina；失败改浏览器",
+    "probe": {
+      "op": "read",
+      "url": "https://example.com",
+      "via": "jina",
+      "expect": "Example Domain"
+    },
+    "hosts": [
+      "r.jina.ai"
+    ],
+    "operations": [
+      "read"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": false
+  },
+  {
+    "id": "rss",
+    "scope": "RSS/Atom标题、摘要、媒体链接，最多30条",
+    "next": "agent-reach read FEED_URL --kind rss",
+    "probe": {
+      "op": "read",
+      "url": "https://blog.python.org/feeds/posts/default?alt=rss",
+      "kind": "rss",
+      "expect": "Python"
+    },
+    "hosts": [],
+    "operations": [
+      "read"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": false
+  },
+  {
+    "id": "github",
+    "scope": "匿名公开仓库检索/API读取，不含私有仓库或写操作",
+    "next": "agent-reach search github QUERY；read公开API URL",
+    "probe": {
+      "op": "search",
+      "query": "repo:Panniantong/Agent-Reach",
+      "expect": "Panniantong/Agent-Reach"
+    },
+    "hosts": [
+      "github.com",
+      "api.github.com",
+      "raw.githubusercontent.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "github",
+      "github-site"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "bilibili",
+    "scope": "匿名公开视频搜索与元数据；--subtitles尝试实际公开字幕；不保证每个视频有字幕，不含登录/播放/下载授权",
+    "next": "agent-reach search bilibili QUERY；video URL --subtitles；限流改浏览器/客户端搜索",
+    "probe": {
+      "op": "search",
+      "query": "Python"
+    },
+    "hosts": [
+      "bilibili.com",
+      "b23.tv"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search",
+      "video"
+    ],
+    "tools": [
+      "curl",
+      "yt-dlp"
+    ],
+    "preferred": "video",
+    "jina_auto": false,
+    "search_platforms": [
+      "bilibili",
+      "bilibili-site",
+      "bilibili-wbi"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "v2ex",
+    "scope": "公开主题API；不保证全部回复/登录可见板块",
+    "next": "agent-reach read https://www.v2ex.com/api/topics/hot.json",
+    "probe": {
+      "op": "read",
+      "url": "https://www.v2ex.com/api/topics/hot.json",
+      "kind": "json",
+      "expect": "title"
+    },
+    "hosts": [
+      "v2ex.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "v2ex"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "youtube",
+    "scope": "yt-dlp匿名元数据；--subtitles获取实际带时间戳公开字幕；字幕不存在/提取失败如实返回，不含账号授权",
+    "next": "agent-reach video URL [--subtitles --language en]；失败检查官方版本/公开浏览器",
+    "probe": {
+      "op": "video",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "expect": "Me at the zoo"
+    },
+    "hosts": [
+      "youtube.com",
+      "youtu.be"
+    ],
+    "operations": [
+      "route",
+      "search",
+      "video"
+    ],
+    "tools": [
+      "yt-dlp"
+    ],
+    "preferred": "video",
+    "jina_auto": false,
+    "search_platforms": [
+      "youtube",
+      "youtube-site"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "google-public",
+    "scope": "Google公开文档页面；样本仅开发者文档，不是搜索/Drive账号",
+    "next": "agent-reach read公开URL；搜索遵循Agent Reach；私有Google资源单独OAuth",
+    "probe": {
+      "op": "read",
+      "url": "https://developers.google.com/identity/protocols/oauth2",
+      "expect": "OAuth"
+    },
+    "hosts": [
+      "developers.google.com",
+      "support.google.com"
+    ],
+    "operations": [
+      "read",
+      "route"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true
+  },
+  {
+    "id": "anki-public",
+    "scope": "Anki公开使用手册；不代表AnkiWeb牌组下载或私人库已接通",
+    "next": "公开牌组按具体URL验收；本地AnkiConnect只在任务需要时配置",
+    "probe": {
+      "op": "read",
+      "url": "https://docs.ankiweb.net/getting-started.html",
+      "expect": "Decks"
+    },
+    "hosts": [
+      "docs.ankiweb.net",
+      "ankiweb.net"
+    ],
+    "operations": [
+      "read",
+      "route"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true
+  },
+  {
+    "id": "wechat",
+    "scope": "公众号公开文章URL；不含微信聊天、私信和账号后台",
+    "next": "提供实际mp.weixin.qq.com文章URL后direct/浏览器读取；验证页不计成功",
+    "hosts": [
+      "mp.weixin.qq.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "wechat"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "xiaohongshu",
+    "scope": "具体公开分享页；搜索/评论/登录可见笔记未授权",
+    "next": "按具体分享链接用隔离浏览器验证；确需账号时单独授权",
+    "hosts": [
+      "xiaohongshu.com",
+      "xhslink.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "xiaohongshu",
+      "xiaohongshu-api"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "linkedin",
+    "scope": "可公开访问的具体页面；个人账号/连接/消息未授权",
+    "next": "按具体URL读取或隔离浏览器验证；登录墙标blocked",
+    "probe": {
+      "op": "read",
+      "url": "https://www.linkedin.com/pulse/open-source-key-future-ai-marco-van-hurne-zkjbe/",
+      "expect": "Robin Hood"
+    },
+    "hosts": [
+      "linkedin.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "linkedin"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "campus",
+    "scope": "学校公开网站；尚未指定学校域名，SSO未接通",
+    "next": "提供学校域名与任务后验证公开页面；私有教务/LMS按需授权",
+    "hosts": [],
+    "operations": [
+      "route",
+      "read"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": false
+  },
+  {
+    "id": "xiaoyuzhou",
+    "scope": "公开节目页面/RSS；样本只验证节目标题与单集列表，未验证音频下载",
+    "next": "read单集或RSS；公开音频下载后cap-media asr，逐单集验收",
+    "probe": {
+      "op": "read",
+      "url": "https://www.xiaoyuzhoufm.com/podcast/6932c786207a45cd2f23d1f5",
+      "expect": "Python解释器"
+    },
+    "hosts": [
+      "xiaoyuzhoufm.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "xiaoyuzhou"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "reddit",
+    "scope": "匿名公开页面/JSON可能被站点阻断",
+    "next": "按具体帖子读取；失败用搜索/隔离浏览器，不自动导入cookies",
+    "probe": {
+      "op": "read",
+      "url": "https://www.reddit.com/r/Python/.json?limit=1",
+      "kind": "json",
+      "expect": "children"
+    },
+    "hosts": [
+      "reddit.com",
+      "redd.it"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "reddit"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "exa",
+    "scope": "已有mcporter Exa公开搜索；按实际schema调用，额度限制设冷却；不授权新付费服务",
+    "next": "agent-reach search web QUERY；失败用已有客户端搜索/浏览器，不循环重试",
+    "hosts": [],
+    "operations": [
+      "search"
+    ],
+    "tools": [
+      "mcporter"
+    ],
+    "preferred": "client-native",
+    "jina_auto": false,
+    "search_platforms": [
+      "36kr",
+      "bilibili-site",
+      "boss",
+      "cnblogs",
+      "csdn",
+      "devto",
+      "douyin",
+      "facebook",
+      "gitee",
+      "github-site",
+      "infoq",
+      "instagram",
+      "juejin",
+      "linkedin",
+      "medium",
+      "oschina",
+      "producthunt",
+      "reddit",
+      "segmentfault",
+      "sspai",
+      "toutiao",
+      "twitter",
+      "web",
+      "wechat",
+      "weibo",
+      "x",
+      "xiaohongshu",
+      "xiaoyuzhou",
+      "xueqiu",
+      "youtube-site",
+      "zhihu"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "papers",
+    "scope": "Crossref公开论文书目元数据与DOI链接；不承诺全文/付费文献可读取",
+    "next": "agent-reach search papers QUERY [--after YYYY-MM-DD --before YYYY-MM-DD]",
+    "hosts": [
+      "api.crossref.org",
+      "doi.org"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "probe": {
+      "op": "search",
+      "query": "attention is all you need"
+    },
+    "search_platforms": [
+      "papers",
+      "pubmed"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "x",
+    "scope": "X具体公开帖子/页面；匿名可能登录墙，不含账号/私信/发布",
+    "next": "agent-reach route URL；使用已有浏览器/客户端搜索验证具体内容；需要账号时另按任务授权",
+    "hosts": [
+      "x.com",
+      "twitter.com",
+      "t.co"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "twitter",
+      "x"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "weibo",
+    "scope": "微博具体公开帖子/页面；匿名可能验证，不含账号/私信/发布",
+    "next": "agent-reach route URL；使用已有浏览器/客户端搜索验证具体内容；需要账号时另按任务授权",
+    "hosts": [
+      "weibo.com",
+      "weibo.cn"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "weibo",
+      "weibo-api"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "douyin",
+    "scope": "抖音具体公开视频页面；动态内容需浏览器，不承诺搜索/字幕/下载",
+    "next": "agent-reach route URL；使用已有浏览器/客户端搜索验证具体内容；需要账号时另按任务授权",
+    "hosts": [
+      "douyin.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "douyin"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "facebook",
+    "scope": "Facebook具体公开页面；登录可见内容与消息未授权",
+    "next": "agent-reach route URL；使用已有浏览器/客户端搜索验证具体内容；需要账号时另按任务授权",
+    "hosts": [
+      "facebook.com",
+      "fb.watch"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "facebook"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "instagram",
+    "scope": "Instagram具体公开页面；登录墙/账号/消息未授权",
+    "next": "agent-reach route URL；使用已有浏览器/客户端搜索验证具体内容；需要账号时另按任务授权",
+    "hosts": [
+      "instagram.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "instagram"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "xueqiu",
+    "scope": "雪球具体公开帖子页面；不含账号/组合/交易",
+    "next": "agent-reach route URL；使用已有浏览器/客户端搜索验证具体内容；需要账号时另按任务授权",
+    "hosts": [
+      "xueqiu.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "xueqiu"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "boss",
+    "scope": "BOSS具体公开职位页面；不含账号/沟通/投递",
+    "next": "agent-reach route URL；使用已有浏览器/客户端搜索验证具体内容；需要账号时另按任务授权",
+    "hosts": [
+      "zhipin.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "browser",
+    "jina_auto": false,
+    "search_platforms": [
+      "boss"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "hackernews",
+    "scope": "Algolia HN Search API；含故事与评论",
+    "next": "agent-reach search hackernews \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "news.ycombinator.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "hackernews"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "stackoverflow",
+    "scope": "Stack Exchange API；可按站点切换",
+    "next": "agent-reach search stackoverflow \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "stackoverflow.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "stackoverflow"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "wikipedia",
+    "scope": "MediaWiki 搜索 API；中英文维基各取一份",
+    "next": "agent-reach search wikipedia \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "wikipedia.org"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "wikipedia",
+      "wikipedia"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "arxiv",
+    "scope": "arXiv Atom API；预印本元数据",
+    "next": "agent-reach search arxiv \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "arxiv.org"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "arxiv",
+      "arxiv"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "npm",
+    "scope": "npm registry 搜索接口",
+    "next": "agent-reach search npm \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "npmjs.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "npm",
+      "npm"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "dockerhub",
+    "scope": "Docker Hub 公开搜索接口",
+    "next": "agent-reach search dockerhub \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "hub.docker.com"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "dockerhub",
+      "dockerhub"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "crates",
+    "scope": "Rust crate 搜索接口",
+    "next": "agent-reach search crates \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "crates.io"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "crates",
+      "crates"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "openalex",
+    "scope": "OpenAlex 免费开放学术图谱，2.5 亿+ 作品，无需 key",
+    "next": "agent-reach search openalex \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "openalex.org"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "openalex",
+      "openalex"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "zhihu",
+    "scope": "公开问答/文章页面",
+    "next": "agent-reach search zhihu \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "zhihu.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "zhihu"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "csdn",
+    "scope": "公开技术文章",
+    "next": "agent-reach search csdn \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "csdn.net"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "csdn"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "juejin",
+    "scope": "公开技术文章",
+    "next": "agent-reach search juejin \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "juejin.cn"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "juejin"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "cnblogs",
+    "scope": "公开技术文章",
+    "next": "agent-reach search cnblogs \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "cnblogs.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "cnblogs"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "segmentfault",
+    "scope": "公开问答/文章",
+    "next": "agent-reach search segmentfault \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "segmentfault.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "segmentfault"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "oschina",
+    "scope": "公开资讯/博客",
+    "next": "agent-reach search oschina \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "oschina.net"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "oschina"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "infoq",
+    "scope": "公开技术资讯",
+    "next": "agent-reach search infoq \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "infoq.cn"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "infoq"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "36kr",
+    "scope": "公开商业资讯",
+    "next": "agent-reach search 36kr \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "36kr.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "36kr"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "toutiao",
+    "scope": "公开文章页",
+    "next": "agent-reach search toutiao \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "toutiao.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "toutiao"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "medium",
+    "scope": "公开文章",
+    "next": "agent-reach search medium \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "medium.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "medium"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "devto",
+    "scope": "公开文章",
+    "next": "agent-reach search devto \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "dev.to"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "devto"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "producthunt",
+    "scope": "公开产品页",
+    "next": "agent-reach search producthunt \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "producthunt.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "producthunt"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "gitee",
+    "scope": "公开仓库页",
+    "next": "agent-reach search gitee \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "gitee.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "gitee"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "sspai",
+    "scope": "公开文章",
+    "next": "agent-reach search sspai \"query\"",
+    "probe": {
+      "op": "route",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "sspai.com"
+    ],
+    "operations": [
+      "route",
+      "search"
+    ],
+    "tools": [
+      "cap-browser-mcp"
+    ],
+    "preferred": "direct",
+    "jina_auto": false,
+    "search_platforms": [
+      "sspai"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "searxng",
+    "scope": "自建/自配的 SearXNG；公共实例实测 12 个全不可用（反爬页或 429）",
+    "next": "agent-reach search searxng \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "searxng",
+      "searxng"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "huggingface",
+    "scope": "Hugging Face Hub 公开模型搜索 API（按下载量排序，免 Key）",
+    "next": "agent-reach search huggingface \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "huggingface.co"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "huggingface",
+      "huggingface"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  },
+  {
+    "id": "wikidata",
+    "scope": "Wikidata MediaWiki wbsearchentities API（中英文实体检索，免 Key）",
+    "next": "agent-reach search wikidata \"query\"",
+    "probe": {
+      "op": "search",
+      "url": null,
+      "expect": null
+    },
+    "hosts": [
+      "www.wikidata.org"
+    ],
+    "operations": [
+      "route",
+      "read",
+      "search"
+    ],
+    "tools": [
+      "curl"
+    ],
+    "preferred": "direct",
+    "jina_auto": true,
+    "search_platforms": [
+      "wikidata",
+      "wikidata"
+    ],
+    "search_note": "search availability is measured by `agent-reach selftest`, not asserted here"
+  }
+]

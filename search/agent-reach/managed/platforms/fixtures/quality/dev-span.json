@@ -1,0 +1,86 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-span",
+  "split": "dev",
+  "page_type": "documentation",
+  "url": "https://dev-span.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<article><table><thead><tr><th>名称</th><th>值</th></tr></thead><tbody><tr><th scope=\"row\" rowspan=\"2\">A</th><td>1</td></tr><tr><td>2</td></tr></tbody></table></article>",
+  "gold": {
+    "text": "名称 值\nA 1\n2",
+    "with": [
+      "名称",
+      "A 1",
+      "2"
+    ],
+    "without": [],
+    "tables": [
+      {
+        "grid": [
+          [
+            "名称",
+            "值"
+          ],
+          [
+            "A",
+            "1"
+          ],
+          [
+            "A",
+            "2"
+          ]
+        ],
+        "cells": [
+          {
+            "row": 0,
+            "column": 0,
+            "text": "名称",
+            "header": true,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 0,
+            "column": 1,
+            "text": "值",
+            "header": true,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 1,
+            "column": 0,
+            "text": "A",
+            "header": true,
+            "scope": "row",
+            "rowspan": 2,
+            "colspan": 1
+          },
+          {
+            "row": 1,
+            "column": 1,
+            "text": "1",
+            "header": false,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 2,
+            "column": 1,
+            "text": "2",
+            "header": false,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          }
+        ]
+      }
+    ]
+  }
+}

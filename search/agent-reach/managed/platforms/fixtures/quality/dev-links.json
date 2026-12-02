@@ -1,0 +1,25 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-links",
+  "split": "dev",
+  "page_type": "documentation",
+  "url": "https://dev-links.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<article>使用 <a href=\"/guide\">官方指南</a> 安装。</article>",
+  "gold": {
+    "text": "使用 官方指南 安装。",
+    "with": [
+      "官方指南"
+    ],
+    "without": [],
+    "links": [
+      {
+        "url": "https://dev-links.example.test/guide",
+        "text": "官方指南"
+      }
+    ]
+  }
+}

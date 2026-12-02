@@ -1,0 +1,20 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "holdout-shell",
+  "split": "holdout",
+  "page_type": "shell",
+  "url": "https://holdout-shell.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<body><div id=\"app\"></div><script>loadArticle()</script></body>",
+  "gold": {
+    "text": "",
+    "with": [],
+    "without": [
+      "loadArticle"
+    ]
+  },
+  "content_kind": "requires_rendering"
+}

@@ -1,0 +1,25 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-teaser",
+  "split": "dev",
+  "page_type": "service",
+  "url": "https://dev-teaser.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<main><h1>服务介绍</h1><article><p>简短预览。</p></article><section><h2>能力</h2><p>支持保存正文、代码和表格，并提供来源位置，方便核对每一段内容。</p></section><section><h2>范围</h2><p>仅处理公有页面，不读取账户信息；遇到动态页面会保留限制说明。</p></section></main>",
+  "gold": {
+    "text": "服务介绍\n简短预览。\n能力\n支持保存正文、代码和表格，并提供来源位置，方便核对每一段内容。\n范围\n仅处理公有页面，不读取账户信息；遇到动态页面会保留限制说明。",
+    "with": [
+      "支持保存正文、代码和表格",
+      "遇到动态页面会保留限制说明"
+    ],
+    "without": [],
+    "sections": [
+      "服务介绍",
+      "能力",
+      "范围"
+    ]
+  }
+}

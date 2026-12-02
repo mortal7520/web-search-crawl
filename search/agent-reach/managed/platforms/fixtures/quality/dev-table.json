@@ -1,0 +1,95 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "dev-table",
+  "split": "dev",
+  "page_type": "product",
+  "url": "https://dev-table.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<article><h1>价格</h1><table><tr><th>Plan</th><th>Price</th></tr><tr><td>Basic</td><td>Free</td></tr><tr><td>Pro</td><td>$10</td></tr></table></article>",
+  "gold": {
+    "text": "价格\nPlan Price\nBasic Free\nPro $10",
+    "with": [
+      "Basic",
+      "Free",
+      "Pro"
+    ],
+    "without": [],
+    "tables": [
+      {
+        "grid": [
+          [
+            "Plan",
+            "Price"
+          ],
+          [
+            "Basic",
+            "Free"
+          ],
+          [
+            "Pro",
+            "$10"
+          ]
+        ],
+        "cells": [
+          {
+            "row": 0,
+            "column": 0,
+            "text": "Plan",
+            "header": true,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 0,
+            "column": 1,
+            "text": "Price",
+            "header": true,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 1,
+            "column": 0,
+            "text": "Basic",
+            "header": false,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 1,
+            "column": 1,
+            "text": "Free",
+            "header": false,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 2,
+            "column": 0,
+            "text": "Pro",
+            "header": false,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          },
+          {
+            "row": 2,
+            "column": 1,
+            "text": "$10",
+            "header": false,
+            "scope": "",
+            "rowspan": 1,
+            "colspan": 1
+          }
+        ]
+      }
+    ]
+  }
+}

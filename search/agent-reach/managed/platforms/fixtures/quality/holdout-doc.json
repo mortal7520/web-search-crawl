@@ -1,0 +1,28 @@
+{
+  "schema": "agent-reach.quality-fixture/1",
+  "id": "holdout-doc",
+  "split": "holdout",
+  "page_type": "documentation",
+  "url": "https://holdout-doc.example.test/page",
+  "language": "zh/en",
+  "input_mode": "raw_html",
+  "provenance": "Self-authored synthetic HTML and independently specified gold, no external article text",
+  "license": "MIT (repository license)",
+  "html": "<main><h1>参考</h1><h2>运行</h2><pre>if ready:\n\tprint(\"就绪\")\n\n    # keep four spaces\n</pre><h2>说明</h2><p>完成后查看结果。</p></main>",
+  "gold": {
+    "text": "参考\n运行\nif ready:\n\tprint(\"就绪\")\n\n    # keep four spaces\n\n说明\n完成后查看结果。",
+    "with": [
+      "print(\"就绪\")",
+      "查看结果"
+    ],
+    "without": [],
+    "codes": [
+      "if ready:\n\tprint(\"就绪\")\n\n    # keep four spaces\n"
+    ],
+    "sections": [
+      "参考",
+      "运行",
+      "说明"
+    ]
+  }
+}

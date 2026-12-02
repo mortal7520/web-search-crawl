@@ -1,0 +1,52 @@
+[
+  {
+    "id": "heavy_boilerplate_article",
+    "url": "https://example.com/posts/context-engineering",
+    "kind": "extraction",
+    "html": "<html><head><title>Context Engineering</title></head><body><header><nav><a href='/'>Home</a> <a href='/pricing'>Pricing</a> <a href='/docs'>Docs</a> <a href='/login'>Sign In</a></nav></header><div class='cookie-banner' id='gdpr-modal'>We use cookies to improve your experience. Accept all cookies or manage preferences in privacy settings.</div><aside class='sidebar'><h4>Popular Posts</h4><ul><li><a href='/p1'>Post 1</a></li><li><a href='/p2'>Post 2</a></li><li><a href='/p3'>Post 3</a></li></ul></aside><article><h1>Why Context Offloading Stops Agent Rot</h1><p>Long-horizon research agents degrade rapidly when raw scraped web pages accumulate verbatim inside the context window. Pairwise attention dilutes across unrelated navigation links and boilerplate markup.</p><p>Production systems store full HTML snapshots and large table parses on disk and return compact file handles paired with character-offset passages. This keeps prefix tokens immutable so prompt caching stays hot across fifty sequential tool calls.</p></article><footer><p>Copyright 2026 Example Corp. Privacy Policy. Terms of Service. Unsubscribe from newsletter.</p></footer></body></html>",
+    "gold_text": "Why Context Offloading Stops Agent Rot Long-horizon research agents degrade rapidly when raw scraped web pages accumulate verbatim inside the context window. Pairwise attention dilutes across unrelated navigation links and boilerplate markup. Production systems store full HTML snapshots and large table parses on disk and return compact file handles paired with character-offset passages. This keeps prefix tokens immutable so prompt caching stays hot across fifty sequential tool calls.",
+    "min_f1": 0.78
+  },
+  {
+    "id": "nextjs_pages_hydration",
+    "url": "https://example.org/blog/nextjs-hydration",
+    "kind": "hydration",
+    "expected_source": "next_data",
+    "html": "<html><head><title>Hydration SPA</title></head><body><div id='__next'></div><script id='__NEXT_DATA__' type='application/json'>{\"props\":{\"pageProps\":{\"post\":{\"headline\":\"Extracting NextJS Pages Without Headless Chrome\",\"articleBody\":\"Modern SaaS documentation portals frequently ship empty DOM containers hydrated from embedded JSON state. Parsing __NEXT_DATA__ directly yields clean structured prose at zero browser startup latency while avoiding CSS hash drift.\"}}},\"buildId\":\"build-xyz\"}</script></body></html>",
+    "gold_text": "Extracting NextJS Pages Without Headless Chrome Modern SaaS documentation portals frequently ship empty DOM containers hydrated from embedded JSON state. Parsing __NEXT_DATA__ directly yields clean structured prose at zero browser startup latency while avoiding CSS hash drift.",
+    "min_f1": 0.80
+  },
+  {
+    "id": "react19_rsc_flight",
+    "url": "https://example.net/app/rsc-article",
+    "kind": "hydration",
+    "expected_source": "rsc_flight",
+    "html": "<html><head><title>RSC Flight</title></head><body><div id='root'></div><script>self.__next_f.push([1,\"1:[\\\"$\\\",\\\"div\\\",null,{\\\"children\\\":{\\\"headline\\\":\\\"Intercepting React Server Component Flight Streams\\\",\\\"body\\\":\\\"NextJS App Router applications stream serialized component trees through self.__next_f.push calls instead of legacy NEXT_DATA blobs. Decoding flight frames recovers authoritative documentation paragraphs in milliseconds.\\\"}}]\\n\"])</script></body></html>",
+    "gold_text": "Intercepting React Server Component Flight Streams NextJS App Router applications stream serialized component trees through self.__next_f.push calls instead of legacy NEXT_DATA blobs. Decoding flight frames recovers authoritative documentation paragraphs in milliseconds.",
+    "min_f1": 0.78
+  },
+  {
+    "id": "cjk_technical_blog",
+    "url": "https://zhuanlan.example.cn/p/998877",
+    "kind": "extraction",
+    "html": "<html><head><title>混合检索重排架构</title></head><body><nav>首页 发现 话题 登录 注册 客户端</nav><main><h1>混合检索与列表式重排工程实践</h1><p>倒数排名融合虽然不依赖分数归一化，但实验证明对超参十分敏感。引入最小最大归一化凸组合融合后，稀疏词法与稠密向量分数可以在小规模验证集上精确标定权重。</p><p>在纯 CPU 环境下使用轻量级 ONNX 重排模型进行精排，可以在不引入重型显存开销的前提下显著淘汰低质镜像站与冗余洗稿正文。</p></main><footer>关于我们 隐私政策 举报热线 版权所有</footer></body></html>",
+    "gold_text": "混合检索与列表式重排工程实践 倒数排名融合虽然不依赖分数归一化，但实验证明对超参十分敏感。引入最小最大归一化凸组合融合后，稀疏词法与稠密向量分数可以在小规模验证集上精确标定权重。 在纯 CPU 环境下使用轻量级 ONNX 重排模型进行精排，可以在不引入重型显存开销的前提下显著淘汰低质镜像站与冗余洗稿正文。",
+    "min_f1": 0.78
+  },
+  {
+    "id": "cloudflare_fake_200",
+    "url": "https://protected.example.com/data",
+    "kind": "challenge",
+    "status": 200,
+    "html": "<html><head><title>Just a moment...</title></head><body><div id='cf-browser-verification'>Checking if the site connection is secure</div><script src='https://challenges.cloudflare.com/turnstile/v0/api.js'></script></body></html>",
+    "expected_challenged": true
+  },
+  {
+    "id": "dense_api_reference",
+    "url": "https://docs.example.io/api/retry-policy",
+    "kind": "query_prune",
+    "query": "idempotency key retry backoff",
+    "must_contain": "idempotency",
+    "html": "<html><body><article><h1>API Reference</h1><h2>Authentication</h2><p>OAuth bearer tokens expire after 3600 seconds and must be rotated cleanly using the refresh endpoint. Always store client secrets encrypted at rest and validate scopes per request. Token revocation propagates across edge PoPs within seconds so clients must handle unauthorized retries cleanly. Session auditing logs include issuer, subject, audience, and key identifier claims for compliance.</p><p>Mutual TLS client certificates provide stronger workload identity for service-to-service traffic inside regulated environments. Certificate rotation schedules should overlap validity windows cleanly by at least forty-eight hours across all ingress gateways before revoking older trust anchors.</p><h2>Pagination</h2><p>Use cursor tokens rather than offset integers when traversing large immutable event streams. Cursor stability avoids skipped records when concurrent writers insert fresh items near the head of chronological collections. Clients should persist the next_cursor field opaquely without parsing internal timestamps or shard identifiers embedded by upstream storage engines.</p><p>Response envelopes include explicit page_size limits and boolean has_more flags so client SDK iterators terminate cleanly without polling past the tail of empty segments.</p><h2>Idempotency Key and Retry Backoff</h2><p>Clients sending mutating POST requests should attach an Idempotency-Key UUID header and apply exponential retry backoff with jitter on HTTP 429 or 503 responses.</p></article></body></html>"
+  }
+]

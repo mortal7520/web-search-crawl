@@ -1,0 +1,27 @@
+# Agent Reach tested dependency set
+# Usage:
+#   pip install -c constraints.txt -e .[dev]
+
+requests==2.32.5
+feedparser==6.0.12
+python-dotenv==1.2.1
+loguru==0.7.3
+PyYAML==6.0.3
+rich==14.3.2
+yt-dlp==2026.07.04
+yt-dlp-ejs==0.8.0
+
+# --- added 2026-10-14 with the reading-layer search/crawl expansion ---
+# ddgs: multi-engine web search (MIT). Used by platforms `engines`/`news`/`images`/`books`
+#       and as the second engine in the site-tier fallback chain.
+# gallery-dl: image/gallery crawler. Invoked as an external command for coverage
+#       reporting and gallery retrieval; not linked into the Python API.
+ddgs==9.16.0
+gallery-dl==1.32.16
+xhshow==0.2.0
+
+pytest==9.1.1
+ruff==0.15.1
+mypy==1.19.1
+types-requests==2.32.4.20260107
+types-PyYAML==6.0.12.20250915
