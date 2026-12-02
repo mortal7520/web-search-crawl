@@ -18,7 +18,7 @@ flowchart TD
 
 **Tech Stack:** Go `1.27.4`, Python `3.12.10`, SQLite WAL/FTS5, `sqlite-vec 0.1.9`, `usearch 2.26.6`, `pdf-oxide 0.3.78`, `xberg 1.5.5`, `wreq 0.13.0`, `impit 0.15.3`, `html-to-markdown 3.23.5+`, `selectolax 1.0.2`, `xxhash 3.8.2`, `rensa 0.6.0`, `simsimd 6.5.16`, `orjson 3.13.0`, `msgspec 0.23.0`, `warcio 1.8.2`, `llama.cpp b12921 win-vulkan-x64`, Windows `compact.exe` WOF.
 
-**Spec:** [`docs/DEEP-ARCHITECTURE-RFC-V2.md`](<file:///D:/workspace/web-search-crawl/docs/DEEP-ARCHITECTURE-RFC-V2.md>)
+**Spec:** [`docs/DEEP-ARCHITECTURE-RFC-V2.md`](../../DEEP-ARCHITECTURE-RFC-V2.md)
 
 ## Global Constraints
 - Windows 11 x64 (`i9-13900HX`, RTX 5070 Ti `12,227 MiB`, Driver `572.84`, Vulkan `1.4.303`, zero MSVC/Rust compiler, zero system CUDA/cuDNN in PATH).

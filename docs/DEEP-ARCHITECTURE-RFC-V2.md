@@ -1,8 +1,8 @@
 # RFC V2: `web-search-crawl` 百倍本地提速、体积减半与 2026 前沿能力演进架构
 
 > **状态：** `Implemented (Phases 5–8 Verified)`（已按 5 项最佳推荐方案完成全量落地、实机微基准闭环与对抗/自检验收）  
-> **前置基线：** [`DEEP-ARCHITECTURE-RFC.md`](<file:///D:/workspace/web-search-crawl/docs/DEEP-ARCHITECTURE-RFC.md>)（Phase 1–4 已完整落地并验证通过：`82/82` 单元测试、`9/9` 对抗验证、`43/43` 全量自检）  
-> **研究证据基线：** 6 路并发深度研究 + 红队独立核验（`262` 篇笔记外链 `0` 死链、报告 `128/128` 实测外链活跃可用 `errorCount: 0`），完整引证见 [`WebSearchCrawl百倍提速与体积减半深度架构调研.md`](<file:///D:/workspace/reports/WebSearchCrawl百倍提速与体积减半深度架构调研.md>) 与 [`_verification.md`](<file:///D:/workspace/research_notes/WebSearchCrawl百倍提速与体积减半深度架构调研/_verification.md>)。
+> **前置基线：** [`DEEP-ARCHITECTURE-RFC.md`](./DEEP-ARCHITECTURE-RFC.md)（Phase 1–4 已完整落地并验证通过：`82/82` 单元测试、`9/9` 对抗验证、`43/43` 全量自检）  
+> **研究证据基线：** 6 路并发深度研究 + 红队独立核验（`262` 篇笔记外链 `0` 死链、报告 `128/128` 实测外链活跃可用 `errorCount: 0`，完整外部引证归档于本地研究报告 `WebSearchCrawl百倍提速与体积减半深度架构调研.md` 与 `_verification.md`）。
 
 ---
 

@@ -2,7 +2,7 @@
 
 > **状态：** `Implemented (Phases 1–4 Verified)`  
 > **基准代码库：** `D:\workspace\web-search-crawl`（已按拍板架构完整落地 Phase 1–4 工程升级并通过本地、上游、黄金评估集与对抗式校验）  
-> **研究证据基线：** 6 路并发一手技术侦察 + 红队对抗审计，详尽引证与版本核验见 [`AI检索爬虫与深度研究工程架构调研.md`](<file:///D:/workspace/reports/AI检索爬虫与深度研究工程架构调研.md>) 及 [`_verification.md`](<file:///D:/workspace/research_notes/AI检索爬虫与深度研究工程架构调研/_verification.md>)。
+> **研究证据基线：** 6 路并发一手技术侦察 + 红队对抗审计（完整外部引证与版本核验归档于本地研究报告 `AI检索爬虫与深度研究工程架构调研.md` 与 `_verification.md`）。
 
 ---
 
@@ -79,7 +79,7 @@ flowchart TD
 ### 1.2 子系统二：域名亲和策略、常驻热浏览器池与 RSC/XHR 载荷拦截
 
 **红队纠偏（硬约束）：**  
-依据 [`_verification.md`](<file:///D:/workspace/research_notes/AI检索爬虫与深度研究工程架构调研/_verification.md>) 对上游发布资产的实时核验，**`Lightpanda 1.0.6` 仅发布 Linux 与 macOS 二进制包，官方明确无任何 Windows 原生包，且 Issue [`#882`](<https://github.com/lightpanda-io/browser/issues/882>) 确认其尚不支持多上下文/多页面隔离**。因此绝不将 Lightpanda 纳入 Windows 原生执行层；仅可将其作为**显式启用的 WSL2 (`Ubuntu-24.04`) / Linux 容器单任务隔离旁路**。
+依据红队核验记录（`_verification.md`）对上游发布资产的实时核验，**`Lightpanda 1.0.6` 仅发布 Linux 与 macOS 二进制包，官方明确无任何 Windows 原生包，且 Issue [`#882`](<https://github.com/lightpanda-io/browser/issues/882>) 确认其尚不支持多上下文/多页面隔离**。因此绝不将 Lightpanda 纳入 Windows 原生执行层；仅可将其作为**显式启用的 WSL2 (`Ubuntu-24.04`) / Linux 容器单任务隔离旁路**。
 
 **新增模块设计：**
 1. **域名引擎亲和表（`crawl/domain_policy.py`）**：
@@ -118,7 +118,7 @@ flowchart TD
    - **L2（多栏目/检索聚焦页面）：** 复用与扩展已安装 [`Crawl4AI` `0.9.6`](<https://github.com/unclecode/crawl4ai>) 的 `PruningContentFilter`（按文字/标签密度动态裁剪模板区块，将 `F1` 从 `0.513` 拉升至 `0.790`）与基于当前检索词的 `BM25ContentFilter`（[Crawl4AI Markdown Generation](<https://docs.crawl4ai.com/core/markdown-generation/>)），按需保留高相关段落；辅以 [`Defuddle` `0.19.13`](<https://github.com/kepano/defuddle>)（MIT）提取结构化元信息（并规避其已知 Quarto 表格头问题 `#395`）。
    - **L3（结构化零 LLM 提取）：** 在站点重复采集场景采用 `JsonCssExtractionStrategy`（[Crawl4AI No-LLM Strategies](<https://docs.crawl4ai.com/extraction/no-llm-strategies/>)）与 Scrapling 元素自适应指纹自愈（[`Scrapling` `0.5.2`](<https://github.com/D4Vinci/Scrapling>) BSD-3-Clause）或 RSC/XHR 载荷直解。暂不引入 `ReaderLM-v2`（因其 `cc-by-nc-4.0` 非商业许可限制且单页推理高达 `10.4 s`）。
 2. **Permissive-First 复杂文档解析旁路（`crawl/doc_pipeline.py`）：**
-   鉴于 [`_verification.md`](<file:///D:/workspace/research_notes/AI检索爬虫与深度研究工程架构调研/_verification.md>) 揭露的重大许可与基准冲突——[`MinerU` `4.2.3`](<https://raw.githubusercontent.com/opendatalab/MinerU/master/LICENSE.md>) 采用 `LicenseRef-MinerU-Open-Source`（强制在线服务 UI/文档署名及 >1 亿 MAU 或 >2,000 万美元月收商业门槛），[`Marker` `2.2.1`](<https://github.com/datalab-to/marker>) 模型权重绑定 `OpenRAIL-M` 且其 `OmniParseBench` 与 OpenDataLab `OmniDocBench` 存在版本错位与厂商对立自测偏置（[Real5-OmniDocBench](<https://arxiv.org/abs/2603.04205>)）——本架构确立如下**分流路由**：
+   鉴于红队核验记录（`_verification.md`）揭露的重大许可与基准冲突——[`MinerU` `4.2.3`](<https://raw.githubusercontent.com/opendatalab/MinerU/master/LICENSE.md>) 采用 `LicenseRef-MinerU-Open-Source`（强制在线服务 UI/文档署名及 >1 亿 MAU 或 >2,000 万美元月收商业门槛），[`Marker` `2.2.1`](<https://github.com/datalab-to/marker>) 模型权重绑定 `OpenRAIL-M` 且其 `OmniParseBench` 与 OpenDataLab `OmniDocBench` 存在版本错位与厂商对立自测偏置（[Real5-OmniDocBench](<https://arxiv.org/abs/2603.04205>)）——本架构确立如下**分流路由**：
    - **默认零显存主通道（MIT）：** Office (`DOCX`/`PPTX`/`XLSX`)、轻量文本走已安装的 [`MarkItDown` `0.1.9`](<https://github.com/microsoft/markitdown>)（MIT）；数字原生 PDF、科研论文结构化解析升级为 Windows 原生纯 CPU 可运行的 [`IBM Docling` `2.155.0`](<https://github.com/docling-project/docling>)（MIT，RT-DETR + TableFormer，支持输出带精确层级区块的 JSON/Markdown，[arXiv:2501.17887](<https://arxiv.org/abs/2501.17887>)）。
    - **重型复杂公式/扫描件增强通道（Apache-2.0，按需可选）：** 仅当 Docling 检测到低文本密度（扫描影印 PDF）或高密度数学公式/跨页合并表时，定向路由至 [`PaddleOCR-VL-1.6`](<https://github.com/PaddlePaddle/PaddleOCR>)（`0.9B` 专用 VLM，`Apache-2.0`，OmniDocBench 综合 **`96.34`**、公式 CDM `97.53`、表格 TEDS `94.76`，原生兼容 Windows/Linux）。
 
