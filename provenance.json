@@ -1,0 +1,124 @@
+{
+  "schema_version": "3.0",
+  "spdx_allowlist": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "PSF-2.0",
+    "Python-2.0",
+    "0BSD",
+    "Unlicense",
+    "MPL-2.0"
+  ],
+  "quarantined_opt_in_packages": {
+    "zendriver": {
+      "spdx": "AGPL-3.0-only",
+      "policy": "cli_opt_in_only_never_default"
+    },
+    "flashrank": {
+      "spdx": "Apache-2.0",
+      "weights_spdx": "CC-BY-SA-4.0",
+      "policy": "online_cache_only_never_bundled"
+    },
+    "gallery-dl": {
+      "spdx": "GPL-2.0-only",
+      "policy": "standalone_subprocess_cli_only"
+    },
+    "mutagen": {
+      "spdx": "GPL-2.0-or-later",
+      "policy": "standalone_subprocess_cli_only_via_yt_dlp"
+    }
+  },
+  "core_components": [
+    {
+      "id": "capsule.transport_pool",
+      "slot": "transport",
+      "upstream": ["0x676e67/wreq-python@0.13.0", "deedy5/primp@2.0.1", "lexiforest/curl_cffi@0.17.0"],
+      "spdx": "Apache-2.0 AND MIT",
+      "capsule_path": "wsc/capsules/transport_pool.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.edge_negotiator",
+      "slot": "edge",
+      "upstream": ["cloudflare/markdown-for-agents", "ietf-wg-aipref/draft-ietf-aipref-attach-05"],
+      "spdx": "MIT",
+      "capsule_path": "wsc/capsules/edge_negotiator.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.identity_coherence",
+      "slot": "stealth",
+      "upstream": ["daijro/browserforge@1.2.4", "daijro/camoufox@0.5.9", "CloakHQ/CloakBrowser@0.7.3"],
+      "spdx": "Apache-2.0 AND MIT",
+      "capsule_path": "wsc/capsules/identity_coherence.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.shadow_api_replay",
+      "slot": "shadow_api",
+      "upstream": ["unbrowse-ai/unbrowse@13.1.0-pattern", "arXiv:2604.00694"],
+      "spdx": "MIT",
+      "capsule_path": "wsc/capsules/shadow_api_replay.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.async_browser_pool",
+      "slot": "browser",
+      "upstream": ["Kaliiiiiiiiii-Vinyzu/patchright-python@1.64.4", "autoscrape-labs/pydoll@3.0.1", "webmachinelearning/webmcp"],
+      "spdx": "Apache-2.0 AND MIT",
+      "capsule_path": "wsc/capsules/async_browser_pool.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.single_pass_distiller",
+      "slot": "distiller",
+      "upstream": ["rushter/selectolax@1.0.2", "Goldziher/html-to-markdown@3.23.5", "adbar/trafilatura@2.4.0"],
+      "spdx": "MIT AND Apache-2.0",
+      "capsule_path": "wsc/capsules/single_pass_distiller.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.neuro_extractor",
+      "slot": "extractor",
+      "upstream": ["unclecode/crawl4ai@0.9.6-schema-ast", "D4Vinci/Scrapling@0.5.2"],
+      "spdx": "Apache-2.0 AND BSD-3-Clause",
+      "capsule_path": "wsc/capsules/neuro_extractor.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.bandit_frontier",
+      "slot": "frontier",
+      "upstream": ["spider-rs/spider@2.54.3-patterns", "doi:10.1145/1242572.1242592"],
+      "spdx": "MIT",
+      "capsule_path": "wsc/capsules/bandit_frontier.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.mrl_memory_graph",
+      "slot": "memory",
+      "upstream": ["asg017/sqlite-vec@0.1.9", "unum-cloud/USearch@2.26.6", "Qwen/Qwen3-Embedding-0.6B"],
+      "spdx": "MIT AND Apache-2.0",
+      "capsule_path": "wsc/capsules/mrl_memory_graph.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.hedged_search",
+      "slot": "search",
+      "upstream": ["Panniantong/Agent-Reach@1.6.1"],
+      "spdx": "MIT",
+      "capsule_path": "wsc/capsules/hedged_search.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.lightpanda_wsl",
+      "slot": "browser",
+      "upstream": ["lightpanda-io/browser@nightly-wsl"],
+      "spdx": "Apache-2.0",
+      "capsule_path": "crawl/engines/lightpanda_wsl_engine.py",
+      "max_loc": 250
+    }
+  ]
+}

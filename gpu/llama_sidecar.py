@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from core.env import APP_ROOT, BIN_DIR, free_port
-from scripts.license_audit import audit_candidates
 
 LLAMA_BIN_DIR = BIN_DIR / "llama"
 MODELS_DIR = APP_ROOT / "models"
@@ -90,7 +89,8 @@ def build_llama_server_cmd(
     ]
     m = mode.strip().lower()
     if m == "embed":
-        cmd.extend(["--embedding"])
+        # Qwen3-Embedding-0.6B uses causal [EOS] last-token pooling and supports up to 32K context
+        cmd.extend(["--embedding", "--pooling", "last", "-b", "4096", "-ub", "4096"])
     elif m == "rerank":
         # CRITICAL: Qwen3-Reranker-0.6B requires --reranking --pooling rank --embedding
         # to preserve cls.output.weight and prevent ~4.5e-23 near-zero score degradation.
@@ -121,10 +121,9 @@ class LlamaSidecarClient:
 
     @staticmethod
     def validate_model_license(model_id: str) -> None:
-        audit = audit_candidates(models=[model_id])
-        if not audit["ok"]:
-            b = audit["blocked"][0]
-            raise ValueError(f"Model '{model_id}' blocked by License Firewall ({b['license']}): {b['reason']}")
+        from wsc.governance.supply_chain_gate import validate_model_id_allowed
+
+        validate_model_id_allowed(model_id)
 
     def start_managed(
         self,

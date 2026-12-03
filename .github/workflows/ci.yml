@@ -59,9 +59,19 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -DryRun -Profile full -WithBrowsers -SyncClients
 
-      - name: Run core, daemon, Rust compute, frontier, and license unit tests
+      - name: Run core, daemon, Rust compute, frontier, license, and v3 modular unit tests
         shell: pwsh
-        run: '& "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m pytest tests/test_core.py tests/test_v2_daemon_and_cli.py tests/test_v2_frontier_capabilities.py tests/test_v2_rust_compute.py tests/test_v2_slim_and_license.py -v --tb=short'
+        run: '& "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m pytest tests/test_core.py tests/test_v2_daemon_and_cli.py tests/test_v2_frontier_capabilities.py tests/test_v2_rust_compute.py tests/test_v2_slim_and_license.py tests/test_v3_modular_10x.py -v --tb=short'
+
+      - name: Enforce v3 tach.toml AST boundary & 250-LOC capsule gate
+        shell: pwsh
+        run: '& "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m wsc.governance.boundary_guard'
+
+      - name: Run offline ISO-28500 WARC contracts & Shadow A/B benchmark gate
+        shell: pwsh
+        run: |
+          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m wsc.governance.warc_contracts
+          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m wsc.governance.ab_bench
 
       - name: Enforce strict permissive License Firewall
         shell: pwsh

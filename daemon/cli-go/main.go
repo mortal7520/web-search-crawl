@@ -158,8 +158,12 @@ Usage:
   wsc fetch <url> [--engine E]       Fetch URL via warm daemon
   wsc doc <path> [--doc-deep]        Convert PDF/Office via pdf_oxide/xberg/docling
   wsc watch list                     List active zero-token semantic watches
-  wsc graph <query>                  Query 3-table SQLite PPR knowledge graph
+  wsc graph <query>                  Query 3-table SQLite 2-hop ego PPR knowledge graph
   wsc warc replay <url>              Deterministic offline ISO 28500 WARC replay
+  wsc capsules                       Inspect active vs detached v3.0 capability slots
+  wsc audit                          Run tach.toml AST boundary & SPDX license allowlist gate
+  wsc canary                         Run offline WARC declarative contract suite
+  wsc bench ab                       Run v2 vs v3 shadow A/B benchmark suite
 `)
 }
 
@@ -304,6 +308,38 @@ func main() {
 			os.Exit(2)
 		}
 		rc, out, err := dispatch("warc_replay", map[string]any{"url": args[2]})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(out)
+		os.Exit(rc)
+	case "capsules":
+		rc, out, err := dispatch("capsules", map[string]any{})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(out)
+		os.Exit(rc)
+	case "audit":
+		rc, out, err := dispatch("audit", map[string]any{"strict": true})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(out)
+		os.Exit(rc)
+	case "canary":
+		rc, out, err := dispatch("canary", map[string]any{})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(out)
+		os.Exit(rc)
+	case "bench":
+		rc, out, err := dispatch("bench_ab", map[string]any{"iterations": 25})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from core.env import STATE_DIR
+from core.sqlite_util import close_owner, connect_wal
 from .models import domain_of
 
 _LOCK = threading.RLock()
-_CONNS: dict[str, sqlite3.Connection] = {}
 
 TIER_ORDER = ("http", "pool", "scrapling", "c4ai", "browser")
 
@@ -41,45 +41,25 @@ def get_affinity_path(db_path: str | Path | None = None) -> Path:
     return STATE_DIR / "domain_affinity.db"
 
 
+_AFFINITY_SCHEMA_SQL = """CREATE TABLE IF NOT EXISTS domain_affinity (
+    domain TEXT PRIMARY KEY,
+    preferred_tier TEXT NOT NULL,
+    extraction_mode TEXT DEFAULT 'auto',
+    challenge_rate REAL DEFAULT 0.0,
+    first_try_ok_rate REAL DEFAULT 1.0,
+    ewma_latency_ms REAL DEFAULT 0.0,
+    sample_count INT DEFAULT 0,
+    updated_at REAL NOT NULL,
+    ttl_until REAL NOT NULL
+)"""
+
+
 def _connect(path: Path) -> sqlite3.Connection:
-    key = str(path.resolve())
-    with _LOCK:
-        conn = _CONNS.get(key)
-        if conn is not None:
-            return conn
-        path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            str(path),
-            timeout=10.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS domain_affinity (
-                domain TEXT PRIMARY KEY,
-                preferred_tier TEXT NOT NULL,
-                extraction_mode TEXT DEFAULT 'auto',
-                challenge_rate REAL DEFAULT 0.0,
-                first_try_ok_rate REAL DEFAULT 1.0,
-                ewma_latency_ms REAL DEFAULT 0.0,
-                sample_count INT DEFAULT 0,
-                updated_at REAL NOT NULL,
-                ttl_until REAL NOT NULL
-            )"""
-        )
-        _CONNS[key] = conn
-        return conn
+    return connect_wal(path, owner="domain_policy", init_sql=(_AFFINITY_SCHEMA_SQL,))
 
 
 def close_connections() -> None:
-    with _LOCK:
-        for conn in list(_CONNS.values()):
-            with contextlib.suppress(Exception):
-                conn.close()
-        _CONNS.clear()
+    close_owner("domain_policy")
 
 
 def choose_tier(

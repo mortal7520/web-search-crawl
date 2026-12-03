@@ -6,9 +6,13 @@ import contextlib
 import ipaddress
 import re
 import socket
+import threading
+import time
 import urllib.parse
 
 ALLOWED_SCHEMES = frozenset({"http", "https"})
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_SAFETY_CACHE: dict[tuple[str, int], tuple[bool, float]] = {}
 
 # CGNAT 100.64.0.0/10 is not classified as private by Python's is_private on older defs,
 # and benchmark/test/reserved ranges should also be blocked for public fetches.
@@ -31,12 +35,13 @@ class NetGuardError(ValueError):
 
 
 def scrub_credentials(text: str) -> str:
-    """Scrub embedded URL credentials and common bearer/basic/cookie/GitHub tokens from text."""
+    """Scrub embedded URL credentials and bearer/basic/cookie/API-key/cloud tokens from text."""
     s = str(text or "")
     s = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@", r"\1***:***@", s)
     s = re.sub(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s;,'\"]+", r"\1***", s)
     s = re.sub(r"(?i)(cookie\s*[:=]\s*)[^\r\n]+", r"\1***", s)
-    s = re.sub(r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})", "***", s)
+    s = re.sub(r"(?i)\b(x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\s*([:=])\s*[^\s;,'\"&]+", r"\1\2***", s)
+    s = re.sub(r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9._-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,})", "***", s)
     return s
 
 
@@ -65,15 +70,34 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
 
 
 def is_safe_subresource_url(url: str, *, allow_private: bool = False) -> bool:
-    """Fast scheme + host + literal-IP check for browser subresources (data/blob excluded unless public http/https)."""
+    """Scheme + host + literal-IP + 60s TTL-cached DNS check blocking DNS-rebinding subresources."""
     low = str(url or "").strip().lower()
     if low.startswith(("data:", "blob:", "about:")):
         return True
     try:
         validate_public_url(url, allow_private=allow_private, resolve_dns=False)
-        return True
     except NetGuardError:
         return False
+    if allow_private:
+        return True
+    parts = urllib.parse.urlsplit(str(url).strip())
+    host = (parts.hostname or "").strip().rstrip(".").lower()
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_SAFETY_CACHE.get((host, port))
+        if cached is not None and cached[1] > now:
+            return cached[0]
+    try:
+        validate_public_url(url, allow_private=False, resolve_dns=True)
+        ok = True
+    except NetGuardError:
+        ok = False
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_SAFETY_CACHE) > 2048:
+            _DNS_SAFETY_CACHE.clear()
+        _DNS_SAFETY_CACHE[(host, port)] = (ok, now + 60.0)
+    return ok
 
 
 def install_playwright_route_guard(page, *, allow_private: bool = False) -> bool:

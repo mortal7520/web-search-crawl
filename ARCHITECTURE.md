@@ -1,37 +1,56 @@
-# Web Search & Crawler Stack — Five-Layer Architecture (Windows Native)
+# Web Search & Crawler Stack — v3.0 Modular Microkernel & Five-Layer Architecture (Windows Native)
 
 ## Overview
 
-`D:\workspace\web-search-crawl` is a Windows-native, upstream-upgraded unification of the WSL web search, scraping, anti-detection browser, and GitHub reconnaissance stack. All mutable runtime assets, virtual environments, Node packages, browser binaries, caches, state, logs, and configuration backups live under `D:\Apps\WebSearchCrawl` so `C:` remains clean and WSL remains completely untouched.
+`D:\workspace\web-search-crawl` is a Windows-native, strictly modular and detachable web search, scraping, anti-detection browser, and GitHub reconnaissance microkernel. All mutable runtime assets, virtual environments, Node packages, browser binaries, caches, state, logs, and private machine overlays (`D:\Apps\WebSearchCrawl\local\overlay.toml`) live under `D:\Apps\WebSearchCrawl` so `C:` remains clean and WSL remains untouched.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ Layer 5: Agent Integration (skill/, telemetry/, evals/, scripts/)       │
-│   5 Native MCPs (AGY/Codex/Claude) + 5 Skill Mirrors + 7 Rule Surfaces  │
-│   + 32 PATH shims (incl. Go wsc.exe) + License Firewall + WOF Compactor │
+│ Layer 5: Agent Integration & Governance (wsc/governance/, skill/, evals)│
+│   5 Native MCPs (WSC_MCP_PROFILE=core|standard|full) + tach.toml AST    │
+│   + SPDX Allowlist/CycloneDX 1.5 SBOM + .warc.gz Contracts + A/B Bench  │
 ├─────────────────────────────────────────────────────────────────────────┤
-│ V2 Control & GPU Planes (daemon/, gpu/)                                 │
-│   Go 1.27.4 wsc.exe -> 127.0.0.1 Keep-Alive Warm Daemon (/v1/dispatch,  │
-│   Streamable HTTP MCP 2025-11-25 /mcp, SEP-1686 tasks, /ui)             │
-│   + llama.cpp b12921 win-vulkan-x64 GPU Sidecar (Zero PyTorch)          │
+│ v3 Detachable Microkernel (wsc/ + modules.toml + local/overlay.toml)    │
+│   contracts.py (0-dep) -> slots.py (pluggy 1.7) -> registry -> bus      │
+│   10 Isolated <=250-LOC Capsules (ACTIVE | DETACHED | DEGRADED_NO_DEP)  │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Control & GPU Planes (daemon/, gpu/)                                    │
+│   Go 1.27.4 wsc.exe (capsules/audit/canary/bench ab) -> Warm Daemon     │
+│   + llama.cpp b12921 win-vulkan-x64 (--pooling last/rank, GBNF)         │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Layer 4: Specialized Research & Social Bridges (recon/, scripts/*_wrap) │
 │   gh_recon + github/context7/deepwiki MCPs + mcporter (7 servers)       │
 │   + opencli (171, on-demand Chrome) + twitter_wrapper + uv-tools        │
 ├───────────────────────────────┬─────────────────────────────────────────┤
-│ Layer 1: Full-Web Search      │ Layer 2 + Frontier: Crawl & Memory      │
-│   search/agent-reach/ (59)    │   crawl/ + memory/ (FTS5+vec/usearch)   │
-│   query_intel/rensa/rerank    │   extract/ + watch/ + media/ + warcio   │
-│   BanditRouter + deep_loop v2 │   pdf_oxide -> xberg -> warm Docling    │
+│ Layer 1: Hedged Web Search    │ Layer 2 + Frontier: Crawl & Memory      │
+│   search/agent-reach/ (59)    │   H2/H3 Pool + Edge Markdown + RSC:1    │
+│   Intent Pruning + Quorum     │   Shadow API Replay + Row-AST + 0-tok   │
+│   In-Proc Fetch + Cache Bandit│   4x16 Pigeonhole SimHash + MRL Memory  │
 ├───────────────────────────────┴─────────────────────────────────────────┤
-│ Layer 3: Native Anti-Detect & Agent Browsers (browser/, node-tools/bin) │
-│   best (CloakBrowser primary -> fp-chromium fallback) | pool(Patchright)│
-│   | camoufox (D: junction) | cdp | pydoll | zendriver + agent/pinchtab  │
+│ Layer 3: Coherent Stealth & Async CDP Browser Pool (browser/)           │
+│   Chrome 158 Coherence | Async Multi-Context CDP + 140ms Event Settle   │
+│   + W3C WebMCP | CloakBrowser -> fp-chromium | Camoufox | pydoll        │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Layer 0: Shared Backbone (core/)                                        │
 │   env.py | net_guard.py | subproc.py | locking.py | envelope.py | sql   │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+## v3.0 Microkernel & Detachable Capsules (`wsc/`)
+
+- **Zero-Coupling Kernel**: `wsc/contracts.py` (stdlib-only frozen dataclasses), `wsc/slots.py` (`pluggy 1.7.0` typed hookspecs), `wsc/registry.py` (reads `modules.toml` -> `D:\Apps\WebSearchCrawl\local\overlay.toml` -> `WSC_DISABLE_CAPSULES`), and `wsc/bus.py` (`AsyncWriteBehindBus` decoupling hot crawl workers from SQLite WAL, `.warc.gz`, memory, and knowledge-graph persistence).
+- **10 Isolated `<= 250 LOC` Capsules (`wsc/capsules/`)**:
+  1. `transport_pool.py`: Persistent HTTP/2 & HTTP/3 session pooling (`PinnedCurlSessionPool` + `CurlOpt.RESOLVE` SSRF DNS-rebinding lock + `H2OriginTracker` + Zstd + cached `wreq`/`primp`).
+  2. `edge_negotiator.py`: Cloudflare `Accept: text/markdown` edge negotiation, Next.js `RSC: 1` direct HTTP Flight extraction, `/llms.txt` + `/_llms/*` shard harvesting, and IETF `aipref` / `Content-Signal` `use=immediate` retention enforcement.
+  3. `identity_coherence.py`: Coherent Chrome 158 TLS/HTTP2/Client-Hints (`Sec-CH-UA` GREASE, `image/jxl`) eliminating the `Chrome/141` mismatch.
+  4. `shadow_api_replay.py`: `Unbrowse`-style (`arXiv:2604.00694`) parameterized XHR/GraphQL/RSC discovery and sub-10ms pure-HTTP replay with automatic auth-header scrubbing and 2-strike self-invalidation.
+  5. `async_browser_pool.py`: Multi-context async Patchright CDP multiplexer (`8` concurrent contexts on 1 Chromium), `140ms` `MutationObserver + rAF` event settle, and W3C `WebMCP` (`navigator.modelContext` / `form[toolname]`) untrusted tool discovery.
+  6. `single_pass_distiller.py`: Single-pass C-speed `selectolax.lexbor` DOM parse + Hydration-first + `defuddle` KaTeX/MathML `$...$` preservation + Rust `html-to-markdown` (`9.19x` faster than v2 double-Trafilatura, `1.000` 4-gram F1).
+  7. `neuro_extractor.py`: Row-AST (`baseSelector` + `+ tr` sibling merge) eliminating ragged-table column skew, WAF challenge guard, `<12ms` zero-token `Scrapling`-style structural relocation, and automatic Tier-B GBNF -> Tier-A CSS writeback.
+  8. `bandit_frontier.py`: Per-host non-blocking token buckets (`950ms -> 0ms` across 20 hosts), Manku `4x16-bit` Pigeonhole `WITHOUT ROWID` SQLite SimHash (`O(1)` exact `d <= 3` lookup across millions of pages), and Discounted Thompson Sampling over URL templates.
+  9. `mrl_memory_graph.py`: Matryoshka (`MRL`) `1024d -> 128d` vector slicing + L2 normalization, asymmetric `Instruct:` query prefixes, `$0` AST breadcrumbs (`[Title | Host | Section]`), watermarked USearch HNSW checkpoints, and 2-hop bounded ego-subgraph PPR.
+  10. `hedged_search.py`: Intent-routed platform pruning (`14 -> 3..5` sources), normalized SQLite search cache with BanditRouter telemetry writeback, and quorum-hedged cancellation.
+- **Auditability & Governance (`wsc/governance/`)**: `boundary_guard.py` (`<200ms` AST `tach.toml` boundary & `<=250 LOC` capsule gate), `supply_chain_gate.py` (SPDX allowlist across `222` installed wheels + CycloneDX 1.5 SBOM + `provenance.json` verifier), `warc_contracts.py` (`<0.5s` zero-network ISO 28500 `.warc.gz` contracts + 3-bucket canary triage), and `ab_bench.py` (`wsc bench ab` head-to-head v2-vs-v3 verifier with SHA-256 receipt).
 
 ## Layer Contracts
 

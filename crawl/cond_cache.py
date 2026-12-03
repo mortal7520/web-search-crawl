@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from core.env import STATE_DIR
+from core.sqlite_util import close_owner, connect_wal
 from .models import Page, normalize_url
 
 _LOCK = threading.RLock()
-_CONNS: dict[str, sqlite3.Connection] = {}
 
 _IMMUTABLE_HOST_HINTS = ("arxiv.org", "docs.", "developer.", "rfc-editor.org", "w3.org", "pypi.org", "github.com")
 _VOLATILE_PATH_HINTS = ("/news", "/search", "/trending", "/hot", "/latest", "/feed", "/live")
@@ -152,51 +152,31 @@ def get_cache_path(db_path: str | Path | None = None) -> Path:
     return STATE_DIR / "cond_cache.db"
 
 
+_COND_SCHEMA_SQL = """CREATE TABLE IF NOT EXISTS cond_cache (
+    url_norm TEXT PRIMARY KEY,
+    etag TEXT DEFAULT '',
+    last_modified TEXT DEFAULT '',
+    sha256 TEXT DEFAULT '',
+    simhash64 TEXT DEFAULT '',
+    status INT DEFAULT 200,
+    engine TEXT DEFAULT 'http',
+    title TEXT DEFAULT '',
+    markdown TEXT DEFAULT '',
+    text TEXT DEFAULT '',
+    links_json TEXT DEFAULT '[]',
+    content_type TEXT DEFAULT '',
+    fetched_at REAL NOT NULL,
+    ttl_sec REAL NOT NULL,
+    hits INT DEFAULT 0
+)"""
+
+
 def _connect(path: Path) -> sqlite3.Connection:
-    key = str(path.resolve())
-    with _LOCK:
-        conn = _CONNS.get(key)
-        if conn is not None:
-            return conn
-        path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            str(path),
-            timeout=10.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS cond_cache (
-                url_norm TEXT PRIMARY KEY,
-                etag TEXT DEFAULT '',
-                last_modified TEXT DEFAULT '',
-                sha256 TEXT DEFAULT '',
-                simhash64 TEXT DEFAULT '',
-                status INT DEFAULT 200,
-                engine TEXT DEFAULT 'http',
-                title TEXT DEFAULT '',
-                markdown TEXT DEFAULT '',
-                text TEXT DEFAULT '',
-                links_json TEXT DEFAULT '[]',
-                content_type TEXT DEFAULT '',
-                fetched_at REAL NOT NULL,
-                ttl_sec REAL NOT NULL,
-                hits INT DEFAULT 0
-            )"""
-        )
-        _CONNS[key] = conn
-        return conn
+    return connect_wal(path, owner="cond_cache", init_sql=(_COND_SCHEMA_SQL,))
 
 
 def close_connections() -> None:
-    with _LOCK:
-        for conn in list(_CONNS.values()):
-            with contextlib.suppress(Exception):
-                conn.close()
-        _CONNS.clear()
+    close_owner("cond_cache")
 
 
 def _row_to_page(row: tuple, url_fallback: str, cache_kind: str) -> Page:

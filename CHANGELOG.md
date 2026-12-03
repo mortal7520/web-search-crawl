@@ -2,6 +2,33 @@
 
 All notable changes to WebSearchCrawl are documented in this file.
 
+## [3.0.0] - 2026-12-02
+
+### Added
+- **Detachable Microkernel (`wsc/`, `modules.toml`, `SPEC.md`, `D:\Apps\WebSearchCrawl\local\overlay.toml`)**: Zero-dependency `wsc/contracts.py`, typed `pluggy 1.7.0` `wsc/slots.py`, overlay-aware `wsc/registry.py` (`ACTIVE | DETACHED | DEGRADED_NO_DEP` via `WSC_DISABLE_CAPSULES` or `overlay.toml`), and `AsyncWriteBehindBus` (`wsc/bus.py`).
+- **10 Isolated `<= 250 LOC` High-Impact Capsules (`wsc/capsules/`)**:
+  - `transport_pool`: Persistent HTTP/2 & HTTP/3 session pool with per-hop `CurlOpt.RESOLVE` DNS-rebinding protection, `H2OriginTracker`, Zstd negotiation, and cached `wreq`/`primp` clients.
+  - `edge_negotiator`: `Accept: text/markdown` edge negotiation, Next.js `RSC: 1` pure-HTTP Flight streaming, `/llms.txt` + `/_llms/*` shard harvesting, and IETF `aipref` / `Content-Signal` (`use=immediate`) compliance.
+  - `identity_coherence`: Chrome 158 TLS/HTTP2/Client-Hints header coherence (`Sec-CH-UA` GREASE + `image/jxl`).
+  - `shadow_api_replay`: `Unbrowse` (`arXiv:2604.00694`) parameterized XHR/GraphQL/RSC learning and pure-HTTP replay with automatic auth-header scrubbing.
+  - `async_browser_pool`: Multi-context async Patchright CDP multiplexer (`8` concurrent contexts/Chromium), `140ms` `MutationObserver + rAF` event settle, and W3C `WebMCP` untrusted tool discovery (`browser/settle_webmcp.py`).
+  - `single_pass_distiller`: Single-pass `selectolax.lexbor` DOM parse + Hydration-first + KaTeX `$...$` preservation + Rust `html-to-markdown` (`9.19x` speedup over v2 double-Trafilatura, `1.000` Extraction F1).
+  - `neuro_extractor`: Row-AST (`__row__` / `baseSelector` + `+ tr` sibling rows), WAF challenge circuit-breaker guard, zero-token `Scrapling`-style structural relocation, and automatic Tier-B GBNF -> Tier-A CSS selector synthesis.
+  - `bandit_frontier`: Non-blocking per-host token buckets (`950ms -> 0ms` across 20 distinct hosts), Manku `4x16-bit` Pigeonhole `WITHOUT ROWID` SQLite SimHash (`O(1)` exact `d <= 3` lookup), and Discounted Thompson Sampling over URL templates.
+  - `mrl_memory_graph`: Matryoshka (`MRL`) `1024d -> 128d` vector slicing + L2 norm, asymmetric `Instruct:` query prefixes, `$0` AST breadcrumbs, dirty-watermarked USearch HNSW checkpoints, and 2-hop bounded ego-subgraph PPR.
+  - `hedged_search`: Intent-pruned federated search, SQLite query cache with BanditRouter telemetry writeback, and quorum-hedged cancellation.
+- **Governance, Auditability & Native CLI Ops (`wsc/governance/`, `tach.toml`, `provenance.json`, `daemon/cli-go/main.go`)**:
+  - `boundary_guard`: `<200ms` stdlib AST boundary firewall enforcing `<=250 LOC` per capsule, zero cross-capsule imports, and zero `wsc -> scripts` upward imports.
+  - `supply_chain_gate`: Full SPDX allowlist scan across `222` installed distributions, CycloneDX 1.5 SBOM exporter, and `provenance.json` verifier.
+  - `warc_contracts` & `ab_bench`: Zero-network ISO 28500 `.warc.gz` contract runner, 3-bucket canary drift classifier, and `wsc bench ab` SHA-256 receipt benchmark.
+  - `WSC_MCP_PROFILE=core|standard|full` progressive MCP tool disclosure enforced on both `tools/list` and `tools/call`; recompiled `wsc.exe` with `capsules`, `audit`, `canary`, and `bench ab`.
+
+### Fixed
+- Fixed `"ok": page.ok` bound-method JSON serialization crash (`HTTP 500`) in `daemon/server.py` `/v1/dispatch` `fetch`.
+- Fixed `1024d != 128d` `Qwen3-Embedding` vector drop and per-page USearch HNSW full-file rewrite in `memory/store.py` plus `--pooling last -b 4096 -ub 4096` in `gpu/llama_sidecar.py`.
+- Replaced per-fetch `TemporaryDirectory` + `System32\curl.exe` (`agent-reach/2.0` UA) subprocess churn in `agent_reach/reading/platforms.py` with pooled in-process Chrome-impersonated HTTP fetching.
+- Deduplicated SQLite WAL connection pools across `crawl/cond_cache.py`, `crawl/domain_policy.py`, `telemetry/ledger.py`, and `extract/engine.py` via `core/sqlite_util.py`.
+
 ## [2.0.0] - 2026-12-02
 
 ### Added

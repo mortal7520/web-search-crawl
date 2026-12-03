@@ -15,6 +15,14 @@ from core.net_guard import NetGuardError
 from .cond_cache import simhash64, simhash_distance
 from .models import UA_DEFAULT, domain_of
 
+
+def _bandit_mod():
+    with contextlib.suppress(Exception):
+        from wsc.registry import get_registry
+
+        return get_registry().get_capsule_module("bandit_frontier")
+    return None
+
 _TRAP_EXT_RE = re.compile(
     r"\.(?:png|jpe?g|gif|webp|avif|svg|ico|css|js|mjs|woff2?|ttf|eot|otf|zip|tar|gz|bz2|7z|rar|exe|dmg|iso|mp3|mp4|wav|avi|mov|mkv)(?:$|\?)",
     re.I,
@@ -171,6 +179,9 @@ class Frontier:
             """CREATE TABLE IF NOT EXISTS meta(
                    key TEXT PRIMARY KEY, val INT)"""
         )
+        bf = _bandit_mod()
+        if bf is not None:
+            bf.init_pigeonhole_schema(self.db)
         self.reclaim_stale(lease_sec=lease_sec)
 
     def reclaim_stale(self, *, lease_sec: float = 300.0) -> int:
@@ -217,8 +228,15 @@ class Frontier:
         if filter_traps and is_url_trap(url):
             return False
         host = (urllib.parse.urlsplit(url).netloc or "").lower()
-        prio = float(priority) if priority is not None else score_url(url, anchor_text=anchor_text, query=query, depth=depth)
+        base_prio = float(priority) if priority is not None else score_url(url, anchor_text=anchor_text, query=query, depth=depth)
         with self._lock:
+            bf = _bandit_mod()
+            if bf is not None and priority is None:
+                bf.init_pigeonhole_schema(self.db)
+                bonus = bf.sample_template_bonus(self.db, url)
+            else:
+                bonus = 0.0
+            prio = base_prio + bonus
             try:
                 self.db.execute("BEGIN IMMEDIATE")
                 self.db.execute(
@@ -371,26 +389,40 @@ class Frontier:
                 raise
 
     def has_similar_content(self, text_or_simhash: str, *, max_hamming: int = 3) -> bool:
-        """Return True if an already-done URL has SimHash distance <= `max_hamming`."""
+        """Return True if an already-done URL has SimHash distance <= `max_hamming` (O(1) 4-band Pigeonhole B-tree)."""
         target = (
             text_or_simhash
             if len(text_or_simhash) == 16 and all(c in "0123456789abcdefABCDEF" for c in text_or_simhash)
             else simhash64(text_or_simhash)
         )
         with self._lock:
+            bf = _bandit_mod()
+            if bf is not None and max_hamming <= 3:
+                bf.init_pigeonhole_schema(self.db)
+                if bf.query_pigeonhole_near_dup(self.db, target, max_hamming=max_hamming):
+                    return True
             rows = self.db.execute(
-                "SELECT simhash FROM urls WHERE status='done' AND simhash != '' ORDER BY ts DESC LIMIT 500"
+                "SELECT simhash FROM urls WHERE status='done' AND simhash != '' ORDER BY ts DESC LIMIT 64"
             ).fetchall()
         return any(simhash_distance(target, str(r[0])) <= max_hamming for r in rows)
 
     def mark(self, url: str, status: str, engine="", title="", digest="", err="", simhash: str = "") -> None:
         with self._lock:
+            bf = _bandit_mod()
+            if bf is not None:
+                bf.init_pigeonhole_schema(self.db)
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 self.db.execute(
                     "UPDATE urls SET status=?,engine=?,title=?,sha=?,err=?,ts=?,simhash=COALESCE(NULLIF(?, ''), simhash) WHERE url=?",
                     (status, engine, title[:300], digest, err[:500], time.time(), simhash, url),
                 )
+                if bf is not None and status == "done" and simhash:
+                    bf.index_simhash_pigeonhole(self.db, url, simhash)
+                if bf is not None and status in ("done", "skip", "dead"):
+                    is_dup = err == "simhash_near_dup"
+                    rew = 1.0 if status == "done" else (0.05 if is_dup else 0.0)
+                    bf.update_template_bandit(self.db, url, reward=rew, is_near_dup=is_dup)
                 self.db.execute("COMMIT")
             except Exception:
                 self.db.execute("ROLLBACK")
@@ -403,6 +435,9 @@ class Frontier:
                 self.db.execute("DELETE FROM urls")
                 self.db.execute("DELETE FROM pages")
                 self.db.execute("DELETE FROM host_politeness")
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self.db.execute("DELETE FROM simhash_bands")
+                    self.db.execute("DELETE FROM template_bandits")
                 self.db.execute("DELETE FROM meta WHERE key='counter'")
                 self.db.execute("COMMIT")
             except Exception:

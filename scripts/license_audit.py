@@ -99,6 +99,19 @@ def audit_installed_env(extra_models: list[str] | None = None) -> dict[str, Any]
             installed.append(name)
     res = audit_candidates(packages=sorted(set(installed)), models=extra_models or [])
     res["installed_packages_scanned"] = len(set(installed))
+    try:
+        from wsc.governance.supply_chain_gate import run_supply_chain_audit
+
+        spdx_gate = run_supply_chain_audit(strict=False, extra_models=extra_models)
+        if spdx_gate.get("blocked"):
+            existing_names = {b["name"].lower() for b in res["blocked"]}
+            for b in spdx_gate["blocked"]:
+                if b["name"].lower() not in existing_names:
+                    res["blocked"].append(b)
+            res["ok"] = len(res["blocked"]) == 0
+        res["spdx_allowlist_verified"] = len(spdx_gate.get("blocked") or []) == 0
+    except Exception:
+        res["spdx_allowlist_verified"] = False
     return res
 
 

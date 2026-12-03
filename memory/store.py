@@ -210,6 +210,7 @@ class MemoryStore:
         self.db.execute("PRAGMA synchronous=NORMAL")
         self._sqlite_vec_loaded = self._try_load_sqlite_vec()
         self._usearch_index = None
+        self._usearch_dirty = 0
         self._active_vector_backend = self._resolve_vector_backend()
         self._init_schema()
         if self._active_vector_backend == "usearch":
@@ -364,17 +365,33 @@ class MemoryStore:
             with contextlib.suppress(OSError, RuntimeError):
                 self._usearch_index.save(str(self.usearch_path))
 
-    def _embed_text(self, text: str) -> list[float]:
-        # Optional live llama.cpp Vulkan /v1/embeddings when explicitly configured
+    def _embed_batch(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+        if not texts:
+            return []
+        mrl_mod = None
+        with contextlib.suppress(Exception):
+            from wsc.registry import get_registry
+
+            mrl_mod = get_registry().get_capsule_module("mrl_memory_graph")
+
         llama_url = os.environ.get("WSC_LLAMA_EMBED_URL")
         if llama_url and not os.environ.get("PYTEST_CURRENT_TEST"):
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 from gpu.llama_sidecar import LlamaSidecarClient
 
-                vecs = LlamaSidecarClient(base_url=llama_url, timeout=8.0).embed([text])
-                if vecs and len(vecs[0]) == self._vec_dim:
-                    return vecs[0]
-        return _embed_hashed(text, dim=self._vec_dim)
+                inputs = [mrl_mod.format_asymmetric_query(t) if (is_query and mrl_mod) else t for t in texts]
+                vecs = LlamaSidecarClient(base_url=llama_url, timeout=12.0).embed(inputs)
+                if vecs and len(vecs) == len(texts):
+                    if mrl_mod:
+                        aligned = [mrl_mod.mrl_slice_and_normalize(v, self._vec_dim) for v in vecs]
+                        if all(a is not None for a in aligned):
+                            return [a for a in aligned if a is not None]
+                    elif all(len(v) == self._vec_dim for v in vecs):
+                        return vecs
+        return [_embed_hashed(t, dim=self._vec_dim) for t in texts]
+
+    def _embed_text(self, text: str, *, is_query: bool = False) -> list[float]:
+        return self._embed_batch([text], is_query=is_query)[0]
 
     def _upsert_vectors(self, old_ids: list[int], new_items: list[tuple[int, list[float]]]) -> bool:
         if self._active_vector_backend == "sqlite-vec" and self._sqlite_vec_loaded:
@@ -402,7 +419,11 @@ class MemoryStore:
                         idx.remove(int(oid))
                 for pid, vec in new_items:
                     idx.add(int(pid), np.asarray(vec, dtype=np.float32))
-                self._save_usearch_index()
+                self._usearch_dirty += len(new_items)
+                # Dirty-watermark checkpointing avoids O(N^2) full HNSW disk rewrite on every single page!
+                if self._usearch_dirty >= 2000 or not self.usearch_path.is_file():
+                    self._save_usearch_index()
+                    self._usearch_dirty = 0
                 return True
             except Exception:
                 return False
@@ -523,10 +544,28 @@ class MemoryStore:
                         len(body),
                     ),
                 )
+                mrl_mod = None
+                with contextlib.suppress(Exception):
+                    from wsc.registry import get_registry
+
+                    mrl_mod = get_registry().get_capsule_module("mrl_memory_graph")
+
                 self.db.execute("DELETE FROM passages WHERE url_norm = ?", (norm,))
+                inserted_pids: list[int] = []
+                ctx_texts: list[str] = []
                 for idx, psg in enumerate(passages):
                     psg_sha = hashlib.sha256(psg["text"].encode("utf-8", "ignore")).hexdigest()[:16]
-                    cjk_str = _cjk_bigrams(f"{page.title} {psg['heading']} {psg['text']}")
+                    ctx_body = (
+                        mrl_mod.build_ast_contextual_text(
+                            title=page.title or "",
+                            domain=dom,
+                            heading=psg["heading"],
+                            chunk_text=psg["text"],
+                        )
+                        if mrl_mod
+                        else psg["text"]
+                    )
+                    cjk_str = _cjk_bigrams(ctx_body)
                     cur = self.db.execute(
                         """INSERT INTO passages(url_norm, chunk_idx, heading, char_start, char_end, text, cjk_grams, sha256)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -541,13 +580,15 @@ class MemoryStore:
                             psg_sha,
                         ),
                     )
-                    pid = int(cur.lastrowid)
-                    new_vec_items.append((pid, self._embed_text(f"{page.title} {psg['heading']} {psg['text']}")))
+                    inserted_pids.append(int(cur.lastrowid))
+                    ctx_texts.append(ctx_body)
                 self.db.execute("COMMIT")
             except Exception:
                 self.db.execute("ROLLBACK")
                 raise
 
+            batch_vecs = self._embed_batch(ctx_texts, is_query=False)
+            new_vec_items = list(zip(inserted_pids, batch_vecs))
             vec_ok = self._upsert_vectors(old_ids, new_vec_items)
 
         return {
@@ -625,8 +666,8 @@ class MemoryStore:
                     "score": float(r[8]),
                 })
 
-        # 2. Vector pass via sqlite-vec / usearch
-        qvec = self._embed_text(q)
+        # 2. Vector pass via sqlite-vec / usearch (with asymmetric instruction prefix when Qwen3 active)
+        qvec = self._embed_text(q, is_query=True)
         vec_rows = self._search_vectors(qvec, k=max(20, top_k * 3), min_ts=min_ts, domain=domain)
 
         # 3. Fuse FTS5 + Vector via Convex Combination

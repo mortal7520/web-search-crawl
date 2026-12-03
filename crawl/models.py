@@ -21,7 +21,7 @@ _BOILERPLATE_ATTR_RE = re.compile(
 
 UA_DEFAULT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
 
 JS_MARKERS = re.compile(
@@ -315,9 +315,20 @@ def to_markdown(
     query: str | None = None,
     prune: bool = True,
 ) -> tuple[str, str]:
-    """html -> (markdown, plain_text): balanced trafilatura -> hydration JSON/RSC -> pruned DOM -> markdown."""
+    """html -> (markdown, plain_text): v3 single-pass Lexbor + Hydration + Rust html-to-markdown -> single fast Trafilatura."""
     if not html:
         return "", ""
+    with contextlib.suppress(Exception):
+        from wsc.registry import get_registry
+
+        reg = get_registry()
+        if reg.is_active("single_pass_distiller"):
+            from wsc.capsules.single_pass_distiller import distill_single_pass
+
+            res = distill_single_pass(html, url, query=query, prune=prune)
+            if res.get("markdown") or res.get("text"):
+                return str(res.get("markdown") or ""), str(res.get("text") or "")
+
     md = ""
     txt = ""
     with contextlib.suppress(Exception):
@@ -331,12 +342,11 @@ def to_markdown(
                 include_links=True,
                 include_formatting=True,
                 include_tables=True,
-                favor_precision=False,
-                favor_recall=False,
+                fast=True,
             )
             or ""
         )
-        txt = trafilatura.extract(html, url=url, include_comments=False) or ""
+        txt = re.sub(r"\s+", " ", strip_markdown_for_eval(md)).strip()
 
     if len(md) < 120:
         with contextlib.suppress(Exception):
@@ -438,6 +448,37 @@ def parse_css_spec(spec: str) -> dict[str, str]:
 
 
 def extract_css(html: str, spec: dict[str, str], base: str) -> list[dict]:
+    if "__row__" in spec or "_row" in spec:
+        ne_mod = None
+        with contextlib.suppress(Exception):
+            from wsc.registry import get_registry
+
+            ne_mod = get_registry().get_capsule_module("neuro_extractor")
+        if ne_mod is not None:
+            row_sel = spec.get("__row__") or spec.get("_row") or "tr"
+            from wsc.contracts import RowFieldSpec, RowSchemaAST
+
+            fields = []
+            for name, raw_sel in spec.items():
+                if name in ("__row__", "_row"):
+                    continue
+                src = ""
+                sel = raw_sel
+                if sel.startswith("+ tr "):
+                    src = "+ tr"
+                    sel = sel[5:].strip()
+                attr = ""
+                kind = "text"
+                if "@" in sel:
+                    sel, attr = sel.rsplit("@", 1)
+                    kind = "attribute"
+                fields.append(RowFieldSpec(name=name, selector=sel, kind=kind, attribute=attr, source=src))  # type: ignore[arg-type]
+            return ne_mod.extract_rows_ast(
+                html,
+                RowSchemaAST(domain="", path_prefix="/", base_selector=row_sel, fields=tuple(fields)),
+                base_url=base,
+            )
+        spec = {k: v for k, v in spec.items() if k not in ("__row__", "_row")}
     cols: dict[str, list[str]] = {}
     try:
         from selectolax.lexbor import LexborHTMLParser as HTMLParser

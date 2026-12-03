@@ -13,26 +13,78 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import os
+import re
+import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
+from core.env import APP_ROOT, SRC_ROOT, STATE_DIR
 from daemon.ipc import is_allowed_origin, verify_bearer
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
 
 _UNIFIED_TOOLS: list[dict[str, Any]] = [
-    {"name": "wsc_ping", "title": "Daemon Ping", "description": "Verify warm daemon connectivity and latency.", "inputSchema": {"type": "object", "properties": {"echo": {"type": "string"}}}},
-    {"name": "search", "title": "Agent-Reach Search", "description": "Multi-platform web/social search via BanditRouter.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "platform": {"type": "string"}}, "required": ["query"]}},
-    {"name": "read_url", "title": "Agent-Reach Read URL", "description": "Read any public URL across 59 supported platforms.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
-    {"name": "crawl_fetch", "title": "Crawl Fetch", "description": "Fetch URL to clean Markdown with Domain Affinity and ETag/304 cache.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "engine": {"type": "string"}}, "required": ["url"]}},
-    {"name": "crawl_doc", "title": "Fast Document Convert", "description": "Convert PDF/Office via pdf_oxide -> xberg -> warm docling.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "doc_deep": {"type": "boolean"}}, "required": ["path"]}},
-    {"name": "extract_schema", "title": "Two-Tier Structured Extract", "description": "Extract JSON conforming to schema via cached CSS/RSC or llama.cpp GBNF.", "inputSchema": {"type": "object", "properties": {"html": {"type": "string"}, "url": {"type": "string"}, "schema": {"type": "object"}}}},
-    {"name": "watch_list", "title": "List Semantic Watches", "description": "List zero-token SQLite WAL semantic watches and diff status.", "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "warc_replay", "title": "Deterministic WARC Replay", "description": "Replay an archived ISO 28500 .warc.gz response offline.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
-    {"name": "graph_search", "title": "GraphRAG PPR Search", "description": "Query 3-table SQLite WAL entity-passage knowledge graph via Personalized PageRank.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}},
+    {"name": "search", "tier": "core", "title": "Agent-Reach Search", "description": "Multi-platform web/social search via BanditRouter + XXH3 cache.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "platform": {"type": "string"}}, "required": ["query"]}},
+    {"name": "read_url", "tier": "core", "title": "Agent-Reach Read URL", "description": "Read any public URL across 59 supported platforms.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
+    {"name": "crawl_fetch", "tier": "core", "title": "Crawl Fetch", "description": "Fetch URL to clean Markdown via Edge Negotiation, Shadow-API Replay, Pooled H2, and Async CDP.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "engine": {"type": "string"}}, "required": ["url"]}},
+    {"name": "crawl_doc", "tier": "core", "title": "Fast Document Convert", "description": "Convert PDF/Office via pdf_oxide -> xberg -> warm docling.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "doc_deep": {"type": "boolean"}}, "required": ["path"]}},
+    {"name": "extract_schema", "tier": "core", "title": "Neuro-Symbolic Extract", "description": "Extract JSON via Row-AST / Scrapling zero-token heal / GBNF auto-writeback.", "inputSchema": {"type": "object", "properties": {"html": {"type": "string"}, "url": {"type": "string"}, "schema": {"type": "object"}}}},
+    {"name": "wsc_capsules", "tier": "core", "title": "Detachable Capsule Matrix", "description": "Inspect active vs detached v3.0 capability slots.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "wsc_ping", "tier": "standard", "title": "Daemon Ping", "description": "Verify warm daemon connectivity and latency.", "inputSchema": {"type": "object", "properties": {"echo": {"type": "string"}}}},
+    {"name": "watch_list", "tier": "standard", "title": "List Semantic Watches", "description": "List zero-token SQLite WAL semantic watches and diff status.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "warc_replay", "tier": "standard", "title": "Deterministic WARC Replay", "description": "Replay an archived ISO 28500 .warc.gz response offline.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
+    {"name": "graph_search", "tier": "standard", "title": "GraphRAG 2-Hop Ego PPR", "description": "Query bounded 2-hop SQLite entity-passage knowledge graph via Personalized PageRank.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}},
+    {"name": "wsc_audit", "tier": "full", "title": "Boundary & Supply-Chain Audit", "description": "Run tach.toml AST boundary check and SPDX license allowlist audit.", "inputSchema": {"type": "object", "properties": {"strict": {"type": "boolean"}}}},
+    {"name": "wsc_canary", "tier": "full", "title": "Offline WARC Contract Suite", "description": "Execute byte-exact offline WARC contract verification across capsules.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "wsc_bench_ab", "tier": "full", "title": "Shadow A/B Benchmark Gate", "description": "Run v2 vs v3 shadow A/B benchmark suite and emit SHA-256 gate receipt.", "inputSchema": {"type": "object", "properties": {"iterations": {"type": "integer"}}}},
 ]
+
+_PROFILE_TIERS: dict[str, set[str]] = {
+    "core": {"core"},
+    "standard": {"core", "standard"},
+    "full": {"core", "standard", "full"},
+}
+
+
+_SENSITIVE_DOC_RE = re.compile(r"(?:^|[\\/])(?:\.env(?:\..+)?|mcporter\.json|.*cookies?.*|.*credentials?.*|.*secrets?.*|.*\.(?:key|pem|pfx|p12))$", re.I)
+
+
+def _default_mcp_profile() -> str:
+    env_p = (os.environ.get("WSC_MCP_PROFILE") or "").strip().lower()
+    if env_p:
+        return env_p
+    try:
+        from wsc.registry import get_registry
+
+        return (get_registry().default_mcp_profile or "full").strip().lower()
+    except Exception:
+        return "full"
+
+
+def _validate_mcp_doc_path(raw_path: str) -> str:
+    s = str(raw_path or "").strip()
+    if not s:
+        raise ValueError("missing_document_path")
+    p = Path(s).resolve()
+    if _SENSITIVE_DOC_RE.search(str(p)):
+        raise PermissionError("blocked_sensitive_path")
+    allowed_roots = (SRC_ROOT.resolve(), APP_ROOT.resolve(), STATE_DIR.resolve(), Path(tempfile.gettempdir()).resolve())
+    if not any(p.is_relative_to(root) for root in allowed_roots):
+        raise PermissionError("document_path_outside_allowed_workspace_roots")
+    config_dir = (APP_ROOT / "config").resolve()
+    if p.is_relative_to(config_dir):
+        raise PermissionError("blocked_runtime_config_dir")
+    return str(p)
+
+
+def resolve_mcp_tools(profile: str | None = None) -> list[dict[str, Any]]:
+    eff = (profile or _default_mcp_profile()).strip().lower()
+    allowed = _PROFILE_TIERS.get(eff, _PROFILE_TIERS["full"])
+    return [{k: v for k, v in t.items() if k != "tier"} for t in _UNIFIED_TOOLS if t.get("tier") in allowed]
 
 
 class StreamableMCPHandler:
@@ -58,20 +110,58 @@ class StreamableMCPHandler:
     def _execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from daemon.server import _dispatch_op
 
+        allowed_names = {t["name"] for t in resolve_mcp_tools()}
+        if name not in allowed_names:
+            raise PermissionError(f"tool_disabled_in_profile: {name} (active WSC_MCP_PROFILE={_default_mcp_profile()})")
+
         if name == "wsc_ping":
-            return {"ok": True, "echo": arguments.get("echo", "pong"), "ts": time.time()}
+            return {"ok": True, "echo": str(arguments.get("echo", "pong"))[:200], "ts": time.time()}
+        if name == "wsc_capsules":
+            return _dispatch_op("capsules", {})
+        if name == "wsc_audit":
+            return _dispatch_op("audit", {"strict": bool(arguments.get("strict", True))})
+        if name == "wsc_canary":
+            return _dispatch_op("canary", {})
+        if name == "wsc_bench_ab":
+            return _dispatch_op("bench_ab", {"iterations": max(5, min(100, int(arguments.get("iterations") or 25)))})
         if name == "crawl_fetch":
-            return _dispatch_op("fetch", arguments)
+            # Enforce SSRF guard unconditionally over MCP: never allow caller `private=true` bypass!
+            return _dispatch_op(
+                "fetch",
+                {
+                    "url": str(arguments.get("url") or ""),
+                    "engine": str(arguments.get("engine") or "auto"),
+                    "timeout": max(1, min(90, int(arguments.get("timeout") or 30))),
+                    "query": arguments.get("query"),
+                    "private": False,
+                },
+            )
         if name == "crawl_doc":
-            return _dispatch_op("doc", arguments)
+            safe_path = _validate_mcp_doc_path(str(arguments.get("path") or ""))
+            return _dispatch_op(
+                "doc",
+                {
+                    "path": safe_path,
+                    "backend": str(arguments.get("backend") or "auto"),
+                    "doc_deep": bool(arguments.get("doc_deep", False)),
+                },
+            )
         if name == "extract_schema":
-            return _dispatch_op("extract", arguments)
+            # Strip caller `db_path` so MCP callers cannot create/modify arbitrary SQLite files
+            return _dispatch_op(
+                "extract",
+                {
+                    "html": str(arguments.get("html") or ""),
+                    "url": str(arguments.get("url") or ""),
+                    "schema": arguments.get("schema") if isinstance(arguments.get("schema"), dict) else {},
+                },
+            )
         if name == "watch_list":
-            return _dispatch_op("watch_list", arguments)
+            return _dispatch_op("watch_list", {})
         if name == "warc_replay":
-            return _dispatch_op("warc_replay", arguments)
+            return _dispatch_op("warc_replay", {"url": str(arguments.get("url") or "")})
         if name == "graph_search":
-            return _dispatch_op("graph_search", arguments)
+            return _dispatch_op("graph_search", {"query": str(arguments.get("query") or ""), "limit": max(1, min(50, int(arguments.get("limit") or 8)))})
         if name in ("search", "read_url"):
             import sys
             from pathlib import Path
@@ -161,7 +251,7 @@ class StreamableMCPHandler:
                     "id": req_id,
                     "result": {
                         "protocolVersion": MCP_PROTOCOL_VERSION,
-                        "serverInfo": {"name": "web-search-crawl-v2", "version": "2.0.0"},
+                        "serverInfo": {"name": "web-search-crawl", "version": "3.0.0"},
                         "capabilities": {
                             "tools": {"listChanged": False},
                             "tasks": {"list": {}, "cancel": False},
@@ -171,7 +261,7 @@ class StreamableMCPHandler:
                 },
             )
         if method == "tools/list":
-            return self._json_response(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": _UNIFIED_TOOLS}})
+            return self._json_response(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": resolve_mcp_tools()}})
         if method == "tools/call":
             name = str(params.get("name") or "")
             args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
@@ -292,7 +382,7 @@ class StreamableMCPHandler:
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2309090b'/%3E%3Cpath d='M7 12l9-5 9 5-9 5-9-5z' fill='%2338bdf8'/%3E%3Cpath d='M7 17l9 5 9-5' stroke='%2334d399' stroke-width='2.5' fill='none'/%3E%3C/svg%3E"/>
-<title>WebSearchCrawl v2.0 | Local Explorer</title>
+<title>WebSearchCrawl v3.0 | Local Explorer</title>
 <style>
 :root, [data-theme="dark"] {{
   --bg-canvas: #09090b;
@@ -558,7 +648,7 @@ tr:last-child td {{ border-bottom: none; }}
         <path d="M8 20.5L16 24.5L24 20.5" stroke="currentColor" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <div>
-        <h1>WebSearchCrawl v2.0</h1>
+        <h1>WebSearchCrawl v3.0</h1>
         <div class="brand-sub">Warm Local Daemon &amp; Streamable HTTP MCP Explorer</div>
       </div>
     </div>

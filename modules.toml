@@ -1,0 +1,85 @@
+# WebSearchCrawl v3.0 Declarative Module Switchboard
+# Toggle `enabled = false` on ANY capsule to detach it cleanly at runtime (`state = "DETACHED"`).
+schema_version = "3.0"
+default_mcp_profile = "full" # Set WSC_MCP_PROFILE="core" (6 tools) or "standard" (10 tools) to slim context
+
+[overlay]
+local_dir = "local"
+auto_mount = true
+
+[capsules.transport_pool]
+slot = "transport"
+module = "wsc.capsules.transport_pool"
+enabled = true
+priority = 100
+description = "Persistent async wreq/primp/PinnedAsyncSession HTTP/2 & HTTP/3 pool with H2Tracker 100-stream multiplexing"
+
+[capsules.edge_negotiator]
+slot = "edge"
+module = "wsc.capsules.edge_negotiator"
+enabled = true
+priority = 100
+description = "Tier-0 Accept: text/markdown, RFC 8288 Link, sharded /_llms/*, Next.js RSC:1 Flight & Content-Signal gate"
+
+[capsules.identity_coherence]
+slot = "stealth"
+module = "wsc.capsules.identity_coherence"
+enabled = true
+priority = 100
+description = "Cross-layer TLS JA4 / Akamai H2 / Sec-CH-UA GREASE major-version lock & Camoufox/CloakBrowser seat router"
+
+[capsules.shadow_api_replay]
+slot = "shadow_api"
+module = "wsc.capsules.shadow_api_replay"
+enabled = true
+priority = 100
+description = "Unbrowse-style XHR/GraphQL-APQ/RSC parameterized RouteRecipe learner and <100ms pure-HTTP replay"
+
+[capsules.async_browser_pool]
+slot = "browser"
+module = "wsc.capsules.async_browser_pool"
+enabled = true
+priority = 100
+description = "Multi-context async CDP pool, 150ms MutationObserver+XHR settle, and native W3C WebMCP discovery"
+
+[capsules.lightpanda_wsl]
+slot = "browser"
+module = "crawl.engines.lightpanda_wsl_engine"
+enabled = false
+priority = 60
+description = "Optional detachable WSL2 Lightpanda Zig headless DOM fast-lane (disabled by default for pure-Windows baseline)"
+
+[capsules.single_pass_distiller]
+slot = "distiller"
+module = "wsc.capsules.single_pass_distiller"
+enabled = true
+priority = 100
+description = "Single-pass Lexbor AST + Hydration-first + Rust html-to-markdown (KaTeX/Callouts) + fast Trafilatura fallback"
+
+[capsules.neuro_extractor]
+slot = "extractor"
+module = "wsc.capsules.neuro_extractor"
+enabled = true
+priority = 100
+description = "Row-scoped declarative JSON AST, WAF-safe drift guard, Scrapling <5ms zero-token heal, and Tier-B->A writeback"
+
+[capsules.bandit_frontier]
+slot = "frontier"
+module = "wsc.capsules.bandit_frontier"
+enabled = true
+priority = 100
+description = "Per-host lock-free token buckets, 4x16-bit Pigeonhole SQLite SimHash, and Contextual Thompson Sampling"
+
+[capsules.mrl_memory_graph]
+slot = "memory"
+module = "wsc.capsules.mrl_memory_graph"
+enabled = true
+priority = 100
+description = "Matryoshka L2-normalized embeddings, $0 AST contextual prefixing, watermarked USearch, and 2-hop ego PPR"
+
+[capsules.hedged_search]
+slot = "search"
+module = "wsc.capsules.hedged_search"
+enabled = true
+priority = 100
+description = "Intent-pruned vertical selection, tail-hedged federated execution, and persistent SQLite XXH3 search cache"

@@ -72,8 +72,8 @@ def _harvest_strings(
     if isinstance(obj, str):
         s = _clean_text(obj)
         pk = parent_key.lower()
-        min_len = 16 if pk in {"title", "headline", "subtitle"} else 28
-        if len(s) >= min_len and (pk in {"title", "headline"} or _looks_like_prose(s)):
+        min_len = 3 if pk in {"title", "headline", "subtitle", "name"} else 28
+        if len(s) >= min_len and (pk in {"title", "headline", "name"} or _looks_like_prose(s)):
             norm = s.lower()[:180]
             if norm not in seen:
                 seen.add(norm)
@@ -100,7 +100,7 @@ def _format_harvested(entries: list[tuple[int, str, str]], title_hint: str = "")
     title = title_hint.strip()
     if not title:
         for _, pk, txt in entries:
-            if pk in {"title", "headline"} and 6 <= len(txt) <= 220:
+            if pk in {"title", "headline", "name"} and 3 <= len(txt) <= 220:
                 title = txt
                 break
     if title:

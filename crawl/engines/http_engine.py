@@ -11,10 +11,20 @@ import urllib.parse
 from email.utils import parsedate_to_datetime
 
 from core.net_guard import NetGuardError, scrub_credentials, validate_public_url
-from ..models import Page, UA_DEFAULT, extract_links, html_title, looks_challenged, to_markdown
+from wsc.contracts import parse_content_signals_headers
+from ..models import Page, UA_DEFAULT, extract_links, html_title, looks_challenged, looks_js_only, to_markdown
 
 RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 MAX_BODY_BYTES = 8 * 1024 * 1024
+_ALT_CLIENTS: dict[tuple[str, str, int], object] = {}
+
+
+def _capsule_mod(cid: str):
+    with contextlib.suppress(Exception):
+        from wsc.registry import get_registry
+
+        return get_registry().get_capsule_module(cid)
+    return None
 
 
 def _status_int(raw_status) -> int:
@@ -63,31 +73,54 @@ def _try_alt_tls(
     max_bytes: int,
     query: str | None = None,
 ) -> Page | None:
-    """Attempt wreq (Rust BoringSSL Chrome154) or impit TLS impersonation with manual per-hop SSRF validation."""
-    backends = [backend] if backend in {"wreq", "impit"} else ["wreq", "impit"]
+    """Attempt pooled primp (Chrome 157), wreq (BoringSSL Chrome154), or impit TLS impersonation with per-hop SSRF validation."""
+    backends = [backend] if backend in {"primp", "wreq", "impit"} else ["primp", "wreq", "impit"]
     t0 = time.time()
     for bk in backends:
         cur = url
         seed_origin = None
         try:
-            if bk == "wreq":
-                import wreq
+            cacheable_proxy = not (proxy and "@" in proxy)
+            ckey = (bk, str(proxy or ""), int(timeout))
+            client = _ALT_CLIENTS.get(ckey) if cacheable_proxy else None
+            if client is None:
+                if bk == "primp":
+                    import primp
 
-                ckw: dict = {"redirect": wreq.redirect.Policy.none(), "emulation": wreq.Emulation.Chrome154}
-                if proxy:
-                    ckw["proxies"] = [wreq.Proxy.all(proxy)]
-                client = wreq.blocking.Client(**ckw)
-            else:
-                import impit
+                    pkw: dict = {"impersonate": "chrome_157", "follow_redirects": False, "timeout": float(timeout)}
+                    if proxy:
+                        pkw["proxy"] = proxy
+                    try:
+                        client = primp.Client(**pkw)
+                    except Exception:
+                        pkw["impersonate"] = "chrome"
+                        client = primp.Client(**pkw)
+                elif bk == "wreq":
+                    import wreq
 
-                ckw = {
-                    "browser": "chrome",
-                    "follow_redirects": False,
-                    "timeout": float(timeout),
-                }
-                if proxy:
-                    ckw["proxy"] = proxy
-                client = impit.Client(**ckw)
+                    ckw: dict = {"redirect": wreq.redirect.Policy.none(), "emulation": wreq.Emulation.Chrome154}
+                    if proxy:
+                        ckw["proxies"] = [wreq.Proxy.all(proxy)]
+                    client = wreq.blocking.Client(**ckw)
+                else:
+                    import impit
+
+                    ckw = {
+                        "browser": "chrome",
+                        "follow_redirects": False,
+                        "timeout": float(timeout),
+                    }
+                    if proxy:
+                        ckw["proxy"] = proxy
+                    client = impit.Client(**ckw)
+                if cacheable_proxy:
+                    if len(_ALT_CLIENTS) >= 8:
+                        old_k = next(iter(_ALT_CLIENTS))
+                        old_c = _ALT_CLIENTS.pop(old_k, None)
+                        if old_c is not None and hasattr(old_c, "close"):
+                            with contextlib.suppress(Exception):
+                                old_c.close()
+                    _ALT_CLIENTS[ckey] = client
 
             for hop in range(7):
                 cur, ips = validate_public_url(cur, allow_private=private)
@@ -112,6 +145,18 @@ def _try_alt_tls(
                         cur = urllib.parse.urljoin(cur, loc.strip())
                         continue
                     raw_bytes = bytes(r.bytes())
+                    ctype = _header_get(r.headers, "content-type")
+                    etag_val = _header_get(r.headers, "etag").strip()
+                    lm_val = _header_get(r.headers, "last-modified").strip()
+                    ra_val = _parse_retry_after(_header_get(r.headers, "retry-after"))
+                elif bk == "primp":
+                    r = client.get(cur, headers=hop_hdrs)
+                    status = int(r.status_code)
+                    loc = _header_get(r.headers, "location")
+                    if 300 <= status < 400 and loc:
+                        cur = urllib.parse.urljoin(cur, loc.strip())
+                        continue
+                    raw_bytes = bytes(r.content or b"")
                     ctype = _header_get(r.headers, "content-type")
                     etag_val = _header_get(r.headers, "etag").strip()
                     lm_val = _header_get(r.headers, "last-modified").strip()
@@ -244,7 +289,12 @@ def run(
         except Exception:
             cond_entry = None
 
-    hdrs = {"User-Agent": UA_DEFAULT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+    ic_mod = _capsule_mod("identity_coherence")
+    edge_mod = _capsule_mod("edge_negotiator")
+    tp_mod = _capsule_mod("transport_pool")
+    hdrs = ic_mod.coherent_chrome_headers() if ic_mod else {"User-Agent": UA_DEFAULT, "Accept-Language": "en-US,en;q=0.9"}
+    hdrs["Accept"] = edge_mod.EDGE_ACCEPT_MARKDOWN if edge_mod else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    hdrs["Accept-Encoding"] = "gzip, deflate, br, zstd"
     if cond_entry and not cond_entry.get("fresh"):
         if cond_entry.get("etag"):
             hdrs["If-None-Match"] = cond_entry["etag"]
@@ -260,7 +310,7 @@ def run(
     eff_proxy = proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or None
     proxies = {"http": eff_proxy, "https": eff_proxy} if eff_proxy else None
 
-    if tls_backend in {"wreq", "impit"}:
+    if tls_backend in {"primp", "wreq", "impit"}:
         alt_explicit = _try_alt_tls(
             url,
             backend=tls_backend,
@@ -315,14 +365,21 @@ def run(
                     kw["proxies"] = proxies
                 if cr_unpatched:
                     kw["stream"] = True
-                if cr_unpatched and not proxies and ips:
+                if cr_unpatched and tp_mod is not None and not proxies and ips:
                     sch, host, port = cur_origin
-                    host_spec = f"[{host}]" if ":" in host else host
-                    pin = f"[{ips[0]}]" if ":" in ips[0] else ips[0]
-                    with cr.Session(curl_options={CurlOpt.RESOLVE: [f"{host_spec}:{port}:{pin}"]}) as sess:
+                    origin_key = f"{sch}://{host}:{port}"
+                    with tp_mod.CURL_POOL.borrow() as sess, tp_mod.H2_TRACKER.acquire_stream(origin_key):
+                        tp_mod.CURL_POOL.apply_ip_pin(sess, host, port, ips[0])
                         r = sess.get(cur, **kw)
+                        tp_mod.H2_TRACKER.record_protocol(origin_key, getattr(r, "http_version", 2))
                         raw_bytes = _read_bounded_response(r, max_bytes=max_bytes) if not (300 <= r.status_code < 400) else b""
                 else:
+                    if proxies:
+                        p.meta["proxy_dns_unpinned"] = True
+                    elif cr_unpatched and ips:
+                        sch, host, port = cur_origin
+                        if ":" not in host and not host.replace(".", "").isdigit():
+                            kw["curl_options"] = {CurlOpt.RESOLVE: [f"{host}:{port}:{ips[0]}"]}
                     r = cr.get(cur, **kw)
                     raw_bytes = _read_bounded_response(r, max_bytes=max_bytes) if not (300 <= r.status_code < 400) else b""
 
@@ -346,9 +403,19 @@ def run(
                     last_err = f"HTTP {p.status}"
                     break
                 ctype = r.headers.get("content-type", "")
+                resp_hdr_map = {str(k).lower(): str(v) for k, v in (r.headers or {}).items()}
+                signals = edge_mod.parse_content_signals(resp_hdr_map) if edge_mod else parse_content_signals_headers(resp_hdr_map)
                 enc = getattr(r, "encoding", None) or "utf-8"
                 body = raw_bytes.decode(enc, errors="replace")
-                if "json" in ctype.lower():
+                if edge_mod and ("text/markdown" in ctype.lower() or "text/x-markdown" in ctype.lower()):
+                    edge_md = edge_mod.extract_edge_markdown_payload(body, resp_hdr_map)
+                    p.title = str(edge_md.get("title") or "")
+                    p.markdown = str(edge_md.get("markdown") or "")
+                    p.text = str(edge_md.get("text") or "")
+                    p.meta.update(edge_md.get("meta") or {})
+                elif "text/markdown" in ctype.lower() or "text/x-markdown" in ctype.lower():
+                    p.markdown = p.text = body.strip()
+                elif "json" in ctype.lower():
                     p.markdown = "```json\n" + body[:200000] + "\n```"
                     p.text = body
                 else:
@@ -356,10 +423,31 @@ def run(
                     p.title = html_title(body)
                     p.markdown, p.text = to_markdown(body, str(r.url), query=query)
                     p.links = extract_links(body, str(r.url))
+                    # Next.js App Router RSC:1 pure-HTTP Flight upgrade when HTML shell is sparse
+                    if edge_mod and tp_mod and cr_unpatched and p.ok() and looks_js_only(p.html, p.text) and edge_mod.supports_nextjs_rsc_flight(resp_hdr_map, body):
+                        with contextlib.suppress(Exception), tp_mod.CURL_POOL.borrow() as rsc_sess:
+                            if not proxies and ips:
+                                sch, host, port = cur_origin
+                                tp_mod.CURL_POOL.apply_ip_pin(rsc_sess, host, port, ips[0])
+                            rsc_r = rsc_sess.get(cur, headers=edge_mod.build_rsc_flight_headers(hop_hdrs), timeout=min(12, timeout), proxies=proxies, allow_redirects=False)
+                            if 200 <= rsc_r.status_code < 300 and "x-component" in (rsc_r.headers.get("content-type") or "").lower():
+                                from crawl.hydration import extract_rsc_flight
+
+                                rsc_md, rsc_txt = extract_rsc_flight(rsc_r.text)
+                                if len(rsc_txt) > len(p.text):
+                                    p.markdown, p.text = rsc_md, rsc_txt
+                                    p.meta["hydration_source"] = "rsc_flight_direct"
                 p.meta["content_type"] = ctype
                 p.meta["final_url"] = str(r.url)
                 p.meta["resolved_ips"] = ips
                 p.meta["attempts"] = attempt + 1
+                p.meta["content_signals"] = {
+                    "retention_mode": signals.retention_mode,
+                    "allow_persistent_storage": signals.allow_persistent_storage,
+                }
+                alt_link = edge_mod.discover_alternate_markdown_url(resp_hdr_map.get("link", ""), str(r.url)) if edge_mod else None
+                if alt_link:
+                    p.meta["alternate_markdown_link"] = alt_link
                 etag_val = str(r.headers.get("etag") or "").strip()
                 lm_val = str(r.headers.get("last-modified") or "").strip()
                 if etag_val:
@@ -394,7 +482,7 @@ def run(
                                     last_modified=alt_page.meta.get("last_modified", ""),
                                 )
                         return alt_page
-                if allow_cache and p.ok() and not is_chal:
+                if allow_cache and signals.allow_persistent_storage and p.ok() and not is_chal:
                     with contextlib.suppress(Exception):
                         from crawl import cond_cache
 

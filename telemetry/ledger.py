@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from core.env import STATE_DIR
+from core.sqlite_util import close_owner, connect_wal
 
 _LOCK = threading.RLock()
-_CONNS: dict[str, sqlite3.Connection] = {}
 
 
 def is_enabled(db_path: str | Path | None = None) -> bool:
@@ -40,63 +40,39 @@ def get_ledger_path(db_path: str | Path | None = None) -> Path:
     return STATE_DIR / "telemetry.db"
 
 
+_LEDGER_SCHEMA_SQLS = (
+    """CREATE TABLE IF NOT EXISTS telemetry_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        trace_id TEXT NOT NULL,
+        op TEXT NOT NULL,
+        domain_or_platform TEXT NOT NULL,
+        domain_tier TEXT DEFAULT '',
+        engine TEXT NOT NULL,
+        policy TEXT DEFAULT 'auto',
+        propensity REAL DEFAULT 1.0,
+        cache_hit INT DEFAULT 0,
+        challenge_detected INT DEFAULT 0,
+        total_ms REAL NOT NULL,
+        stage_ms_json TEXT DEFAULT '{}',
+        extracted_tokens INT DEFAULT 0,
+        boilerplate_est REAL DEFAULT 0.0,
+        usable INT DEFAULT 1,
+        cost_usd REAL DEFAULT 0.0,
+        reward_score REAL DEFAULT 0.0
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_tel_op_target_ts ON telemetry_events(op, domain_or_platform, ts)",
+    "CREATE INDEX IF NOT EXISTS idx_tel_op_engine_ts ON telemetry_events(op, engine, ts)",
+)
+
+
 def _connect(path: Path) -> sqlite3.Connection:
-    key = str(path.resolve())
-    with _LOCK:
-        conn = _CONNS.get(key)
-        if conn is not None:
-            return conn
-        path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            str(path),
-            timeout=10.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS telemetry_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts REAL NOT NULL,
-                trace_id TEXT NOT NULL,
-                op TEXT NOT NULL,
-                domain_or_platform TEXT NOT NULL,
-                domain_tier TEXT DEFAULT '',
-                engine TEXT NOT NULL,
-                policy TEXT DEFAULT 'auto',
-                propensity REAL DEFAULT 1.0,
-                cache_hit INT DEFAULT 0,
-                challenge_detected INT DEFAULT 0,
-                total_ms REAL NOT NULL,
-                stage_ms_json TEXT DEFAULT '{}',
-                extracted_tokens INT DEFAULT 0,
-                boilerplate_est REAL DEFAULT 0.0,
-                usable INT DEFAULT 1,
-                cost_usd REAL DEFAULT 0.0,
-                reward_score REAL DEFAULT 0.0
-            )"""
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tel_op_target_ts ON telemetry_events(op, domain_or_platform, ts)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tel_op_engine_ts ON telemetry_events(op, engine, ts)"
-        )
-        _CONNS[key] = conn
-        return conn
+    return connect_wal(path, owner="telemetry", init_sql=_LEDGER_SCHEMA_SQLS)
 
 
 def close_connections() -> None:
-    """Close cached SQLite connections (for clean Windows temp-dir teardown in tests)."""
-    with _LOCK:
-        for conn in list(_CONNS.values()):
-            try:
-                conn.close()
-            except Exception:
-                pass
-        _CONNS.clear()
+    """Close cached SQLite connections owned by telemetry."""
+    close_owner("telemetry")
 
 
 def compute_reward(

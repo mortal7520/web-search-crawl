@@ -226,52 +226,33 @@ class LocalKnowledgeGraph:
         damping: float = 0.85,
         iterations: int = 12,
     ) -> list[dict[str, Any]]:
-        """Run sparse power-iteration Personalized PageRank over entity-passage bipartite graph."""
+        """Run sparse power-iteration Personalized PageRank over bounded 2-hop ego-subgraph."""
         seeds = self._match_seed_entities(query)
         if not seeds:
             return []
+        mrl_mod = None
+        with contextlib.suppress(Exception):
+            from wsc.registry import get_registry
+
+            mrl_mod = get_registry().get_capsule_module("mrl_memory_graph")
         with self._lock:
-            edge_rows = self.db.execute("SELECT src_id, dst_id, weight FROM edges").fetchall()
-            ep_rows = self.db.execute("SELECT entity_id, chunk_id, url, title, snippet, score FROM entity_passages").fetchall()
-
-        adj: dict[int, list[tuple[int, float]]] = defaultdict(list)
-        out_sum: dict[int, float] = defaultdict(float)
-        for s, d, w in edge_rows:
-            wf = float(w or 1.0)
-            adj[int(s)].append((int(d), wf))
-            adj[int(d)].append((int(s), wf))
-            out_sum[int(s)] += wf
-            out_sum[int(d)] += wf
-
-        seed_w = 1.0 / len(seeds)
-        ppr: dict[int, float] = {s: seed_w for s in seeds}
-        for _ in range(max(1, int(iterations))):
-            nxt: dict[int, float] = {s: (1.0 - damping) * seed_w for s in seeds}
-            for node, mass in ppr.items():
-                denom = out_sum.get(node, 0.0)
-                if denom <= 0.0:
-                    continue
-                for nb, w in adj[node]:
-                    nxt[nb] = nxt.get(nb, 0.0) + damping * mass * (w / denom)
-            ppr = nxt
-
-        chunk_scores: dict[str, float] = defaultdict(float)
-        chunk_meta: dict[str, dict[str, Any]] = {}
-        for eid, cid, url, title, snip, sc in ep_rows:
-            ew = ppr.get(int(eid), 0.0)
-            if ew <= 0.0:
-                continue
-            chunk_scores[str(cid)] += ew * float(sc or 1.0)
-            if str(cid) not in chunk_meta:
-                chunk_meta[str(cid)] = {"chunk_id": str(cid), "url": str(url), "title": str(title), "snippet": str(snip)}
-
-        ranked = sorted(chunk_scores.items(), key=lambda kv: kv[1], reverse=True)[: max(1, int(top_k))]
-        out: list[dict[str, Any]] = []
-        for cid, sc in ranked:
-            item = dict(chunk_meta[cid])
-            item["ppr_score"] = round(sc, 6)
-            out.append(item)
-        return out
+            if mrl_mod is not None:
+                return mrl_mod.query_bounded_ego_ppr(
+                    self.db,
+                    seeds,
+                    top_k=top_k,
+                    damping=damping,
+                    iterations=iterations,
+                )
+            ph = ",".join("?" for _ in seeds)
+            rows = self.db.execute(
+                f"SELECT chunk_id, url, title, snippet, MAX(score) AS sc FROM entity_passages WHERE entity_id IN ({ph}) GROUP BY chunk_id ORDER BY sc DESC LIMIT ?",
+                (*seeds, int(top_k)),
+            ).fetchall()
+            return [
+                {"chunk_id": str(r[0]), "url": str(r[1]), "title": str(r[2]), "snippet": str(r[3]), "ppr_score": round(float(r[4] or 0.0), 6)}
+                for r in rows
+            ]
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

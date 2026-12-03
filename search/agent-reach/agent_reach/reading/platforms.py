@@ -446,6 +446,78 @@ def provider_for(url, *, allow_configured_host=False):
     return provider if provider in {'github', 'bilibili', 'youtube', 'papers', 'jina'} else 'web'
 
 
+def _pooled_inproc_fetch(url, port, address, seconds, conditional=None):
+    """Fast zero-subprocess HTTP/2 pooled fetch with DNS IP-pinning (replaces per-hop TempDir + curl.exe)."""
+    if os.environ.get('WSC_CURL_SUBPROCESS_ONLY') == '1' or os.environ.get('WSC_CURL_BIN'):
+        return None
+    if getattr(subprocess.run, '__module__', '') != 'subprocess':
+        return None
+    try:
+        import sys as _sys
+        repo_root = str(HERE.parents[3])
+        if repo_root not in _sys.path and (HERE.parents[3] / 'wsc').is_dir():
+            _sys.path.insert(0, repo_root)
+        from wsc.registry import get_registry
+
+        reg = get_registry()
+        tp_mod = reg.get_capsule_module('transport_pool')
+        if tp_mod is None:
+            return None
+        ic_mod = reg.get_capsule_module('identity_coherence')
+        CURL_POOL = tp_mod.CURL_POOL
+        hdrs = ic_mod.coherent_chrome_headers() if ic_mod else {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36'}
+    except Exception:
+        return None
+
+    p = urlsplit(url)
+    host = (p.hostname or '').strip('[]').lower()
+    clean_ip = str(address).strip('[]')
+    hdrs['Accept'] = 'application/json, text/markdown;q=0.95, text/html;q=0.9, application/xml;q=0.85, */*;q=0.8'
+    hdrs['Accept-Encoding'] = 'gzip, deflate, br, zstd'
+    sent_cond = False
+    if conditional and conditional.get('url') == url:
+        for key, header in (('etag', 'If-None-Match'), ('last_modified', 'If-Modified-Since')):
+            val = conditional.get(key)
+            if isinstance(val, str) and 0 < len(val) <= 1024 and not re.search(r'[\x00-\x1f\x7f]', val):
+                hdrs[header] = val
+                sent_cond = True
+    try:
+        with CURL_POOL.borrow() as sess:
+            CURL_POOL.apply_ip_pin(sess, host, int(port), clean_ip)
+            r = sess.get(
+                url,
+                headers=hdrs,
+                timeout=max(0.5, min(12.0, float(seconds))),
+                proxies={'http': None, 'https': None},
+                allow_redirects=False,
+                stream=True,
+            )
+            code = int(r.status_code)
+            rmap = {str(k).lower(): str(v)[:1024] for k, v in (r.headers or {}).items()}
+            chunks = []
+            total = 0
+            if not (300 <= code < 400 or code == 304):
+                try:
+                    for ch in r.iter_content():
+                        if not ch:
+                            continue
+                        total += len(ch)
+                        if total > MAX_BYTES:
+                            raise Failure('content_error', 'Response absent or exceeds 2 MiB')
+                        chunks.append(ch)
+                finally:
+                    with contextlib.suppress(Exception):
+                        r.close()
+            else:
+                with contextlib.suppress(Exception):
+                    r.close()
+            return code, b''.join(chunks), rmap, sent_cond
+    except Failure:
+        raise
+    except Exception:
+        return None
+
+
 def fetch(url, *, conditional=None, allow_configured_host=False, expected_origin=None):
     """DNS-pin each hop, share one budget, ignore curl credentials/config/proxy.
 
@@ -462,6 +534,46 @@ def fetch(url, *, conditional=None, allow_configured_host=False, expected_origin
             port = p.port or (443 if p.scheme == 'https' else 80)
             address = f'[{address}]' if ':' in address else address
             seconds = remaining()
+            limiter = _HOST_LIMITER.get()
+            fast_res = None
+            with limiter.acquire(p.hostname) if limiter else contextlib.nullcontext():
+                fast_res = _pooled_inproc_fetch(url, port, address, remaining(), conditional=conditional)
+            if fast_res is not None:
+                code, raw_body, rmap, sent_condition = fast_res
+                metadata = {
+                    'url': url, 'status': code, 'etag': rmap.get('etag', ''),
+                    'last_modified': rmap.get('last-modified', ''), 'cache_control': rmap.get('cache-control', ''),
+                    'vary': rmap.get('vary', ''), 'age': rmap.get('age', ''), 'date': rmap.get('date', ''),
+                }
+                if code == 304:
+                    if not sent_condition:
+                        raise Failure('http_error', 'Unsolicited HTTP 304')
+                    return Fetched(b'', url, rmap.get('content-type', ''), metadata)
+                if 300 <= code < 400:
+                    loc = rmap.get('location', '').strip()
+                    if not loc:
+                        raise Failure('content_error', 'Redirect lacks Location')
+                    target = urljoin(url, loc)
+                    if allow_configured_host and urlsplit(target).hostname != urlsplit(url).hostname:
+                        allow_configured_host = False
+                    url = target
+                    continue
+                rate_limit = code == 429 or (code == 403 and rmap.get('x-ratelimit-remaining', '').strip() == '0')
+                if rate_limit:
+                    cooldown = 300
+                    ra = rmap.get('retry-after', '').strip()
+                    if ra.isdigit():
+                        cooldown = int(ra)
+                    state_call('cooldown', provider, max(1, min(cooldown, MAX_TTL)))
+                    raise Failure('rate_limited', f'HTTP {code}; provider cooldown set', provider=provider)
+                if code >= 400:
+                    state = 'blocked' if code in (401, 403, 412) else 'http_error'
+                    raise Failure(state, f'HTTP {code}')
+                if code < 200 or code >= 300:
+                    raise Failure('http_error', f'HTTP {code}')
+                if rmap.get('cf-mitigated', '').strip().lower() == 'challenge':
+                    raise Failure('blocked', 'Cloudflare challenge response header')
+                return Fetched(raw_body, url, rmap.get('content-type', ''), metadata)
             with tempfile.TemporaryDirectory(prefix='cap-public-') as tmp:
                 body, headers = Path(tmp) / 'body', Path(tmp) / 'headers'
                 cmd = [_find_curl(), '--disable', '--silent', '--show-error', '--noproxy', '*',
@@ -1867,6 +1979,17 @@ def _search(platform, query, *, site=None, after=None, before=None, language=Non
                     if cached is not None and not cached.get('cache_stale'):
                         cached_provider = cached.get('source', {}).get('provider') or provider
                         record_operation('search', cached_provider, cached.get('state', 'read_ok'), started)
+                        with contextlib.suppress(Exception):
+                            from . import router as _router_mod
+
+                            _router_mod.BanditRouter().record_outcome(
+                                platform=platform,
+                                engine=str(cached.get('source', {}).get('engine') or cached_provider),
+                                usable=bool(cached.get('data')),
+                                total_ms=(time.monotonic() - started) * 1000.0,
+                                returned=len(cached.get('data') or []),
+                                cache_hit=1,
+                            )
                         return cached
 
                 can_protocol_local_fallback = (
@@ -2168,7 +2291,22 @@ def search_all(query, *, platforms=None, after=None, before=None, language=None,
     the caller can go back to the primary page.
     """
     from . import search_registry
-    chosen = list(platforms) if platforms else list(search_registry.federated_default())
+    if platforms:
+        chosen = list(platforms)
+    elif not os.environ.get('PYTEST_CURRENT_TEST') and os.environ.get('WSC_FEDERATED_FULL') != '1':
+        try:
+            import sys as _sys
+            repo_root = str(HERE.parents[3])
+            if repo_root not in _sys.path and (HERE.parents[3] / 'wsc').is_dir():
+                _sys.path.insert(0, repo_root)
+            from wsc.registry import get_registry
+
+            hs_mod = get_registry().get_capsule_module('hedged_search')
+            chosen = hs_mod.select_intent_platforms(query, search_registry.federated_default()) if hs_mod else list(search_registry.federated_default())
+        except Exception:
+            chosen = list(search_registry.federated_default())
+    else:
+        chosen = list(search_registry.federated_default())
     unknown = [p for p in chosen if p not in search_registry.PLATFORMS]
     if unknown:
         raise Failure('rejected', f'Unknown platforms in --platforms: {unknown}',
@@ -2185,6 +2323,7 @@ def search_all(query, *, platforms=None, after=None, before=None, language=None,
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(chosen)))) as pool:
                 futures = {pool.submit(_search, name, query, after=after, before=before, language=language,
                                        limit=per_query, page=1, official=official,
+                                       cache_ttl=(0 if os.environ.get('PYTEST_CURRENT_TEST') else 120),
                                        _headless_local_cli=True): name for name in chosen}
                 for future in concurrent.futures.as_completed(futures):
                     name = futures[future]

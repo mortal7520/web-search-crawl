@@ -82,7 +82,7 @@ def _dispatch_op(op: str, args: dict[str, Any]) -> dict[str, Any]:
             private=bool(args.get("private", False)),
         )
         return {
-            "ok": page.ok,
+            "ok": bool(page.ok()),
             "result": {
                 "url": page.url,
                 "engine": page.engine,
@@ -128,7 +128,58 @@ def _dispatch_op(op: str, args: dict[str, Any]) -> dict[str, Any]:
         from memory.graph import LocalKnowledgeGraph
 
         g = LocalKnowledgeGraph(args.get("db_path"))
-        return {"ok": True, "result": g.query_ppr(str(args.get("query") or ""), top_k=int(args.get("limit") or 8))}
+        try:
+            return {"ok": True, "result": g.query_ppr(str(args.get("query") or ""), top_k=int(args.get("limit") or 8))}
+        finally:
+            g.close()
+    if op == "modular_fetch":
+        from wsc.contracts import FetchRequest
+        from wsc.pipeline import execute_modular_fetch
+
+        out = execute_modular_fetch(
+            FetchRequest(
+                url=str(args.get("url") or ""),
+                engine=str(args.get("engine") or "auto"),
+                timeout=float(args.get("timeout") or 30),
+                query=args.get("query"),
+                private=bool(args.get("private", False)),
+            )
+        )
+        return {
+            "ok": bool(out.ok()),
+            "result": {
+                "url": out.url,
+                "engine": out.engine,
+                "status": out.status,
+                "title": out.title,
+                "markdown": out.markdown[: int(args.get("max_chars") or 20000)],
+                "elapsed_ms": out.elapsed_ms,
+                "error": out.error,
+                "meta": out.meta,
+            },
+        }
+    if op == "capsules":
+        from wsc.registry import get_registry
+
+        reg = get_registry()
+        return {"ok": True, "result": {"capsules": reg.statuses(), "default_mcp_profile": reg.default_mcp_profile}}
+    if op == "audit":
+        from wsc.governance.boundary_guard import run_boundary_audit
+        from wsc.governance.supply_chain_gate import run_supply_chain_audit
+
+        b_res = run_boundary_audit()
+        s_res = run_supply_chain_audit(strict=bool(args.get("strict", True)))
+        return {"ok": bool(b_res["ok"] and s_res["ok"]), "result": {"boundary": b_res, "supply_chain": s_res}}
+    if op == "canary":
+        from wsc.governance.warc_contracts import run_offline_contracts
+
+        c_res = run_offline_contracts()
+        return {"ok": bool(c_res["ok"]), "result": c_res}
+    if op == "bench_ab":
+        from wsc.governance.ab_bench import run_v3_ab_benchmark
+
+        ab_res = run_v3_ab_benchmark(iterations=int(args.get("iterations") or 25))
+        return {"ok": bool(ab_res["ok"]), "result": ab_res}
     return {"ok": False, "error": f"unknown_op: {op}"}
 
 

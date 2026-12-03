@@ -1,0 +1,47 @@
+# tach-compatible 4-layer zero-coupling boundary specification (enforced by wsc/governance/boundary_guard.py & tach)
+source_roots = ["."]
+layers = ["cli_mcp", "orchestrator", "slots", "contracts"]
+exact = true
+forbid_circular_dependencies = true
+max_capsule_loc = 250
+
+[rules]
+forbid_sys_path_mutation_in_wsc = true
+forbid_runtime_to_scripts_imports = true
+
+[[modules]]
+path = "wsc.contracts"
+layer = "contracts"
+depends_on = []
+
+[[modules]]
+path = "wsc.slots"
+layer = "slots"
+depends_on = ["wsc.contracts"]
+
+[[modules]]
+path = "wsc.registry"
+layer = "slots"
+depends_on = ["wsc.contracts", "wsc.slots", "core"]
+
+[[modules]]
+path = "wsc.bus"
+layer = "orchestrator"
+depends_on = ["wsc.contracts", "core", "crawl", "memory", "telemetry"]
+
+[[modules]]
+path = "wsc.pipeline"
+layer = "orchestrator"
+depends_on = ["wsc.contracts", "wsc.slots", "wsc.registry", "wsc.bus", "core"]
+
+[[modules]]
+path = "wsc.capsules.*"
+layer = "slots"
+depends_on = ["wsc.contracts", "wsc.slots", "core"]
+cannot_depend_on = ["wsc.capsules.*", "wsc.pipeline", "daemon", "scripts"]
+
+[[modules]]
+path = "wsc.governance.*"
+layer = "cli_mcp"
+depends_on = ["wsc.contracts", "wsc.registry", "wsc.capsules", "core"]
+cannot_depend_on = ["scripts"]

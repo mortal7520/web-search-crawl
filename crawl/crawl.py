@@ -101,31 +101,28 @@ def _telemetry_log_page(
     allow_memory: bool = True,
 ) -> None:
     with contextlib.suppress(Exception):
-        from crawl.models import estimate_boilerplate_ratio
+        from wsc.bus import PostFetchEvent, get_bus
+        from wsc.contracts import ContentSignals
 
-        body = p.markdown or p.text or ""
-        chal = looks_challenged(p.status, p.html, p.text)
-        usable = bool(p.ok() and not chal and len(body.strip()) > 0)
-        dom = domain_of(p.url) or "unknown"
-        bp = estimate_boilerplate_ratio(p.markdown, p.text) if p.markdown else 0.0
-        cache_hit = 2 if p.meta.get("cache_hit") == "304_not_modified" else (1 if p.meta.get("cache_hit") else 0)
-        pref_tier = str(p.meta.get("domain_tier") or "")
-        telemetry_ledger.record_event(
-            op="fetch",
-            domain_or_platform=dom,
-            domain_tier=pref_tier,
-            engine=p.engine or "unknown",
-            policy=policy,
-            cache_hit=cache_hit,
-            challenge_detected=chal,
-            total_ms=round((time.time() - started_ts) * 1000.0, 2),
-            extracted_tokens=max(0, len(body) // 4),
-            boilerplate_est=bp,
-            usable=usable,
-            quality_score=(max(0.1, 1.0 - bp) if usable else 0.0),
+        sig_meta = p.meta.get("content_signals") or {}
+        signals = ContentSignals(
+            ai_input_allowed=bool(sig_meta.get("allow_persistent_storage", True)),
+            retention_mode=sig_meta.get("retention_mode", "full"),
         )
-        if usable and allow_memory and policy not in {"cookie_browser"}:
-            memory_store.ingest_page(p)
+        sync_in_test = bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("WSC_TELEMETRY_DB") or os.environ.get("WSC_MEMORY_DIR"))
+        get_bus().publish(
+            PostFetchEvent(
+                page=p,
+                raw_bytes=b"",
+                headers={},
+                signals=signals,
+                started_ts=started_ts,
+                query=query,
+                policy=policy,
+                allow_memory=allow_memory,
+            ),
+            sync_override=sync_in_test,
+        )
 
 
 def fetch(url: str, engine: str = "auto", **kw) -> Page:
@@ -145,6 +142,38 @@ def fetch(url: str, engine: str = "auto", **kw) -> Page:
     use_cache = bool(kw.get("use_cache", True))
     has_auth_hdr = any(str(k).lower() in {"cookie", "authorization", "proxy-authorization"} for k in (hd or {}))
     allow_mem = not (private or bool(ck) or has_auth_hdr)
+
+    if engine == "modular":
+        from wsc.contracts import FetchRequest
+        from wsc.pipeline import execute_modular_fetch
+
+        out = execute_modular_fetch(
+            FetchRequest(
+                url=norm,
+                engine="auto",
+                timeout=float(timeout),
+                headers=dict(hd or {}),
+                cookies=ck,
+                proxy=proxy,
+                private=private,
+                stealth=stealth,
+                use_cache=use_cache,
+                query=query,
+            )
+        )
+        return Page(
+            url=out.url,
+            status=out.status,
+            engine=out.engine,
+            title=out.title,
+            markdown=out.markdown,
+            html=out.html,
+            text=out.text,
+            links=out.links,
+            meta=dict(out.meta),
+            error=out.error,
+            elapsed=out.elapsed_ms / 1000.0,
+        )
 
     if engine == "http":
         p = http_engine.run(
@@ -292,6 +321,38 @@ def fetch(url: str, engine: str = "auto", **kw) -> Page:
     pref_tier, is_probe = domain_policy.choose_tier(norm)
     start_idx = domain_policy.TIER_ORDER.index(pref_tier) if pref_tier in domain_policy.TIER_ORDER else 0
     policy_label = "affinity_probe" if is_probe else ("affinity" if start_idx > 0 else "auto")
+
+    # Shadow API fast path (<100ms pure-HTTP replay via active CapsuleRegistry slot after policy/cache gates)
+    if not has_auth_hdr and not screenshot:
+        with contextlib.suppress(Exception):
+            from wsc.contracts import FetchRequest
+            from wsc.registry import get_registry
+
+            sh_out = get_registry().call_hook(
+                "wsc_replay_shadow_api",
+                request=FetchRequest(url=norm, timeout=min(12.0, float(timeout)), proxy=proxy, private=private),
+            )
+            if sh_out is not None and sh_out.ok():
+                p_sh = Page(
+                    url=norm,
+                    status=sh_out.status,
+                    engine=sh_out.engine,
+                    title=sh_out.title,
+                    markdown=sh_out.markdown,
+                    text=sh_out.text,
+                    meta={
+                        **sh_out.meta,
+                        "domain_tier": pref_tier,
+                        "content_signals": {
+                            "retention_mode": sh_out.signals.retention_mode,
+                            "allow_persistent_storage": sh_out.signals.allow_persistent_storage,
+                        },
+                        "fallback_chain": [{"engine": sh_out.engine, "result": "ok"}],
+                    },
+                    elapsed=sh_out.elapsed_ms / 1000.0,
+                )
+                _telemetry_log_page(p_sh, started_ts=t_fetch0, query=query, policy="shadow_api_replay", allow_memory=allow_mem)
+                return p_sh
 
     challenged_any = False
     js_only_http = False
@@ -471,9 +532,17 @@ async def _run_pool(
     quiet: bool,
     **kw,
 ):
+    bf_mod = None
+    with contextlib.suppress(Exception):
+        from wsc.registry import get_registry
+
+        bf_mod = get_registry().get_capsule_module("bandit_frontier")
+
     sem = asyncio.Semaphore(max(1, conc))
     lock = asyncio.Lock()
-    last = {"t": 0.0}
+    rate_lock = asyncio.Lock()
+    next_global_ts = [0.0]
+    host_limiter = bf_mod.PerHostRateLimiter(default_interval_sec=max(0.0, float(rate))) if bf_mod else None
     results = []
     inc_re = _compile_safe_regex(kw.get("include"))
     exc_re = _compile_safe_regex(kw.get("exclude"))
@@ -483,11 +552,16 @@ async def _run_pool(
         async with sem:
             try:
                 if rate > 0:
-                    async with lock:
-                        wait_s = last["t"] + rate - time.time()
+                    if host_limiter is not None:
+                        wait_s = host_limiter.reserve_delay(url, rate)
                         if wait_s > 0:
                             await asyncio.sleep(wait_s)
-                        last["t"] = time.time()
+                    else:
+                        async with rate_lock:
+                            now_m = time.monotonic()
+                            if next_global_ts[0] > now_m:
+                                await asyncio.sleep(next_global_ts[0] - now_m)
+                            next_global_ts[0] = time.monotonic() + float(rate)
                 if robots and not await asyncio.to_thread(robots.allowed, url):
                     frontier.mark(url, "skip", err="robots")
                     return
@@ -627,14 +701,25 @@ def cmd_crawl(a) -> int:
                 focus_q = getattr(a, "query", None)
                 fr.add(seed, a.depth, priority=100.0, query=focus_q)
                 if a.depth > 0:
+                    edge_mod = None
+                    with contextlib.suppress(Exception):
+                        from wsc.registry import get_registry
+
+                        edge_mod = get_registry().get_capsule_module("edge_negotiator")
                     seed_parsed = urllib.parse.urlsplit(seed)
                     llms_u = f"{seed_parsed.scheme}://{seed_parsed.netloc}/llms.txt"
                     lp = http_engine.run(llms_u, timeout=10, proxy=a.proxy, private=a.private, max_retries=0)
                     llms_body = lp.text or lp.html
                     if lp.ok() and len(llms_body) > 20:
-                        cand_links = [m.rstrip(".,;:)]}") for m in re.findall(r"https?://[^\s<>)\"'\]]+", llms_body)]
-                        for rel in re.findall(r"\[[^\]]+\]\((/[^)\s]+)\)", llms_body):
-                            cand_links.append(urllib.parse.urljoin(llms_u, rel))
+                        if edge_mod is not None:
+                            cand_links, shard_urls = edge_mod.extract_llms_txt_links_and_shards(llms_body, llms_u)
+                            for sh_u in shard_urls[:8]:
+                                sp = http_engine.run(sh_u, timeout=8, proxy=a.proxy, private=a.private, max_retries=0)
+                                if sp.ok():
+                                    sub_links, _ = edge_mod.extract_llms_txt_links_and_shards(sp.text or sp.html, sh_u)
+                                    cand_links.extend(sub_links)
+                        else:
+                            cand_links = [urllib.parse.urljoin(llms_u, m) for m in re.findall(r"\]\(([^)\s]+)\)", llms_body)]
                         for lk in cand_links:
                             lk_norm = normalize_url(lk)
                             if lk_norm and (not a.same_domain or domain_of(lk_norm) == domain_of(seed)):

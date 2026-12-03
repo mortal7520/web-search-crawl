@@ -326,10 +326,19 @@ _DEFAULT_POOL: PatchrightPool | None = None
 _POOL_GUARD = threading.Lock()
 
 
-def get_pool() -> PatchrightPool:
+def get_pool() -> Any:
     global _DEFAULT_POOL
     with _POOL_GUARD:
         if _DEFAULT_POOL is None:
+            with contextlib.suppress(Exception):
+                from wsc.registry import get_registry
+
+                reg = get_registry()
+                if reg.is_active("async_browser_pool"):
+                    plug = reg.get_plugin("async_browser_pool")
+                    if plug is not None and hasattr(plug, "pool"):
+                        _DEFAULT_POOL = plug.pool
+                        return _DEFAULT_POOL
             _DEFAULT_POOL = PatchrightPool()
         return _DEFAULT_POOL
 
