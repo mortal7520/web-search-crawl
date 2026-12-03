@@ -145,17 +145,19 @@ func dispatch(op string, args map[string]any) (int, string, error) {
 }
 
 func printHelp() {
-	fmt.Print(`wsc — WebSearchCrawl V2 Native Go Thin CLI (zero Python cold-start)
+	fmt.Print(`wsc — WebSearchCrawl v3.0 Native Go Thin CLI (zero Python cold-start)
 
 Usage:
   wsc --help                         Instant native help (<10 ms)
+  wsc --version                      Print native CLI & stack version JSON
   wsc ping                           Ping warm daemon over 127.0.0.1 Keep-Alive
   wsc health                         Return warm daemon status JSON
   wsc shutdown                       Gracefully stop warm daemon
   wsc stats [--days N]               Telemetry ledger summary
   wsc memory stats                   Hybrid SQLite+sqlite-vec/usearch memory stats
   wsc memory search <query>          Hybrid memory search
-  wsc fetch <url> [--engine E]       Fetch URL via warm daemon
+  wsc fetch <url> [--engine E]       Fetch URL via warm daemon (auto|http|pool|modular)
+  wsc modular-fetch <url>            Fetch URL directly through v3 detachable capsule slots
   wsc doc <path> [--doc-deep]        Convert PDF/Office via pdf_oxide/xberg/docling
   wsc watch list                     List active zero-token semantic watches
   wsc graph <query>                  Query 3-table SQLite 2-hop ego PPR knowledge graph
@@ -174,6 +176,10 @@ func main() {
 		return
 	}
 	cmd := strings.ToLower(args[0])
+	if cmd == "-v" || cmd == "--version" || cmd == "version" {
+		fmt.Println(`{"version":"3.0.0","cli":"wsc-go"}`)
+		return
+	}
 	switch cmd {
 	case "ping":
 		rc, out, err := dispatch("ping", map[string]any{"ts": time.Now().Unix()})
@@ -338,7 +344,23 @@ func main() {
 		}
 		fmt.Println(out)
 		os.Exit(rc)
+	case "modular-fetch":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: wsc modular-fetch <url>")
+			os.Exit(2)
+		}
+		rc, out, err := dispatch("modular_fetch", map[string]any{"url": args[1], "engine": "auto"})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(out)
+		os.Exit(rc)
 	case "bench":
+		if len(args) < 2 || strings.ToLower(args[1]) != "ab" {
+			fmt.Fprintln(os.Stderr, "usage: wsc bench ab")
+			os.Exit(2)
+		}
 		rc, out, err := dispatch("bench_ab", map[string]any{"iterations": 25})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

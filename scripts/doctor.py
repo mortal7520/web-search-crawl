@@ -253,6 +253,26 @@ def collect_doctor(*, offline: bool = False) -> dict[str, Any]:
     rules = _check_default_first_rules()
     wsl_venv = _check_wsl_posix_venv()
 
+    v3_ok, v3_info = False, {}
+    try:
+        from wsc.governance.boundary_guard import run_boundary_audit
+        from wsc.registry import get_registry
+
+        st_map = get_registry().statuses()
+        b_rep = run_boundary_audit()
+        active_ids = sorted(k for k, v in st_map.items() if v.get("state") == "ACTIVE")
+        detached_ids = sorted(k for k, v in st_map.items() if v.get("state") == "DETACHED")
+        v3_ok = bool(b_rep.get("ok") and len(active_ids) >= 10)
+        v3_info = {
+            "ok": v3_ok,
+            "active_capsules": len(active_ids),
+            "detached_capsules": detached_ids,
+            "boundary_ok": bool(b_rep.get("ok")),
+            "max_capsule_loc": max((v.get("loc", 0) for v in st_map.values()), default=0),
+        }
+    except Exception as exc:
+        v3_info = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     # CloakBrowser is the active primary engine; all core browser engines must be ready.
     req_browser_engines = ("best", "cloakbrowser", "fingerprint-chromium", "patchright", "camoufox", "pydoll", "zendriver", "cdp")
     engines_map = bl_data.get("engines", {}) if isinstance(bl_data, dict) else {}
@@ -272,6 +292,7 @@ def collect_doctor(*, offline: bool = False) -> dict[str, Any]:
         l5["agy_mcp"]["ok"] and l5["codex_mcp"]["ok"] and l5["claude_mcp"]["ok"] and l5["skills"]["ok"] and l5["user_path"]["ok"] and l5["pinchtab_config"]["ok"],
         rules["required_ok"],
         wsl_venv["ok"],
+        v3_ok,
     ])
 
     return {
@@ -300,6 +321,7 @@ def collect_doctor(*, offline: bool = False) -> dict[str, Any]:
             "cloakbrowser_cache": str(BROWSERS_DIR / "cloakbrowser"),
         },
         "layer0_core": {"ok": l0_ok, **({"error": l0_err} if l0_err else {})},
+        "v3_microkernel": v3_info,
         "layer1_agent_reach": {
             "platforms": platform_count,
             "registry_sync_ok": reg_sync_ok,

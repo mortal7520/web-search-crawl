@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import math
@@ -11,6 +12,7 @@ import sqlite3
 import struct
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from crawl.models import Page, domain_of, normalize_url
 
 _LOCK = threading.RLock()
 _STORES: dict[str, "MemoryStore"] = {}
+_LIVE_INSTANCES: "weakref.WeakSet[MemoryStore]" = weakref.WeakSet()
 _VEC_DIM = 128
 _USEARCH_SWITCH_THRESHOLD = 50_000
 
@@ -211,6 +214,7 @@ class MemoryStore:
         self._sqlite_vec_loaded = self._try_load_sqlite_vec()
         self._usearch_index = None
         self._usearch_dirty = 0
+        _LIVE_INSTANCES.add(self)
         self._active_vector_backend = self._resolve_vector_backend()
         self._init_schema()
         if self._active_vector_backend == "usearch":
@@ -751,3 +755,11 @@ def close_stores() -> None:
         for st in list(_STORES.values()):
             st.close()
         _STORES.clear()
+    for inst in list(_LIVE_INSTANCES):
+        with contextlib.suppress(Exception):
+            if getattr(inst, "_usearch_dirty", 0) > 0:
+                inst._save_usearch_index()
+                inst._usearch_dirty = 0
+
+
+atexit.register(close_stores)

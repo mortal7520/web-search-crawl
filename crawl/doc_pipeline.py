@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from core.env import APP_ROOT, SRC_ROOT, STATE_DIR, find_anymd_js, find_node, free_port
+from core.locking import file_lock
 from core.subproc import BoundedSubprocessError, run_bounded
 
 DOCLING_PYTHON = APP_ROOT / "venvs" / "docling" / "Scripts" / "python.exe"
@@ -148,11 +149,16 @@ def _run_docling(local_src: Path, timeout: float) -> tuple[str, str]:
     if warm is not None and warm[0]:
         return warm
     try:
-        rc, out_b, err_b = run_bounded(
-            [str(DOCLING_PYTHON), str(DOCLING_WORKER), str(local_src)],
-            timeout=timeout,
-            max_stdout=8 * 1024 * 1024,
-        )
+        doc_env = {**os.environ, "TQDM_DISABLE": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"}
+        with file_lock(STATE_DIR / "docling.lock"):
+            rc, out_b, err_b = run_bounded(
+                [str(DOCLING_PYTHON), str(DOCLING_WORKER), str(local_src)],
+                env=doc_env,
+                timeout=timeout,
+                max_stdout=8 * 1024 * 1024,
+                max_stderr=2 * 1024 * 1024,
+                max_total=10 * 1024 * 1024,
+            )
         raw = out_b.decode("utf-8", "replace").strip()
         if rc == 0 and raw:
             obj = json.loads(raw)

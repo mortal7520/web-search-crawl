@@ -2,16 +2,16 @@
 # -*- coding: utf-8 -*-
 """browser_layer.py —— Windows 原生反检测浏览器层 + TLS 直连探针 + 一致性审计.
 
-2026-11 Windows 升级版（淘汰停更 hexium / 老旧 nodriver）：
-  · best                 cloakbrowser (已激活下载时首选) -> fingerprint-chromium (Win x64 150) + patchright 1.64.4 兜底 + Win 字体一致性
-  · cloakbrowser         CloakHQ/CloakBrowser 0.7.3 (MIT, 87 处 C++ 源码级补丁, 首选主引擎)
-  · fingerprint-chromium Ungoogled Chromium 150 + --fingerprint (Win x64 原生二进制)
-  · patchright           Patchright 1.64.4 + 系统真实 Chrome
-  · camoufox             Camoufox 0.5.9 (Firefox v158 C++ 指纹注入 + GeoIP)
-  · pydoll               autoscrape-labs/pydoll 3.0.1 (MIT, 无 WebDriver 异步 CDP)
-  · zendriver            cdpdriver/zendriver 0.18.0 (nodriver 活跃继任者)
-  · cdp                  连接现有本机 Chrome (复用登录态)
-  · http_tls_probe       curl_cffi 0.17.0 Chrome TLS 指纹直连探测 (带 SSRF 防护)
+2026-12 Windows 升级版（淘汰停更 hexium / 老旧 nodriver）：
+  - best                 cloakbrowser (已激活下载时首选) -> fingerprint-chromium (Win x64 150) + patchright 1.64.4 兜底 + Win 字体一致性
+  - cloakbrowser         CloakHQ/CloakBrowser 0.7.3 (MIT, 87 处 C++ 源码级补丁, 首选主引擎)
+  - fingerprint-chromium Ungoogled Chromium 150 + --fingerprint (Win x64 原生二进制)
+  - patchright           Patchright 1.64.4 + 系统真实 Chrome
+  - camoufox             Camoufox 0.5.9 (Firefox v158 C++ 指纹注入 + GeoIP)
+  - pydoll               autoscrape-labs/pydoll 3.0.1 (MIT, 无 WebDriver 异步 CDP)
+  - zendriver            cdpdriver/zendriver 0.18.0 (nodriver 活跃继任者)
+  - cdp                  连接现有本机 Chrome (复用登录态)
+  - http_tls_probe       curl_cffi 0.17.0 Chrome TLS 指纹直连探测 (带 SSRF 防护)
 """
 from __future__ import annotations
 

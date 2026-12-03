@@ -108,6 +108,13 @@ def run_boundary_audit(root: str | Path | None = None) -> dict[str, Any]:
     rules = cfg.get("rules") or {}
     forbid_sys_path = bool(rules.get("forbid_sys_path_mutation_in_wsc", True))
     forbid_scripts = bool(rules.get("forbid_runtime_to_scripts_imports", True))
+    tach_mods = cfg.get("modules") or []
+
+    def _matches_pat(mod: str, pat: str) -> bool:
+        if pat.endswith(".*"):
+            pref = pat[:-2]
+            return mod.startswith(pref + ".")
+        return mod == pat or mod.startswith(pat + ".")
 
     violations: list[dict[str, Any]] = []
     wsc_graph: dict[str, set[str]] = {}
@@ -158,6 +165,14 @@ def run_boundary_audit(root: str | Path | None = None) -> dict[str, Any]:
                         violations.append({"kind": "cross_capsule_coupling", "file": rel_str, "import": imp})
                     if imp.startswith(("wsc.pipeline", "daemon.")):
                         violations.append({"kind": "upward_layer_import", "file": rel_str, "import": imp})
+
+            for tmod in tach_mods:
+                tpath = str(tmod.get("path") or "")
+                if tpath and _matches_pat(mod_name, tpath):
+                    for forbidden in tmod.get("cannot_depend_on") or ():
+                        for imp in imps:
+                            if imp != mod_name and _matches_pat(imp, str(forbidden)):
+                                violations.append({"kind": "tach_cannot_depend_on", "file": rel_str, "import": imp, "rule": forbidden})
 
             if mod_name.startswith("wsc"):
                 wsc_edges: set[str] = set()

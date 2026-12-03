@@ -3,10 +3,10 @@ name: web-search-crawl
 description: Use when searching the public web, reading URLs, crawling documentation or JS-heavy/Cloudflare sites, bypassing anti-bot checks cleanly with anti-detect Windows browsers, doing GitHub deep recon, or converting PDF/Office/video/audio media to text on Windows.
 ---
 
-# Web Search & Crawl Stack (Windows Native, 5-Layer Architecture)
+# Web Search & Crawl Stack v3.0 (Windows Native, Detachable Microkernel + 5-Layer Architecture)
 
-Source root: `D:\workspace\web-search-crawl\` | Runtime, venv, browsers, node-tools, binaries, cache & logs: `D:\Apps\WebSearchCrawl\`.
-CLI wrappers on Windows `PATH` (`31` total in `D:\Apps\WebSearchCrawl\bin\`): `agent-reach.cmd`, `cloakbrowser.cmd`, `linkedin-login.cmd`, `crawl.cmd`, `browser-layer.cmd`, `gh-recon.cmd`, `github-mcp.cmd`, `github-mcp-server.exe`, `context7.cmd`, `deepwiki-mcp.cmd`, `mcporter.cmd`, `opencli.cmd`, `douyin.cmd`, `zhihu.cmd`, `weibo.cmd`, `tiktok.cmd`, `anymd.cmd`, `defuddle.cmd`, `open-websearch.cmd`, `agent-browser.cmd`, `twitter.cmd`, `ddgs.exe`, `pinchtab.exe`, `xhs.exe`, `bili.exe`, `boss.exe`, `scrapling.cmd`, `yt-dlp.cmd`, `gallery-dl.cmd`, `markitdown.cmd`, `openserp.exe`.
+Source root: `D:\workspace\web-search-crawl\` | Runtime, venv, browsers, node-tools, binaries, private `local\overlay.toml`, cache & logs: `D:\Apps\WebSearchCrawl\`.
+CLI wrappers on Windows `PATH` (`32` total in `D:\Apps\WebSearchCrawl\bin\`): `wsc.exe`, `agent-reach.cmd`, `cloakbrowser.cmd`, `linkedin-login.cmd`, `crawl.cmd`, `browser-layer.cmd`, `gh-recon.cmd`, `github-mcp.cmd`, `github-mcp-server.exe`, `context7.cmd`, `deepwiki-mcp.cmd`, `mcporter.cmd`, `opencli.cmd`, `douyin.cmd`, `zhihu.cmd`, `weibo.cmd`, `tiktok.cmd`, `anymd.cmd`, `defuddle.cmd`, `open-websearch.cmd`, `agent-browser.cmd`, `twitter.cmd`, `ddgs.exe`, `pinchtab.exe`, `xhs.exe`, `bili.exe`, `boss.exe`, `scrapling.cmd`, `yt-dlp.cmd`, `gallery-dl.cmd`, `markitdown.cmd`, `openserp.exe`.
 
 ## 1. Quick Routing: Which Layer to Call
 
@@ -16,7 +16,8 @@ CLI wrappers on Windows `PATH` (`31` total in `D:\Apps\WebSearchCrawl\bin\`): `a
 | Read one public article/feed/JSON or clean HTML->Markdown | MCP `agent-reach`: `read_url` or MCP `crawl-kit`: `crawl_fetch`; `defuddle.cmd` | `agent-reach.cmd read "<url>"` / `defuddle.cmd parse <url_or_file> --md --json` / `crawl.cmd fetch "<url>"` |
 | Live library & API documentation | MCP `context7`: `resolve-library-id`, `query-docs` | `context7.cmd` / `mcporter.cmd call context7.resolve-library-id` |
 | GitHub repository search/read/code/issues/PRs & architecture wiki | MCP `github` (`github-mcp-server v2.3.0`, read-only via `gh` token); MCP `deepwiki` (`read_wiki_structure`, `read_wiki_contents`, `ask_wiki_question`); `mcporter`: `grep_app` | `github-mcp.cmd` / `deepwiki-mcp.cmd` / `gh-recon.cmd repos <owner/repo>` / `mcporter.cmd call grep_app.searchGitHub` |
-| Auto-escalating crawl (HTTP TLS -> Scrapling stealth -> Crawl4AI -> CloakBrowser primary / fp-chromium fallback -> Chrome) | MCP `crawl-kit`: `crawl_fetch`, `crawl_extract` | `crawl.cmd fetch "<url>" --engine auto` (or `pool` / `lightpanda-wsl`) / `crawl.cmd stats` |
+| Auto-escalating crawl (Edge Markdown / RSC:1 / Shadow-API Replay / Pooled H2 -> Async CDP Pool -> CloakBrowser / fp-chromium) | MCP `crawl-kit`: `crawl_fetch`, `crawl_extract` | `wsc.exe fetch "<url>"` / `wsc.exe modular-fetch "<url>"` / `crawl.cmd fetch "<url>" --engine auto` (`modular` / `pool` / `lightpanda-wsl`) |
+| Detachable v3 capsule inspection, AST boundary & SPDX audit, offline WARC contracts & Shadow A/B bench | Unified `/mcp`: `wsc_capsules`, `wsc_audit`, `wsc_canary`, `wsc_bench_ab` (`WSC_MCP_PROFILE=core\|standard\|full`) | `wsc.exe capsules` / `wsc.exe audit` / `wsc.exe canary` / `wsc.exe bench ab` (`WSC_DISABLE_CAPSULES=<id>`) |
 | AI Agent browser & accessibility tree automation | `agent-browser.cmd` / `pinchtab.exe` | `agent-browser.cmd open "<url>" && agent-browser.cmd snapshot -i` / `pinchtab.exe server` (`nav`, `snap`, `capture`, `mcp`) |
 | Site crawl / batch URLs with SQLite WAL frontier & resume | MCP `crawl-kit`: `crawl_site`, `crawl_batch`, `crawl_map` | `crawl.cmd crawl "<seed>" --out .\out --depth 1 --query "<kw>"` / `crawl.cmd memory stats` / `crawl.cmd memory search "<kw>"` |
 | Convert public URL or contained `WSC_DOC_ROOT` doc -> Markdown | MCP `crawl-kit`: `crawl_doc` | `crawl.cmd doc "<path_or_url>"` (Node `@sylphx/anymd` -> `markitdown`; `--doc-deep` -> isolated `IBM Docling`) |

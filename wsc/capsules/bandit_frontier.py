@@ -210,10 +210,6 @@ class BanditFrontierCapsule:
     def wsc_manifest(self) -> CapsuleManifest:
         return MANIFEST
 
-    @hookimpl
-    def wsc_score_frontier(self) -> dict[str, Any]:
-        return {"pigeonhole_bands": 4, "thompson_sampling": True}
-
 
 def create_capsule() -> BanditFrontierCapsule:
     return BanditFrontierCapsule()

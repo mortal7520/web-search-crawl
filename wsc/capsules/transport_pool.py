@@ -28,37 +28,42 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 
 
 class H2OriginTracker:
-    """Tracks HTTP/2 capable origins and active multiplexed stream counts (up to 100 streams/origin)."""
+    """Enforces bounded HTTP/2 & HTTP/3 stream concurrency (`100` streams/origin via semaphore)."""
 
     def __init__(self, max_streams_per_origin: int = 100) -> None:
         self.max_streams = max(1, int(max_streams_per_origin))
         self._lock = threading.Lock()
         self._h2_origins: set[str] = set()
+        self._sems: dict[str, threading.BoundedSemaphore] = {}
         self._active: dict[str, int] = {}
 
     def record_protocol(self, origin: str, http_version: str | int) -> None:
         if str(http_version or "").upper() in ("2", "2.0", "HTTP/2", "HTTP/2.0", "3"):
             with self._lock:
                 self._h2_origins.add(origin)
+                self._sems.setdefault(origin, threading.BoundedSemaphore(self.max_streams))
 
     @contextlib.contextmanager
     def acquire_stream(self, origin: str):
-        claimed = False
+        sem = None
         with self._lock:
-            cur = self._active.get(origin, 0)
-            if origin in self._h2_origins and cur < self.max_streams:
-                self._active[origin] = cur + 1
-                claimed = True
+            if origin in self._h2_origins:
+                sem = self._sems.setdefault(origin, threading.BoundedSemaphore(self.max_streams))
+        if sem is not None:
+            sem.acquire()
+            with self._lock:
+                self._active[origin] = self._active.get(origin, 0) + 1
         try:
-            yield claimed
+            yield sem is not None
         finally:
-            if claimed:
+            if sem is not None:
                 with self._lock:
                     nxt = self._active.get(origin, 1) - 1
                     if nxt <= 0:
                         self._active.pop(origin, None)
                     else:
                         self._active[origin] = nxt
+                sem.release()
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -104,40 +109,33 @@ class PinnedCurlSessionPool:
     @staticmethod
     def _clear_pin(sess: Any) -> None:
         with contextlib.suppress(Exception):
-            ck = getattr(sess, "cookies", None)
-            if ck is not None and hasattr(ck, "clear"):
-                ck.clear()
+            if hasattr(getattr(sess, "cookies", None), "clear"):
+                sess.cookies.clear()
         pinned: list[str] = getattr(sess, "_wsc_pinned", None) or []
-        if not pinned:
-            return
-        with contextlib.suppress(Exception):
-            from curl_cffi import CurlOpt
+        if pinned:
+            with contextlib.suppress(Exception):
+                from curl_cffi import CurlOpt
 
-            curl = getattr(sess, "curl", None)
-            if curl is not None:
-                curl.setopt(CurlOpt.RESOLVE, [f"-{hp}" for hp in pinned])
-        sess._wsc_pinned = []
+                if getattr(sess, "curl", None) is not None:
+                    sess.curl.setopt(CurlOpt.RESOLVE, [f"-{hp}" for hp in pinned])
+            sess._wsc_pinned = []
 
     @staticmethod
     def apply_ip_pin(sess: Any, host: str, port: int, ip: str) -> None:
         clean_host = (host or "").strip("[]").lower()
         if not clean_host:
             return
-        try:
+        with contextlib.suppress(ValueError):
             ipaddress.ip_address(clean_host)
             return
-        except ValueError:
-            pass
         from curl_cffi import CurlOpt
 
         pin = f"[{ip}]" if ":" in ip else ip
-        curl = getattr(sess, "curl", None)
-        if curl is not None:
-            curl.setopt(CurlOpt.RESOLVE, [f"{clean_host}:{port}:{pin}"])
+        if getattr(sess, "curl", None) is not None:
+            sess.curl.setopt(CurlOpt.RESOLVE, [f"{clean_host}:{port}:{pin}"])
             pinned = getattr(sess, "_wsc_pinned", None)
             if pinned is None:
-                pinned = []
-                sess._wsc_pinned = pinned
+                sess._wsc_pinned = pinned = []
             hp = f"{clean_host}:{port}"
             if hp not in pinned:
                 pinned.append(hp)

@@ -37,7 +37,7 @@ classifiers = [
 
 # Permissive-only core runtime dependencies (enforced by scripts/license_audit.py --strict)
 dependencies = [
-    "pluggy>=1.6.0",
+    "pluggy>=1.5.0",
     "orjson>=3.10.0",
     "msgspec>=0.19.0",
     "xxhash>=3.5.0",

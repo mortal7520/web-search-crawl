@@ -76,9 +76,16 @@ def _try_alt_tls(
     """Attempt pooled primp (Chrome 157), wreq (BoringSSL Chrome154), or impit TLS impersonation with per-hop SSRF validation."""
     backends = [backend] if backend in {"primp", "wreq", "impit"} else ["primp", "wreq", "impit"]
     t0 = time.time()
+    ic_mod = _capsule_mod("identity_coherence")
     for bk in backends:
         cur = url
         seed_origin = None
+        bk_hdrs = dict(headers)
+        if ic_mod is not None and bk in ("primp", "wreq"):
+            tls_maj = 157 if bk == "primp" else 154
+            coh = ic_mod.coherent_chrome_headers(tls_maj)
+            bk_hdrs["User-Agent"] = coh["User-Agent"]
+            bk_hdrs["Sec-CH-UA"] = coh["Sec-CH-UA"]
         try:
             cacheable_proxy = not (proxy and "@" in proxy)
             ckey = (bk, str(proxy or ""), int(timeout))
@@ -131,7 +138,7 @@ def _try_alt_tls(
                 cur_origin = (sch, hst, prt)
                 if hop == 0 or seed_origin is None:
                     seed_origin = cur_origin
-                hop_hdrs = dict(headers)
+                hop_hdrs = dict(bk_hdrs)
                 if cur_origin != seed_origin:
                     for hk in list(hop_hdrs):
                         if hk.lower() in {"cookie", "authorization", "proxy-authorization"}:
