@@ -85,6 +85,9 @@ jobs:
           & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m pytest -q
           tests/test_crawl_and_browser.py::test_reclaimed_worker_cannot_publish
           tests/test_crawl_and_browser.py::test_page_publication_recovers_after_writer_exit
+          tests/test_crawl_and_browser.py::test_jsonl_quarantine_survives_process_exit
+          tests/test_crawl_and_browser.py::test_repair_legacy_journal_against_damaged_unterminated_log
+          tests/test_crawl_and_browser.py::test_batch_publication_scope_is_bound_to_one_url
           tests/test_crawl_and_browser.py::test_page_journal_rollback_order_and_external_log_conflict
           tests/test_crawl_and_browser.py::test_concurrent_legacy_frontier_migration
           tests/test_crawl_and_browser.py::test_batch_lease_skips_active_and_refuses_stale_token_after_reset
