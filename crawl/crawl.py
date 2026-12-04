@@ -44,7 +44,7 @@ from core.env import (  # noqa: E402
     find_ytdlp,
 )
 from core.net_guard import NetGuardError, scrub_credentials, validate_public_url  # noqa: E402
-from core.locking import atomic_write_text, file_lock  # noqa: E402
+from core.locking import file_lock  # noqa: E402
 from core.subproc import BoundedSubprocessError, run_bounded  # noqa: E402
 from crawl.engines import (  # noqa: E402
     browser_engine,
@@ -56,7 +56,7 @@ from crawl.engines import (  # noqa: E402
     scrapling_engine,
 )
 from crawl import cond_cache, doc_pipeline, domain_policy  # noqa: E402
-from crawl.frontier import Frontier, LeaseLost, Robots  # noqa: E402
+from crawl.frontier import Frontier, LeaseLost, PagePublicationError, Robots  # noqa: E402
 from memory import store as memory_store  # noqa: E402
 from telemetry import ledger as telemetry_ledger  # noqa: E402
 from crawl.models import (  # noqa: E402
@@ -477,7 +477,6 @@ def fetch(url: str, engine: str = "auto", **kw) -> Page:
     return p_br
 
 
-_JSONL_LOCK = threading.Lock()
 _NESTED_QUANT_RE = re.compile(
     r"\((?:[^()\\]|\\.)*(?:[+*]|(?:\|[^()]*))(?:[^()\\]|\\.)*\)\s*[+*{]"
 )
@@ -493,8 +492,7 @@ def _compile_safe_regex(pattern: str | None) -> re.Pattern[str] | None:
     return re.compile(pattern)
 
 
-def _write_page(outdir: Path, p: Page, idx: int) -> tuple[str, str]:
-    outdir.mkdir(parents=True, exist_ok=True)
+def _stage_page(frontier: Frontier, outdir: Path, p: Page, idx: int) -> tuple[str, str]:
     digest = sha(p.markdown or p.text or p.html)
     name = f"{idx:04d}_{slug(p.url)}_{digest[:8]}.md"
     path = outdir / name
@@ -504,12 +502,9 @@ def _write_page(outdir: Path, p: Page, idx: int) -> tuple[str, str]:
         f"     title: {p.title}\n"
         f"     fetched: {time.strftime('%Y-%m-%d %H:%M:%S')} -->\n\n"
     )
-    atomic_write_text(path, head + (p.markdown or p.text or p.html))
     rec = {**p.brief(), "md_path": str(path), "sha": digest}
-    line = json.dumps(rec, ensure_ascii=False) + "\n"
-    with _JSONL_LOCK:
-        with open(outdir.parent / "pages.jsonl", "a", encoding="utf-8") as f:
-            f.write(line)
+    line = (json.dumps(rec, ensure_ascii=False) + os.linesep).encode("utf-8")
+    frontier.stage_page_file(outdir, name, head + (p.markdown or p.text or p.html), line)
     return str(path), digest
 
 
@@ -549,7 +544,7 @@ async def _run_pool(
                     frontier.mark(url, "skip", p.engine, p.title, err="simhash_near_dup", simhash=sh64)
                 else:
                     idx = frontier.next_index()
-                    path, digest = _write_page(outdir, p, idx)
+                    path, digest = _stage_page(frontier, outdir, p, idx)
                     frontier.mark(url, "done", p.engine, p.title, digest, simhash=sh64)
                     frontier.save_page(url, path, digest, len(p.markdown or p.text))
                     result = {**p.brief(), "path": path}
@@ -576,6 +571,8 @@ async def _run_pool(
                 else:
                     frontier.mark(url, "dead", p.engine, err=err_msg)
                     result = {**p.brief(), "error": err_msg}
+        if result and "path" in result:
+            frontier.flush_page_files(outdir)
         return result
 
     def mark_claim(url, status, error):
@@ -626,6 +623,8 @@ async def _run_pool(
                 return result
             except LeaseLost:
                 return {"url": url, "lease_lost": True}
+            except PagePublicationError:
+                raise
             except Exception as exc:
                 err_s = scrub_credentials(f"{type(exc).__name__}: {exc}")
                 try:
@@ -698,14 +697,12 @@ def cmd_crawl(a) -> int:
             if not seed:
                 print(json.dumps({"error": "Invalid seed URL (must be http/https without credentials)"}, ensure_ascii=False))
                 return 1
+            if not a.resume and a.fresh:
+                fr.reset_for_fresh(clear_page_log=True)
+            fr.flush_page_files(out / "pages")
             if a.resume:
                 log(f"resume: {fr.stats()}", a.quiet)
             else:
-                if a.fresh:
-                    fr.reset_for_fresh()
-                    jsonl = out / "pages.jsonl"
-                    if jsonl.is_file():
-                        jsonl.unlink()
                 focus_q = getattr(a, "query", None)
                 fr.add(seed, a.depth, priority=100.0, query=focus_q)
                 if a.depth > 0:
@@ -805,6 +802,7 @@ def cmd_batch(a) -> int:
     with file_lock(out / ".crawl" / "frontier.lock"):
         fr = Frontier(out / ".crawl" / "state.sqlite")
         try:
+            fr.flush_page_files(out / "pages")
             done = fr.done_urls() if a.resume else set()
             normalized = dict.fromkeys(normalize_url(u) for u in urls)
             queue = [(url, 0) for url in normalized if url and url not in done]

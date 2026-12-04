@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import random
 import re
 import sqlite3
@@ -12,6 +13,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
+from core.locking import atomic_write_text
 from core.net_guard import NetGuardError
 from .cond_cache import simhash64, simhash_distance
 from .models import UA_DEFAULT, domain_of
@@ -127,6 +129,25 @@ def score_url(
     return round(score, 4)
 
 
+class PagePublicationError(RuntimeError):
+    """A committed page is waiting for its local files to be published."""
+
+
+def _append_jsonl_at(path: Path, offset: int, line: bytes) -> None:
+    """Complete a partially written line or acknowledge an already complete one."""
+    with path.open("a+b") as fh:
+        if fh.seek(0, os.SEEK_END) < offset:
+            raise ValueError("pages.jsonl ends before the recorded page offset")
+        fh.seek(offset)
+        existing = fh.read(len(line))
+        if not line.startswith(existing):
+            raise ValueError("pages.jsonl contains different bytes at the recorded page offset")
+        if len(existing) < len(line):
+            fh.write(line[len(existing):])
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 class LeaseLost(Exception):
     """The URL was released or claimed again before this worker finished."""
 
@@ -135,7 +156,8 @@ class Frontier:
     def __init__(self, path: Path, *, lease_sec: float = 300.0):
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._owner = uuid.uuid4().hex
+        self._legacy_owner = "legacy:" + uuid.uuid4().hex + ":"
+        self._legacy_pending: set[str] = set()
         self._publishing = None
         self._bandit_ready = False
         self.db = sqlite3.connect(
@@ -144,10 +166,18 @@ class Frontier:
             isolation_level=None,
             check_same_thread=False,
         )
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=30000")
-        self.db.execute("PRAGMA synchronous=NORMAL")
         try:
+            # Concurrent openers may receive SQLITE_BUSY while upgrading a rollback-mode DB to WAL.
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    self.db.execute("PRAGMA journal_mode=WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    if (exc.sqlite_errorcode & 255) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.025)
+            self.db.execute("PRAGMA synchronous=NORMAL")
             with self._transaction():
                 self._init_schema()
             self.reclaim_stale(lease_sec=lease_sec)
@@ -195,6 +225,11 @@ class Frontier:
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS meta(
                    key TEXT PRIMARY KEY, val INT)"""
+        )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS page_publications(
+                   id INTEGER PRIMARY KEY, filename TEXT, markdown TEXT NOT NULL,
+                   line BLOB NOT NULL, log_offset INTEGER NOT NULL)"""
         )
         # v1 archives, including ones upgraded by older releases, may still lack host keys.
         if not self.db.execute("SELECT 1 FROM meta WHERE key='hosts_backfilled'").fetchone():
@@ -244,9 +279,10 @@ class Frontier:
             finally:
                 self._publishing = None
 
-    def _owns_token(self, token: str | None) -> bool:
-        # Unclaimed rows support administrative/legacy writes. Claimed rows belong to their owner.
-        return token is None or token == self._publishing or token.startswith(self._owner + ":")
+    def _owns_token(self, url: str, token: str | None) -> bool:
+        if token is None:
+            return url not in self._legacy_pending
+        return token == self._publishing or token.startswith(self._legacy_owner)
 
     def reclaim_stale(self, *, lease_sec: float = 300.0) -> int:
         cutoff = time.time() - max(1.0, float(lease_sec))
@@ -327,24 +363,33 @@ class Frontier:
 
     def claim_pending(self, limit: int) -> list[tuple[str, int]]:
         """Atomically select and mark up to `limit` pending URLs as running respecting Best-First & host politeness."""
-        return self.claim_pending_batch(limit)[1]
+        with self._lock:
+            token = self._legacy_owner + uuid.uuid4().hex
+            rows = self._claim_pending(limit, token, legacy=True)
+            self._legacy_pending.update(url for url, _ in rows)
+            return rows
 
     def claim_pending_batch(self, limit: int) -> tuple[str, list[tuple[str, int]]]:
-        token = self._owner + ":" + uuid.uuid4().hex
+        token = uuid.uuid4().hex
+        return token, self._claim_pending(limit, token)
+
+    def _claim_pending(self, limit: int, token: str, *, legacy: bool = False) -> list[tuple[str, int]]:
         if limit <= 0:
-            return token, []
+            return []
         with self._transaction():
             rows = self.pending(limit)
+            if legacy and any(url in self._legacy_pending for url, _ in rows):
+                raise LeaseLost("An earlier worker on this connection still owns a legacy handle; use claim_pending_batch")
             now = time.time()
             self.db.executemany(
                 "UPDATE urls SET status='running', started_at=?, lease_token=?, attempts=COALESCE(attempts,0)+1 WHERE url=?",
                 ((now, token, url) for url, _ in rows),
             )
-            return token, rows
+            return rows
 
     def claim_explicit_batch(self, rows: list[tuple[str, int]], *, resume: bool) -> tuple[str, list[tuple[str, int]]]:
         """Claim requested batch inputs in order, preserving explicit reruns of completed URLs."""
-        token = self._owner + ":" + uuid.uuid4().hex
+        token = uuid.uuid4().hex
         claimed = []
         now = time.time()
         with self._transaction():
@@ -416,13 +461,15 @@ class Frontier:
             row = self.db.execute(
                 "SELECT attempts, lease_token FROM urls WHERE url=? AND status IN ('pending','running')", (url,),
             ).fetchone()
-            if row is None or not self._owns_token(row[1]):
+            if row is None or not self._owns_token(url, row[1]):
                 return False
             retry = int(row[0] or 0) < max(1, int(max_attempts))
             self.db.execute(
                 "UPDATE urls SET status=?, started_at=NULL, err=?, ts=? WHERE url=?",
                 ("pending" if retry else "dead", err[:500], time.time(), url),
             )
+            if row[1] and row[1].startswith(self._legacy_owner):
+                self._legacy_pending.discard(url)
             return retry
 
     def has_similar_content(self, text_or_simhash: str, *, max_hamming: int = 3) -> bool:
@@ -446,7 +493,7 @@ class Frontier:
         bf = self._bandit()
         with self._transaction():
             row = self.db.execute("SELECT lease_token FROM urls WHERE url=?", (url,)).fetchone()
-            if row is None or not self._owns_token(row[0]):
+            if row is None or not self._owns_token(url, row[0]):
                 return
             self.db.execute(
                 "UPDATE urls SET status=?,engine=?,title=?,sha=?,err=?,ts=?,simhash=COALESCE(NULLIF(?, ''), simhash) WHERE url=?",
@@ -456,11 +503,19 @@ class Frontier:
                 is_dup = err == "simhash_near_dup"
                 rew = 1.0 if status == "done" else (0.05 if is_dup else 0.0)
                 bf.update_template_bandit(self.db, url, reward=rew, is_near_dup=is_dup)
+            if status != "running" and row[0] and row[0].startswith(self._legacy_owner):
+                self._legacy_pending.discard(url)
 
-    def reset_for_fresh(self) -> None:
+    def reset_for_fresh(self, *, clear_page_log: bool = False) -> None:
         with self._transaction():
             self.db.execute("DELETE FROM urls")
             self.db.execute("DELETE FROM pages")
+            self.db.execute("DELETE FROM page_publications")
+            if clear_page_log:
+                # A null filename journals the existing --fresh operation that clears only pages.jsonl.
+                self.db.execute(
+                    "INSERT INTO page_publications(filename,markdown,line,log_offset) VALUES(NULL,'',x'',0)"
+                )
             self.db.execute("DELETE FROM host_politeness")
             tables = self.db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('simhash_bands','template_bandits')"
@@ -472,12 +527,59 @@ class Frontier:
     def save_page(self, url: str, md_path: str, digest: str, nbytes: int) -> None:
         with self._transaction():
             row = self.db.execute("SELECT lease_token FROM urls WHERE url=?", (url,)).fetchone()
-            if row and not self._owns_token(row[0]):
+            if row and not self._owns_token(url, row[0]):
                 return
             self.db.execute(
                 "INSERT OR REPLACE INTO pages(url,md_path,sha,bytes,ts) VALUES(?,?,?,?,?)",
                 (url, md_path, digest, nbytes, time.time()),
             )
+
+    def stage_page_file(self, outdir: Path, filename: str, markdown: str, line: bytes) -> None:
+        """Queue filesystem publication inside the transaction accepting this result."""
+        with self._transaction():
+            tail = self.db.execute(
+                "SELECT log_offset + length(line) FROM page_publications ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if tail:
+                offset = tail[0]
+            else:
+                log_path = outdir.parent / "pages.jsonl"
+                try:
+                    with log_path.open("rb") as log:
+                        offset = log.seek(0, os.SEEK_END)
+                        if offset:
+                            log.seek(-1, os.SEEK_END)
+                            if log.read(1) != b"\n":
+                                line = b"\n" + line
+                except FileNotFoundError:
+                    offset = 0
+            self.db.execute(
+                "INSERT INTO page_publications(filename,markdown,line,log_offset) VALUES(?,?,?,?)",
+                (filename, markdown, line, offset),
+            )
+
+    def flush_page_files(self, outdir: Path) -> None:
+        """Replay only pending publications, serializing acknowledgements and JSONL writes."""
+        try:
+            while True:
+                with self._transaction():
+                    row = self.db.execute(
+                        "SELECT id,filename,markdown,line,log_offset FROM page_publications ORDER BY id LIMIT 1"
+                    ).fetchone()
+                    if row is None:
+                        return
+                    ident, filename, markdown, line, offset = row
+                    log = outdir.parent / "pages.jsonl"
+                    if filename is None:
+                        log.unlink(missing_ok=True)
+                    else:
+                        if not re.fullmatch(r"[0-9]{4,}_[A-Za-z0-9._-]+_[a-f0-9]{8}\.md", filename):
+                            raise ValueError("invalid page filename in publication journal")
+                        atomic_write_text(outdir / filename, markdown)
+                        _append_jsonl_at(log, offset, line)
+                    self.db.execute("DELETE FROM page_publications WHERE id=?", (ident,))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise PagePublicationError(f"Page publication pending in {outdir}: {exc}") from exc
 
     def stats(self) -> dict[str, int]:
         with self._lock:
