@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -109,6 +112,226 @@ def test_memory_store_disabled_under_pytest_and_hybrid_cjk_en(tmp_path: Path, mo
         assert stats["vector_ready"] is True
     finally:
         st.close()
+
+
+def test_memory_passage_offsets_and_bounded_cjk_grams():
+    body = "# First\n\n\n  中文资料  \n\n\n\n示例\n\n# Second\n\nNext section."
+    passages = memory_store._chunk_markdown_passages(body, max_chars=25, min_chars=1)
+    assert [p["heading"] for p in passages] == ["First", "Second"]
+    assert body[passages[0]["char_start"]:passages[0]["char_end"]] == "# First\n\n\n  中文资料  \n\n\n\n示例"
+    assert passages[0]["text"] == "# First\n\n  中文资料  \n\n示例"
+    assert memory_store._cjk_bigrams("甲 " + "天地" * 1500).split() == ["甲"] + ["天地", "地天"] * 1249 + ["天地"]
+
+
+def test_memory_exact_near_and_changed_pages(tmp_path: Path, monkeypatch):
+    st = memory_store.MemoryStore(tmp_path)
+    page = Page(url="https://example.org/revision", status=200, markdown="A searchable English paragraph with several terms.")
+    try:
+        initial = st.ingest_page(page, now=1)
+        with monkeypatch.context() as patch:
+            patch.setattr(memory_store, "simhash64", lambda _: pytest.fail("hashed exact duplicate"))
+            assert st.ingest_page(page, now=2)["sha256"] == initial["sha256"]
+        page.markdown += "!"
+        near = st.ingest_page(page, now=3)
+        assert near["dedup_unchanged"] and near["sha256"] != initial["sha256"]
+        assert st.db.execute("SELECT sha256, fetched_at, updated_at FROM documents").fetchone() == (
+            initial["sha256"], 1, 3
+        )
+        page.markdown = "An entirely distinct replacement about winter squash and summer fruit."
+        assert st.ingest_page(page, now=4)["ingested"]
+        assert st.db.execute("SELECT fetched_at, updated_at FROM documents").fetchone() == (4, 4)
+    finally:
+        st.close()
+
+
+def test_memory_reopens_legacy_fts_with_existing_rows(tmp_path: Path):
+    st = memory_store.MemoryStore(tmp_path)
+    try:
+        page = Page(url="https://example.org/doc", status=200, markdown="Archived bibliography on 中文资料检索方法 and history.")
+        st.ingest_page(page)
+        st.db.executescript("""
+            DELETE FROM memory_meta WHERE key='passages_fts_version';
+            DROP TRIGGER passages_ai;
+            DROP TRIGGER passages_ad;
+            DROP TABLE passages_fts;
+            ALTER TABLE passages DROP COLUMN cjk_grams;
+            CREATE VIRTUAL TABLE passages_fts USING fts5(text, heading, url_norm, content='passages', content_rowid='id');
+        """)
+    finally:
+        st.close()
+    reopened = memory_store.MemoryStore(tmp_path)
+    try:
+        for query in ("bibliography", "资料"):
+            assert reopened.db.execute(
+                "SELECT COUNT(*) FROM passages_fts WHERE passages_fts MATCH ?", (query,)
+            ).fetchone() == (1,)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("defer_replacement", [False, True])
+def test_memory_superseded_embeddings_do_not_leave_orphans(tmp_path: Path, monkeypatch, defer_replacement):
+    first = memory_store.MemoryStore(tmp_path, vector_backend="sqlite-vec")
+    second = memory_store.MemoryStore(tmp_path, vector_backend="sqlite-vec")
+    try:
+        if first._active_vector_backend != "sqlite-vec":
+            pytest.skip("sqlite-vec is required")
+        page = Page(url="https://example.org/race", status=200, markdown="Initial catalog of northern European corn varieties.")
+        replacement = Page(url=page.url, status=200, markdown="Current publication covering hydraulic valve inspection.")
+        embed = first._embed_batch
+        if defer_replacement:
+            monkeypatch.setattr(second, "_recover_vectors", lambda: False)
+
+        def supersede(texts, *, is_query=False):
+            assert second.ingest_page(replacement)["ingested"]
+            return embed(texts, is_query=is_query)
+
+        monkeypatch.setattr(first, "_embed_batch", supersede)
+        assert first.ingest_page(page)["vector_ready"] is (not defer_replacement)
+        monkeypatch.setattr(first, "_embed_batch", embed)
+        assert first._recover_vectors()
+        ids = first.db.execute("SELECT passage_id FROM passage_vecs").fetchall()
+        assert ids == first.db.execute("SELECT id FROM passages").fetchall()
+        assert len(ids) == 1
+    finally:
+        first.close()
+        second.close()
+
+
+
+@pytest.mark.parametrize("backend", ["sqlite-vec", "usearch"])
+def test_memory_recovers_embeddings_after_writer_exit(tmp_path, backend, monkeypatch):
+    root = tmp_path / backend
+    reference = memory_store.MemoryStore(tmp_path / "expected", vector_backend=backend)
+    page = Page(url="https://example.org/crash", status=200, title="Catalog", markdown="## Winter\n\nArchive of northern gardening publications.")
+    try:
+        if reference._active_vector_backend != backend:
+            pytest.skip(f"{backend} unavailable")
+        reference.ingest_page(page)
+        original = reference.db.execute("SELECT embedding FROM memory_vectors").fetchone()[0]
+    finally:
+        reference.close()
+    # The callback runs after the passage and its queue entry commit. Hard exit bypasses atexit.
+    program = """
+import os, sys
+from crawl.models import Page
+from memory.store import MemoryStore
+st = MemoryStore(sys.argv[1], vector_backend=sys.argv[2])
+st._embed_batch = lambda *_args, **_kw: os._exit(23)
+st.ingest_page(Page(url=sys.argv[3], status=200, title=sys.argv[4], markdown=sys.argv[5]))
+"""
+    crashed = subprocess.run(
+        [sys.executable, "-c", program, str(root), backend, page.url, page.title, page.markdown],
+        cwd=ROOT, timeout=30, capture_output=True,
+    )
+    assert crashed.returncode == 23, crashed.stderr
+    with contextlib.closing(sqlite3.connect(root / "index.db")) as db:
+        assert db.execute("SELECT COUNT(*) FROM memory_vectors WHERE embedding IS NULL").fetchone() == (1,)
+    revived = memory_store.MemoryStore(root, vector_backend=backend)
+    try:
+        assert revived.db.execute("SELECT embedding FROM memory_vectors").fetchone() == (original,)
+        assert backend in revived.search("gardening")["backends_used"]
+        monkeypatch.setattr(revived, "_embed_batch", lambda *_a, **_k: pytest.fail("embedded healthy duplicate"))
+        assert revived.ingest_page(page)["dedup_unchanged"]
+    finally:
+        revived.close()
+
+
+def test_usearch_readers_follow_concurrent_writers_and_stale_closes(tmp_path):
+    writer = memory_store.MemoryStore(tmp_path, vector_backend="usearch")
+    reader = memory_store.MemoryStore(tmp_path, vector_backend="usearch")
+    try:
+        if writer._active_vector_backend != "usearch":
+            pytest.skip("USearch unavailable")
+        writer.ingest_page(Page(url="https://example.org/initial", status=200, markdown="Initial archive of tulip growing instructions."))
+        assert len(reader._vectors.current_index()) == 1
+        program = """
+import sys
+from crawl.models import Page
+from memory.store import MemoryStore
+st = MemoryStore(sys.argv[1], vector_backend='usearch')
+for i in range(8):
+    token = sys.argv[2]+str(i)
+    st.ingest_page(Page(url='https://example.org/'+token,status=200,markdown='Archive of reference material for '+token))
+st.close()
+"""
+        def write_batch(prefix):
+            subprocess.run([sys.executable, "-c", program, str(tmp_path), prefix], cwd=ROOT, check=True, timeout=30)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(write_batch, ("spring", "autumn")))
+        assert len(reader._vectors.current_index()) == 17
+        writer.ingest_page(Page(url="https://example.org/initial", status=200, markdown="Independent catalog of hydraulic pump maintenance."))
+        writer.close()
+        reader.close()
+        reopened = memory_store.MemoryStore(tmp_path, vector_backend="usearch")
+        try:
+            ids = {r[0] for r in reopened.db.execute("SELECT id FROM passages")}
+            assert len(ids) == 17 and set(reopened._vectors.current_index().keys) == ids
+            assert "usearch" in reopened.search("hydraulic pump")["backends_used"]
+        finally:
+            reopened.close()
+    finally:
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("legacy_backend", ["sqlite-vec", "usearch"])
+def test_memory_migrates_existing_vector_bytes(tmp_path, monkeypatch, legacy_backend):
+    st = memory_store.MemoryStore(tmp_path, vector_backend=legacy_backend)
+    try:
+        if st._active_vector_backend != legacy_backend:
+            pytest.skip(f"{legacy_backend} unavailable")
+        st.ingest_page(Page(url="https://example.org/old", status=200, markdown="Legacy embedding from a prior local store."))
+        vector = st.db.execute("SELECT embedding FROM memory_vectors").fetchone()[0]
+    finally:
+        st.close()
+    with contextlib.closing(sqlite3.connect(tmp_path / "index.db")) as db:
+        db.executescript("""
+            DROP TRIGGER drop_passage_vector;
+            DROP TABLE memory_vectors;
+            DROP TABLE vector_changes;
+            DELETE FROM memory_meta WHERE key IN ('vector_dimension','usearch_revision','usearch_sha256','sqlite_vector_mirror_dirty');
+        """)
+        if legacy_backend == "usearch":
+            import sqlite_vec
+            db.enable_load_extension(True)
+            sqlite_vec.load(db)
+            db.execute("DELETE FROM passage_vecs")
+            db.commit()
+    monkeypatch.setattr(memory_store.MemoryStore, "_embed_batch", lambda *_a, **_k: pytest.fail("re-embedded existing vector"))
+    migrated = memory_store.MemoryStore(tmp_path, vector_backend=legacy_backend)
+    try:
+        assert migrated.db.execute("SELECT embedding FROM memory_vectors").fetchone() == (vector,)
+    finally:
+        migrated.close()
+
+
+
+def test_memory_repairs_usearch_checkpoint_and_live_sqlite_mirror(tmp_path, monkeypatch):
+    reader = memory_store.MemoryStore(tmp_path, vector_backend="sqlite-vec")
+    if reader._active_vector_backend != "sqlite-vec" or not reader._usearch_available():
+        reader.close()
+        pytest.skip("Both index backends required")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(memory_store.MemoryStore, "_try_load_sqlite_vec", lambda _: False)
+            writer = memory_store.MemoryStore(tmp_path, vector_backend="usearch")
+            try:
+                page = Page(url="https://example.org/detached", status=200, markdown="A locally stored reference to gardening calendars.")
+                assert writer.ingest_page(page)["vector_ready"]
+            finally:
+                writer.close()
+        assert "sqlite-vec" in reader.search("gardening")["backends_used"]
+    finally:
+        reader.close()
+    snapshot = tmp_path / "passages.usearch"
+    snapshot.write_bytes(b"interrupted old checkpoint")
+    fixed = memory_store.MemoryStore(tmp_path, vector_backend="usearch")
+    try:
+        assert "usearch" in fixed.search("gardening")["backends_used"]
+        assert snapshot.read_bytes() != b"interrupted old checkpoint"
+    finally:
+        fixed.close()
 
 
 def test_frontier_traps_best_first_politeness_simhash_and_migration(tmp_path: Path):
@@ -325,3 +548,17 @@ def test_lightpanda_wsl_engine_ssrf_and_unavailable_guard(monkeypatch):
     unavail = lightpanda_wsl_engine.run("https://example.org", private=False)
     assert not unavail.ok()
     assert "unavailable" in unavail.error.lower()
+
+
+def test_memory_direct_ingest_honors_response_retention(tmp_path):
+    from crawl.models import Page
+    from memory.store import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    page = Page(url="https://fixture.example/short-lived", status=200, markdown="Ephemeral content for this request.")
+    try:
+        page.record_content_signals({"Content-Signal": "use=immediate, use=full"})
+        assert store.ingest_page(page) == {"ingested": False, "reason": "retention_disallowed"}
+        assert store.db.execute("SELECT COUNT(*) FROM documents").fetchone() == (0,)
+    finally:
+        store.close()

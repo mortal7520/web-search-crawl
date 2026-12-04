@@ -11,13 +11,17 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
+from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
 from core.env import APP_ROOT
+from core.sqlite_util import open_wal
 from crawl.models import normalize_url
 
 _LOCK = threading.RLock()
@@ -38,16 +42,19 @@ def _sanitize_header_pairs(headers: dict[str, str] | None) -> list[tuple[str, st
     out: list[tuple[str, str]] = []
     for k, v in (headers or {}).items():
         ks = str(k).strip().encode("ascii", "ignore").decode("ascii")
-        if not ks or ks.lower() in ("transfer-encoding", "content-encoding", "content-length"):
+        if not ks or not all(ch.isalnum() or ch in "!#$%&'*+-.^_`|~" for ch in ks):
+            continue
+        if ks.lower() in {
+            "transfer-encoding", "content-encoding", "content-length",
+            "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
+        }:
             continue
         vs = str(v).replace("\r", " ").replace("\n", " ").strip()
         try:
             vs.encode("latin-1")
             safe_v = vs
         except UnicodeEncodeError:
-            safe_v = vs.encode("utf-8").decode("latin-1", "replace")
-            # Encode non-ASCII cleanly via percent/ascii representation for strict HTTP header hygiene
-            safe_v = "".join(ch if 32 <= ord(ch) < 127 else f"%{(ord(ch) & 0xFF):02X}" for ch in vs.encode("utf-8").decode("latin-1"))
+            safe_v = quote(vs, safe="".join(chr(i) for i in range(32, 127)))
         out.append((ks, safe_v))
     return out
 
@@ -60,10 +67,14 @@ class WarcArchiveStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "warc_index.db"
         self._lock = threading.RLock()
-        self.db = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None, check_same_thread=False)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=15000")
-        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db = open_wal(self.db_path)
+        try:
+            self._init_schema()
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _init_schema(self) -> None:
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS warc_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,37 +114,47 @@ class WarcArchiveStore:
         clean_headers.append(("Content-Length", str(len(body_bytes))))
         http_headers = StatusAndHeaders(f"{int(status)} OK", clean_headers, protocol="HTTP/1.1")
 
-        warc_path = self._current_warc_path()
-        now = time.time()
-        with self._lock:
-            with open(warc_path, "ab") as fh:
-                offset = fh.tell()
-                writer = WARCWriter(fh, gzip=True)
-                record = writer.create_warc_record(
-                    url,
-                    "response",
-                    payload=io.BytesIO(body_bytes),
-                    length=len(body_bytes),
-                    http_headers=http_headers,
-                    warc_headers_dict={"WARC-Payload-Digest": f"sha256:{payload_sha256}"},
-                )
-                writer.write_record(record)
-            self.db.execute(
-                """INSERT INTO warc_records(
-                    url_norm, url, status, warc_file, file_offset, payload_sha256, byte_len, headers_json, archived_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    norm,
-                    url,
-                    int(status),
-                    str(warc_path),
-                    int(offset),
-                    payload_sha256,
-                    len(body_bytes),
-                    json.dumps(dict(clean_headers), ensure_ascii=False),
-                    now,
-                ),
+        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as member:
+            writer = WARCWriter(member, gzip=True)
+            record = writer.create_warc_record(
+                url,
+                "response",
+                payload=io.BytesIO(body_bytes),
+                length=len(body_bytes),
+                http_headers=http_headers,
+                warc_headers_dict={"WARC-Payload-Digest": f"sha256:{payload_sha256}"},
             )
+            writer.write_record(record)
+            member.seek(0)
+            warc_path = self._current_warc_path()
+            # All writers sharing the index must agree on the next gzip member offset.
+            with self._lock, self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                now = time.time()
+                with open(warc_path, "ab") as fh:
+                    offset = fh.tell()
+                    try:
+                        shutil.copyfileobj(member, fh)
+                        fh.flush()
+                    except BaseException:
+                        fh.truncate(offset)
+                        raise
+                self.db.execute(
+                    """INSERT INTO warc_records(
+                        url_norm, url, status, warc_file, file_offset, payload_sha256, byte_len, headers_json, archived_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        norm,
+                        url,
+                        int(status),
+                        str(warc_path),
+                        int(offset),
+                        payload_sha256,
+                        len(body_bytes),
+                        json.dumps(dict(clean_headers), ensure_ascii=False),
+                        now,
+                    ),
+                )
         return {
             "ok": True,
             "url": url,
@@ -195,7 +216,10 @@ class WarcArchiveStore:
         return {"root": str(self.root), "records": int(cnt), "unique_urls": int(uniq)}
 
     def close(self) -> None:
-        with self._lock:
+        with _LOCK, self._lock:
+            key = str(self.root.resolve())
+            if _STORES.get(key) is self:
+                del _STORES[key]
             with contextlib.suppress(sqlite3.Error, OSError):
                 self.db.close()
 

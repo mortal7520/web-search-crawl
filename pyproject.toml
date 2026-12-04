@@ -102,7 +102,7 @@ Changelog = "https://github.com/mortal7520/web-search-crawl/blob/main/CHANGELOG.
 Security = "https://github.com/mortal7520/web-search-crawl/blob/main/SECURITY.md"
 
 [tool.setuptools.packages.find]
-where = ["."]
+where = [".", "search/agent-reach/managed"]
 include = [
     "wsc*",
     "core*",

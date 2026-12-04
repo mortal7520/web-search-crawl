@@ -44,7 +44,7 @@ from core.env import (  # noqa: E402
     find_ytdlp,
 )
 from core.net_guard import NetGuardError, scrub_credentials, validate_public_url  # noqa: E402
-from core.locking import atomic_write_text, file_lock  # noqa: E402
+from core.locking import file_lock  # noqa: E402
 from core.subproc import BoundedSubprocessError, run_bounded  # noqa: E402
 from crawl.engines import (  # noqa: E402
     browser_engine,
@@ -56,7 +56,7 @@ from crawl.engines import (  # noqa: E402
     scrapling_engine,
 )
 from crawl import cond_cache, doc_pipeline, domain_policy  # noqa: E402
-from crawl.frontier import Frontier, Robots  # noqa: E402
+from crawl.frontier import Frontier, LeaseLost, PagePublicationError, Robots  # noqa: E402
 from memory import store as memory_store  # noqa: E402
 from telemetry import ledger as telemetry_ledger  # noqa: E402
 from crawl.models import (  # noqa: E402
@@ -102,26 +102,19 @@ def _telemetry_log_page(
 ) -> None:
     with contextlib.suppress(Exception):
         from wsc.bus import PostFetchEvent, get_bus
-        from wsc.contracts import ContentSignals
-
-        sig_meta = p.meta.get("content_signals") or {}
-        signals = ContentSignals(
-            ai_input_allowed=bool(sig_meta.get("allow_persistent_storage", True)),
-            retention_mode=sig_meta.get("retention_mode", "full"),
-        )
         sync_in_test = bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("WSC_TELEMETRY_DB") or os.environ.get("WSC_MEMORY_DIR"))
         get_bus().publish(
             PostFetchEvent(
                 page=p,
                 raw_bytes=b"",
                 headers={},
-                signals=signals,
+                signals=p.content_signals,
                 started_ts=started_ts,
                 query=query,
                 policy=policy,
                 allow_memory=allow_memory,
             ),
-            sync_override=sync_in_test,
+            sync_override=True if sync_in_test else None,
         )
 
 
@@ -484,7 +477,6 @@ def fetch(url: str, engine: str = "auto", **kw) -> Page:
     return p_br
 
 
-_JSONL_LOCK = threading.Lock()
 _NESTED_QUANT_RE = re.compile(
     r"\((?:[^()\\]|\\.)*(?:[+*]|(?:\|[^()]*))(?:[^()\\]|\\.)*\)\s*[+*{]"
 )
@@ -500,8 +492,7 @@ def _compile_safe_regex(pattern: str | None) -> re.Pattern[str] | None:
     return re.compile(pattern)
 
 
-def _write_page(outdir: Path, p: Page, idx: int) -> tuple[str, str]:
-    outdir.mkdir(parents=True, exist_ok=True)
+def _stage_page(frontier: Frontier, outdir: Path, p: Page, idx: int) -> tuple[str, str]:
     digest = sha(p.markdown or p.text or p.html)
     name = f"{idx:04d}_{slug(p.url)}_{digest[:8]}.md"
     path = outdir / name
@@ -511,12 +502,9 @@ def _write_page(outdir: Path, p: Page, idx: int) -> tuple[str, str]:
         f"     title: {p.title}\n"
         f"     fetched: {time.strftime('%Y-%m-%d %H:%M:%S')} -->\n\n"
     )
-    atomic_write_text(path, head + (p.markdown or p.text or p.html))
     rec = {**p.brief(), "md_path": str(path), "sha": digest}
-    line = json.dumps(rec, ensure_ascii=False) + "\n"
-    with _JSONL_LOCK:
-        with open(outdir.parent / "pages.jsonl", "a", encoding="utf-8") as f:
-            f.write(line)
+    line = (json.dumps(rec, ensure_ascii=False) + os.linesep).encode("utf-8")
+    frontier.stage_page_file(outdir, name, head + (p.markdown or p.text or p.html), line)
     return str(path), digest
 
 
@@ -528,6 +516,7 @@ async def _run_pool(
     rate: float,
     outdir: Path,
     frontier: Frontier,
+    lease_token: str,
     robots: Robots | None,
     quiet: bool,
     **kw,
@@ -539,13 +528,56 @@ async def _run_pool(
         bf_mod = get_registry().get_capsule_module("bandit_frontier")
 
     sem = asyncio.Semaphore(max(1, conc))
-    lock = asyncio.Lock()
     rate_lock = asyncio.Lock()
     next_global_ts = [0.0]
     host_limiter = bf_mod.PerHostRateLimiter(default_interval_sec=max(0.0, float(rate))) if bf_mod else None
-    results = []
     inc_re = _compile_safe_regex(kw.get("include"))
     exc_re = _compile_safe_regex(kw.get("exclude"))
+
+    def publish(url, depth, p):
+        usable = p.ok() and not looks_challenged(p.status, p.html, p.text)
+        sh64 = cond_cache.simhash64(p.text or p.markdown or "") if usable else ""
+        result = None
+        with frontier.publish_claim(url, lease_token):
+            if usable:
+                if frontier.has_similar_content(sh64):
+                    frontier.mark(url, "skip", p.engine, p.title, err="simhash_near_dup", simhash=sh64)
+                else:
+                    idx = frontier.next_index()
+                    path, digest = _stage_page(frontier, outdir, p, idx)
+                    frontier.mark(url, "done", p.engine, p.title, digest, simhash=sh64)
+                    frontier.save_page(url, path, digest, len(p.markdown or p.text))
+                    result = {**p.brief(), "path": path}
+                if depth > 0:
+                    focus_q = kw.get("query")
+                    for lk in p.links:
+                        if kw.get("same_domain") and domain_of(lk) != domain_of(url):
+                            continue
+                        if inc_re and not inc_re.search(lk):
+                            continue
+                        if exc_re and exc_re.search(lk):
+                            continue
+                        frontier.add(lk, depth - 1, query=focus_q)
+            else:
+                err_msg = p.error or "challenge_or_empty"
+                if p.status in (429, 503):
+                    frontier.record_host_throttle(
+                        url,
+                        status=p.status,
+                        retry_after_sec=p.meta.get("retry_after"),
+                    )
+                    requeued = frontier.requeue_if_retriable(url, max_attempts=3, err=err_msg)
+                    result = {**p.brief(), "error": err_msg, "requeued": requeued}
+                else:
+                    frontier.mark(url, "dead", p.engine, err=err_msg)
+                    result = {**p.brief(), "error": err_msg}
+        if result and "path" in result:
+            frontier.flush_page_files(outdir)
+        return result
+
+    def mark_claim(url, status, error):
+        with frontier.publish_claim(url, lease_token):
+            frontier.mark(url, status, err=error)
 
     async def one(item):
         url, depth = item
@@ -562,9 +594,12 @@ async def _run_pool(
                             if next_global_ts[0] > now_m:
                                 await asyncio.sleep(next_global_ts[0] - now_m)
                             next_global_ts[0] = time.monotonic() + float(rate)
-                if robots and not await asyncio.to_thread(robots.allowed, url):
-                    frontier.mark(url, "skip", err="robots")
-                    return
+                await asyncio.to_thread(frontier.require_claim, url, lease_token)
+                if robots:
+                    if not await asyncio.to_thread(robots.allowed, url):
+                        await asyncio.to_thread(mark_claim, url, "skip", "robots")
+                        return
+                    await asyncio.to_thread(frontier.require_claim, url, lease_token)
                 p = await asyncio.to_thread(
                     fetch,
                     url,
@@ -579,55 +614,27 @@ async def _run_pool(
                     private=kw.get("private", False),
                     query=kw.get("query"),
                 )
-                if p.ok() and not looks_challenged(p.status, p.html, p.text):
-                    sh64 = cond_cache.simhash64(p.text or p.markdown or "")
-                    if frontier.has_similar_content(sh64):
-                        frontier.mark(url, "skip", p.engine, p.title, err="simhash_near_dup", simhash=sh64)
-                    else:
-                        idx = frontier.next_index()
-                        path, digest = await asyncio.to_thread(_write_page, outdir, p, idx)
-                        frontier.mark(url, "done", p.engine, p.title, digest, simhash=sh64)
-                        frontier.save_page(url, path, digest, len(p.markdown or p.text))
-                        async with lock:
-                            results.append({**p.brief(), "path": path})
-                    if depth > 0:
-                        focus_q = kw.get("query")
-                        for lk in p.links:
-                            if kw.get("same_domain") and domain_of(lk) != domain_of(url):
-                                continue
-                            if inc_re and not inc_re.search(lk):
-                                continue
-                            if exc_re and exc_re.search(lk):
-                                continue
-                            frontier.add(lk, depth - 1, query=focus_q)
-                else:
-                    err_msg = p.error or "challenge_or_empty"
-                    if p.status in (429, 503):
-                        frontier.record_host_throttle(
-                            url,
-                            status=p.status,
-                            retry_after_sec=p.meta.get("retry_after"),
-                        )
-                        requeued = frontier.requeue_if_retriable(url, max_attempts=3, err=err_msg)
-                        async with lock:
-                            results.append({**p.brief(), "error": err_msg, "requeued": requeued})
-                    else:
-                        frontier.mark(url, "dead", p.engine, err=err_msg)
-                        async with lock:
-                            results.append({**p.brief(), "error": err_msg})
+                result = await asyncio.to_thread(publish, url, depth, p)
                 log(
                     f"[{p.engine}] {p.status} {len(p.markdown or p.text):>6}B {url[:110]}"
                     + (f"  ERR {p.error[:80]}" if p.error else ""),
                     quiet,
                 )
+                return result
+            except LeaseLost:
+                return {"url": url, "lease_lost": True}
+            except PagePublicationError:
+                raise
             except Exception as exc:
                 err_s = scrub_credentials(f"{type(exc).__name__}: {exc}")
-                frontier.mark(url, "pending", err=f"requeued: {err_s}")
-                async with lock:
-                    results.append({"url": url, "engine": engine, "error": err_s})
+                try:
+                    await asyncio.to_thread(mark_claim, url, "pending", f"requeued: {err_s}")
+                except LeaseLost:
+                    return {"url": url, "lease_lost": True}
+                return {"url": url, "engine": engine, "error": err_s}
 
-    await asyncio.gather(*[one(i) for i in urls], return_exceptions=True)
-    return results
+    results = await asyncio.gather(*(one(item) for item in urls))
+    return [row for row in results if row is not None]
 
 
 def _parse_headers(header_list) -> dict[str, str]:
@@ -690,14 +697,12 @@ def cmd_crawl(a) -> int:
             if not seed:
                 print(json.dumps({"error": "Invalid seed URL (must be http/https without credentials)"}, ensure_ascii=False))
                 return 1
+            if not a.resume and a.fresh:
+                fr.reset_for_fresh(clear_page_log=True)
+            fr.flush_page_files(out / "pages")
             if a.resume:
                 log(f"resume: {fr.stats()}", a.quiet)
             else:
-                if a.fresh:
-                    fr.reset_for_fresh()
-                    jsonl = out / "pages.jsonl"
-                    if jsonl.is_file():
-                        jsonl.unlink()
                 focus_q = getattr(a, "query", None)
                 fr.add(seed, a.depth, priority=100.0, query=focus_q)
                 if a.depth > 0:
@@ -728,7 +733,7 @@ def cmd_crawl(a) -> int:
             total = 0
             throttle_waits = 0
             while total < a.max_pages:
-                batch = fr.claim_pending(min(a.concurrency * 4, a.max_pages - total))
+                lease_token, batch = fr.claim_pending_batch(min(a.concurrency * 4, a.max_pages - total))
                 if not batch:
                     wait_s = fr.next_ready_wait()
                     if wait_s is None or wait_s > 30.0 or throttle_waits >= 4:
@@ -745,6 +750,7 @@ def cmd_crawl(a) -> int:
                         rate=a.rate,
                         outdir=out / "pages",
                         frontier=fr,
+                        lease_token=lease_token,
                         robots=robots,
                         quiet=a.quiet,
                         timeout=a.timeout,
@@ -760,8 +766,8 @@ def cmd_crawl(a) -> int:
                         query=getattr(a, "query", None),
                     )
                 )
-                done_delta = sum(1 for row in (batch_results or []) if not row.get("requeued"))
-                total += max(0, done_delta)
+                # Robots-denied and duplicate pages finish without emitting a result row.
+                total += len(batch) - sum(bool(row.get("requeued") or row.get("lease_lost")) for row in batch_results)
                 log(f"--- batch {len(batch)} claimed, total {total}, queue={fr.stats()}", a.quiet)
             stats = fr.stats()
             print(
@@ -796,10 +802,11 @@ def cmd_batch(a) -> int:
     with file_lock(out / ".crawl" / "frontier.lock"):
         fr = Frontier(out / ".crawl" / "state.sqlite")
         try:
+            fr.flush_page_files(out / "pages")
             done = fr.done_urls() if a.resume else set()
-            queue = [(normalize_url(u), 0) for u in urls if normalize_url(u) and normalize_url(u) not in done]
-            for u, d in queue:
-                fr.add(u, d)
+            normalized = dict.fromkeys(normalize_url(u) for u in urls)
+            queue = [(url, 0) for url in normalized if url and url not in done]
+            lease_token, queue = fr.claim_explicit_batch(queue, resume=a.resume)
             log(f"batch: {len(queue)} urls (skipped {len(done)})", a.quiet)
             res = asyncio.run(
                 _run_pool(
@@ -809,6 +816,7 @@ def cmd_batch(a) -> int:
                     rate=a.rate,
                     outdir=out / "pages",
                     frontier=fr,
+                    lease_token=lease_token,
                     robots=None if a.ignore_robots else Robots(proxy=a.proxy, allow_private=a.private),
                     quiet=a.quiet,
                     timeout=a.timeout,
@@ -820,6 +828,7 @@ def cmd_batch(a) -> int:
                     private=a.private,
                 )
             )
+            res = [r for r in res if not r.get("lease_lost")]
             ok = sum(1 for r in res if not r.get("error"))
             stats = fr.stats()
             print(

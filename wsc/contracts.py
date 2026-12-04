@@ -95,8 +95,10 @@ def parse_content_signals_headers(headers: dict[str, str] | None) -> ContentSign
             ai_input_ok, retention = False, "disallowed"
         elif k in ("ai-train", "ai_train") and v in ("no", "n", "0", "false"):
             ai_train_ok = False
-        elif k == "use" and v in ("immediate", "reference", "full") and retention != "disallowed":
-            retention = v
+        elif k == "use":
+            modes = ("full", "reference", "immediate", "disallowed")
+            if v in modes and modes.index(v) > modes.index(retention):
+                retention = v
     for part in re.split(r"[,;]", raw_cu):
         if "=" not in part:
             continue

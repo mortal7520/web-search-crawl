@@ -37,6 +37,41 @@ def test_warc_store_post_decompress_sha256_and_offline_replay(tmp_path: Path):
         store.close()
 
 
+def test_independent_warc_writers_and_reopen(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from crawl.warc_store import WarcArchiveStore, get_warc_store
+
+    writers = [WarcArchiveStore(tmp_path) for _ in range(4)]
+    start = Barrier(len(writers))
+
+    def write(i):
+        start.wait(timeout=5)
+        for j in range(6):
+            url = f"https://fixture.example/{i}/{j}"
+            writers[i].archive_response(url=url, status=200, body=url, headers={"Set-Cookie": "fixture"})
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            list(workers.map(write, range(4)))
+        assert writers[0].stats()["records"] == 24
+        for i in range(4):
+            for j in range(6):
+                url = f"https://fixture.example/{i}/{j}"
+                record = writers[0].replay(url)
+                assert record["verified_digest"] and record["body_text"] == url
+                assert "Set-Cookie" not in record["headers"]
+    finally:
+        for writer in writers:
+            writer.close()
+    get_warc_store(tmp_path).close()
+    reopened = get_warc_store(tmp_path)
+    try:
+        assert reopened.stats()["unique_urls"] == 24
+    finally:
+        reopened.close()
+
+
 def test_two_tier_extract_schema_cache_drift_breaker_and_gbnf(tmp_path: Path):
     from extract.engine import extract_structured, json_schema_to_gbnf, save_domain_selector_schema
 

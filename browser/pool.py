@@ -252,6 +252,7 @@ class PatchrightPool:
             validate_public_url(final_url, allow_private=private)
             if resp is not None:
                 p.status = int(resp.status)
+                p.record_content_signals(getattr(resp, "headers", None))
                 if p.status >= 400 and not p.error:
                     p.error = f"HTTP {p.status}"
             else:

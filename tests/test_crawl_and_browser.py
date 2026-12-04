@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import hashlib
 import json
+import os
 import socket
+import sqlite3
+import subprocess
 import sys
+from threading import Barrier
 import types
 from pathlib import Path
 
@@ -19,7 +26,7 @@ from browser import browser_layer as bl
 from core.net_guard import NetGuardError
 from crawl import mcp_server as crawl_mcp
 from crawl.engines import http_engine
-from crawl.frontier import Frontier
+from crawl.frontier import Frontier, LeaseLost, PagePublicationError
 from crawl.models import (
     extract_css,
     extract_jsonld,
@@ -142,6 +149,531 @@ def test_frontier_wal_monotonic_index_and_resume(tmp_path: Path) -> None:
         assert fr2.stats() == {"done": 1, "pending": 1}
     finally:
         fr2.close()
+
+
+def test_frontier_respects_limits_retries_and_longer_host_deadline(tmp_path: Path) -> None:
+    frontier = Frontier(tmp_path / "state.sqlite")
+    url = "https://example.org/article"
+    try:
+        frontier.add(url, 0)
+        assert frontier.pending(-1) == frontier.claim_pending(-1) == []
+        assert frontier.claim_pending(0) == []
+        assert not frontier.requeue_if_retriable("missing")
+        assert frontier.claim_pending(1) == [(url, 0)]
+        assert frontier.requeue_if_retriable(url, max_attempts=2)
+        assert frontier.claim_pending(1) == [(url, 0)]
+        assert not frontier.requeue_if_retriable(url, max_attempts=2)
+        assert not frontier.requeue_if_retriable(url, max_attempts=10)
+        assert frontier.stats() == {"dead": 1}
+        assert frontier.record_host_throttle(url, retry_after_sec=60, now=100) == 60
+        assert frontier.record_host_throttle(url, retry_after_sec=2, now=110) == 50
+    finally:
+        frontier.close()
+
+
+def test_frontier_concurrent_claims_and_rollback(tmp_path: Path) -> None:
+    path = tmp_path / "queue.db"
+    a, b = Frontier(path), Frontier(path)
+    try:
+        urls = [f"https://example.org/{i}" for i in range(20)]
+        for i, url in enumerate(urls):
+            a.add(url, 0, priority=20 - i)
+        # Abort after the first update and confirm the whole batch is available again.
+        a.db.execute(
+            """CREATE TEMP TRIGGER abort_second BEFORE UPDATE ON urls
+               WHEN NEW.url='https://example.org/1' BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="injected"):
+            a.claim_pending(2)
+        a.db.execute("DROP TRIGGER abort_second")
+        assert a.pending(2) == [(url, 0) for url in urls[:2]]
+
+        barrier = Barrier(2)
+
+        def claim(frontier):
+            barrier.wait(timeout=5)
+            return frontier.claim_pending(10), frontier.next_index()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(claim, (a, b))
+        ordered = [(url, 0) for url in urls]
+        assert sorted([first[0], second[0]]) == sorted([ordered[:10], ordered[10:]])
+        assert {first[1], second[1]} == {1, 2}
+        assert not a.pending(20)
+        assert a.db.execute("SELECT DISTINCT attempts FROM urls").fetchall() == [(1,)]
+    finally:
+        a.close()
+        b.close()
+
+
+def test_frontier_dedup_uses_current_rows_after_migration_and_detach(tmp_path, monkeypatch):
+    from crawl import frontier as frontier_module
+
+    path = tmp_path / "legacy.db"
+    legacy = sqlite3.connect(path)
+    legacy.execute("CREATE TABLE urls(url TEXT PRIMARY KEY, depth INT, status TEXT, engine TEXT,"
+                   " title TEXT, sha TEXT, err TEXT, ts REAL, simhash TEXT)")
+    old_url = "https://example.org/old"
+    legacy.execute("INSERT INTO urls(url,status,ts,simhash) VALUES(?, 'done', 0, '1')", (old_url,))
+    legacy.executemany(
+        "INSERT INTO urls(url,status,ts,simhash) VALUES(?, 'done', ?, 'ffffffffffffffff')",
+        ((f"https://example.org/{i}", i + 1) for i in range(80)),
+    )
+    legacy.commit()
+    legacy.close()
+    f = Frontier(path)
+    try:
+        target = "0000000000000001"
+        assert f.db.execute("SELECT host FROM urls WHERE url=?", (old_url,)).fetchone() == ("example.org",)
+        assert f.has_similar_content(target, max_hamming=0)
+        f.mark(old_url, "done", simhash="A000B000C000D000")
+        assert not f.has_similar_content(target)
+        assert f.has_similar_content("a000b000c000d007")
+        with monkeypatch.context() as m:
+            m.setattr(frontier_module, "_bandit_mod", lambda: None)
+            f.mark(old_url, "done", simhash=target)
+            assert f.has_similar_content(target, max_hamming=4)
+        assert not f.has_similar_content("a000b000c000d000")
+        assert f.has_similar_content(target)
+        f.mark(old_url, "skip")
+        assert not f.has_similar_content(target)
+    finally:
+        f.close()
+
+
+def test_batch_lease_skips_active_and_refuses_stale_token_after_reset(tmp_path, monkeypatch):
+    from crawl import crawl as cli
+
+    url = "https://corpus.example/doc"
+    rows = [(url, 0)]
+    a, b = Frontier(tmp_path / "state.db"), Frontier(tmp_path / "state.db")
+    try:
+        token, claimed = a.claim_explicit_batch(rows, resume=False)
+        assert claimed == rows
+        assert b.claim_explicit_batch(rows, resume=False)[1] == []
+        b.reset_for_fresh()
+        new_token, selected = b.claim_explicit_batch(rows, resume=False)
+        assert selected == rows
+        monkeypatch.setattr(cli, "fetch", lambda *a, **kw: pytest.fail("stale network attempt"))
+        results = asyncio.run(cli._run_pool(
+            rows, frontier=a, lease_token=token, robots=None, engine="fixture", conc=1, rate=0,
+            outdir=tmp_path / "pages", quiet=True,
+        ))
+        assert results == [{"url": url, "lease_lost": True}]
+        with b.publish_claim(url, new_token):
+            b.mark(url, "done")
+        assert b.claim_explicit_batch(rows, resume=True)[1] == []
+        assert b.claim_explicit_batch(rows, resume=False)[1] == rows
+    finally:
+        a.close()
+        b.close()
+
+
+@pytest.mark.parametrize("result_kind", ["page", "retry", "dead", "exception", "robots"])
+def test_reclaimed_worker_cannot_publish(tmp_path, monkeypatch, result_kind):
+    from crawl import crawl as cli
+
+    url = "https://corpus.example/document"
+    child = "https://corpus.example/from-stale-worker"
+    old, new = Frontier(tmp_path / "queue.db"), Frontier(tmp_path / "queue.db")
+    output = tmp_path / "pages"
+    try:
+        old.add(url, 1)
+        stale_token, rows = old.claim_pending_batch(1)
+        replacement = []
+
+        def take_over():
+            new.db.execute("UPDATE urls SET started_at=0 WHERE url=?", (url,))
+            assert new.reclaim_stale() == 1
+            token, claimed = new.claim_pending_batch(1)
+            assert claimed == rows
+            replacement.append(token)
+
+        def fetch(*args, **kwargs):
+            take_over()
+            if result_kind == "exception":
+                raise ValueError("failed locally")
+            status = {"page": 200, "retry": 429, "dead": 404}[result_kind]
+            return cli.Page(url, status=status, engine="fixture", markdown="stale text", links=[child])
+
+        class Deny:
+            def allowed(self, _):
+                take_over()
+                return False
+
+        monkeypatch.setattr(cli, "fetch", fetch)
+        opts = dict(engine="fixture", conc=1, rate=0, outdir=output, quiet=True)
+        rejected = asyncio.run(cli._run_pool(
+            rows, frontier=old, lease_token=stale_token, robots=Deny() if result_kind == "robots" else None, **opts,
+        ))
+        assert rejected == [{"url": url, "lease_lost": True}]
+        with pytest.raises(LeaseLost):
+            old.mark(url, "dead")
+        with pytest.raises(LeaseLost):
+            old.requeue_if_retriable(url)
+        with pytest.raises(LeaseLost):
+            old.save_page(url, "stale.md", "stale", 123)
+        assert new.stats() == {"running": 1}
+        for table in ("pages", "host_politeness"):
+            assert not new.db.execute(f"SELECT 1 FROM {table}").fetchone()
+        assert not new.db.execute("SELECT val FROM meta WHERE key='counter'").fetchone()
+        assert not output.exists() and not (tmp_path / "pages.jsonl").exists()
+
+        monkeypatch.setattr(cli, "fetch", lambda *a, **k: cli.Page(url, status=200, markdown="accepted text"))
+        accepted = asyncio.run(cli._run_pool(
+            rows, frontier=new, lease_token=replacement[0], robots=None, **opts,
+        ))
+        assert len(accepted) == 1
+        assert "accepted text" in Path(accepted[0]["path"]).read_text(encoding="utf8")
+        index = (tmp_path / "pages.jsonl").read_text(encoding="utf8").splitlines()
+        assert len(index) == 1 and json.loads(index[0])["url"] == url
+        assert new.stats() == {"done": 1}
+    finally:
+        old.close()
+        new.close()
+
+
+@pytest.mark.parametrize("fault", ["markdown_error", "after_markdown", "partial_line", "after_line"])
+def test_page_publication_recovers_after_writer_exit(tmp_path, fault):
+    from crawl import crawl as cli
+
+    output = tmp_path / "pages"
+    output.mkdir()
+    old_page = output / "legacy.md"
+    old_page.write_bytes(b"original markdown")
+    log = tmp_path / "pages.jsonl"
+    prefix = b'{"legacy":true}\r\n'
+    log.write_bytes(prefix)
+    worker = r'''
+import asyncio, os, sys
+from pathlib import Path
+from crawl import crawl as cli, frontier
+root = Path(sys.argv[1])
+fault = sys.argv[2]
+url = "https://example.org/archive"
+f = frontier.Frontier(root / ".crawl" / "state.sqlite")
+f.add(url, 0)
+token, rows = f.claim_pending_batch(1)
+cli.fetch = lambda *a, **k: cli.Page(url, status=200, engine="fixture", markdown="verified text")
+append_line = frontier._append_jsonl_at
+
+def interrupted_append(path, offset, line):
+    if fault == "partial_line":
+        with path.open("ab") as stream:
+            stream.write(line[:len(line)//2])
+            stream.flush()
+            os.fsync(stream.fileno())
+    elif fault == "after_line":
+        append_line(path, offset, line)
+    os._exit(73)
+
+def interrupted_markdown(*args):
+    raise OSError("injected file error")
+
+if fault == "markdown_error":
+    frontier.atomic_write_text = interrupted_markdown
+else:
+    frontier._append_jsonl_at = interrupted_append
+try:
+    asyncio.run(cli._run_pool(rows, frontier=f, lease_token=token, robots=None, engine="fixture",
+                              conc=1, rate=0, outdir=root / "pages", quiet=True))
+except frontier.PagePublicationError:
+    sys.exit(74)
+'''
+    result = subprocess.run([sys.executable, "-c", worker, str(tmp_path), fault], cwd=ROOT,
+                            capture_output=True, timeout=30)
+    assert result.returncode == (74 if fault == "markdown_error" else 73), result.stderr
+    db_path = tmp_path / ".crawl" / "state.sqlite"
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT status FROM urls").fetchall() == [("done",)]
+        assert db.execute("SELECT count(*) FROM page_publications").fetchone() == (1,)
+
+    # Both restarts have a page budget of zero, so no HTTP requests can reconstruct this page.
+    args = ["crawl", "https://example.org/archive", "--out", str(tmp_path), "--resume", "--max-pages", "0"]
+    assert cli.main(args) == 0
+    assert cli.main(args) == 0
+    raw = log.read_bytes()
+    assert raw.startswith(prefix) and len(raw.splitlines()) == 2
+    page = json.loads(raw[len(prefix):])
+    assert page["url"] == "https://example.org/archive"
+    assert Path(page["md_path"]).read_text(encoding="utf8").endswith("verified text")
+    assert old_page.read_bytes() == b"original markdown"
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT count(*) FROM page_publications").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM pages").fetchone() == (1,)
+
+
+def test_page_journal_rollback_order_and_external_log_conflict(tmp_path):
+    from crawl import crawl as cli
+    from crawl.frontier import PagePublicationError
+
+    out = tmp_path / "pages"
+    log = tmp_path / "pages.jsonl"
+    legacy = b'{"old":true}'
+    log.write_bytes(legacy)
+    f = Frontier(tmp_path / "state.db")
+    pages = [cli.Page(f"https://example.org/{i}", status=200, markdown=f"page {i}") for i in range(2)]
+    try:
+        token, _ = f.claim_explicit_batch([(p.url, 0) for p in pages], resume=False)
+        with pytest.raises(ValueError, match="abort"):
+            with f.publish_claim(pages[0].url, token):
+                cli._stage_page(f, out, pages[0], f.next_index())
+                raise ValueError("abort")
+        assert not f.db.execute("SELECT 1 FROM page_publications").fetchone()
+        assert log.read_bytes() == legacy and not out.exists()
+        for page in pages:
+            with f.publish_claim(page.url, token):
+                cli._stage_page(f, out, page, f.next_index())
+                f.mark(page.url, "done")
+        external = legacy + b"\nunrelated manual edit\n"
+        log.write_bytes(external)
+        with pytest.raises(PagePublicationError, match="different bytes"):
+            f.flush_page_files(out)
+        assert log.read_bytes() == external
+        assert f.db.execute("SELECT count(*) FROM page_publications").fetchone() == (2,)
+        log.write_bytes(legacy)
+        f.flush_page_files(out)
+        lines = log.read_bytes().splitlines()
+        assert lines[0] == legacy
+        assert [json.loads(row)["url"] for row in lines[1:]] == [page.url for page in pages]
+        f.reset_for_fresh(clear_page_log=True)
+    finally:
+        f.close()
+    # Simulate exit after committing --fresh but before applying its filesystem operation.
+    reopened = Frontier(tmp_path / "state.db")
+    try:
+        reopened.flush_page_files(out)
+        assert not log.exists() and len(list(out.glob("*.md"))) == 2
+        assert reopened.stats() == {}
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("suffix", [b'{"url":', b'{"title":"\xe6\xb5', b'{"elapsed":NaN}'])
+def test_damaged_unterminated_jsonl_tail_is_preserved(tmp_path, suffix, caplog):
+    from crawl import crawl as cli
+
+    f = Frontier(tmp_path / "state.db")
+    log = tmp_path / "pages.jsonl"
+    prefix = b'{"old":true}\r\n' * 4096
+    log.write_bytes(prefix + suffix)
+    p = cli.Page("https://example.org/doc", status=200, markdown="new text")
+    try:
+        token, _ = f.claim_explicit_batch([(p.url, 0)], resume=False)
+        with f.publish_claim(p.url, token):
+            cli._stage_page(f, tmp_path / "pages", p, f.next_index())
+            f.mark(p.url, "done")
+        assert log.read_bytes() == prefix + suffix
+        assert not (tmp_path / "pages").exists()
+        assert f.db.execute("SELECT damaged FROM jsonl_tail_repair").fetchall() == [(suffix,)]
+        f.flush_page_files(tmp_path / "pages")
+        f.flush_page_files(tmp_path / "pages")
+        saved = tmp_path / f"pages.jsonl.tail-{len(prefix)}-{hashlib.sha256(suffix).hexdigest()}.bin"
+        assert saved.read_bytes() == suffix and str(saved) in caplog.text
+        raw = log.read_bytes()
+        assert raw.startswith(prefix) and json.loads(raw[len(prefix):])["url"] == p.url
+        assert not f.db.execute("SELECT 1 FROM jsonl_tail_repair").fetchone()
+        assert not f.db.execute("SELECT 1 FROM page_publications").fetchone()
+    finally:
+        f.close()
+
+
+def test_multiblock_unterminated_final_record(tmp_path):
+    from crawl.frontier import _inspect_jsonl_tail
+
+    log = tmp_path / "pages.jsonl"
+    prefix = b"{}\n" * 10000
+    tail = json.dumps({"title": "\u6587" * 9000}, ensure_ascii=False).encode()
+    log.write_bytes(prefix + tail)
+    result = _inspect_jsonl_tail(log)
+    assert result.offset == len(prefix + tail) and result.separator == b"\n" and not result.damaged
+    assert log.read_bytes() == prefix + tail
+
+
+def test_oversized_unterminated_log_fails_without_changing_files(tmp_path):
+    from crawl.frontier import _MAX_UNTERMINATED_RECORD
+
+    log = tmp_path / "pages.jsonl"
+    raw = b"{}\n" + b"x" * (_MAX_UNTERMINATED_RECORD + 1)
+    log.write_bytes(raw)
+    f = Frontier(tmp_path / "state.db")
+    try:
+        with pytest.raises(PagePublicationError, match="exceeds 1 MiB"):
+            f.flush_page_files(tmp_path / "pages")
+        assert log.read_bytes() == raw
+        assert not list(tmp_path.glob("*.bin"))
+        assert not f.db.execute("SELECT 1 FROM jsonl_tail_repair").fetchone()
+    finally:
+        f.close()
+
+
+@pytest.mark.parametrize("interrupt", ["backup", "truncate"])
+def test_jsonl_quarantine_survives_process_exit(tmp_path, interrupt):
+    from crawl import crawl as cli
+
+    log = tmp_path / "pages.jsonl"
+    prefix, tail = b'{"ok":true}\r\n', b'{"partial":"\xff'
+    log.write_bytes(prefix + tail)
+    worker = r'''
+import os, sys
+from pathlib import Path
+from crawl import frontier
+root = Path(sys.argv[1])
+helper = "_preserve_tail" if sys.argv[2] == "backup" else "_recover_jsonl_tail"
+original = getattr(frontier, helper)
+def interrupt(*args):
+    original(*args)
+    os._exit(82)
+setattr(frontier, helper, interrupt)
+frontier.Frontier(root / ".crawl" / "state.sqlite").flush_page_files(root / "pages")
+'''
+    result = subprocess.run([sys.executable, "-c", worker, str(tmp_path), interrupt], cwd=ROOT,
+                            capture_output=True, timeout=30)
+    assert result.returncode == 82, result.stderr
+    [backup] = list(tmp_path.glob("pages.jsonl.tail-*.bin"))
+    assert backup.read_bytes() == tail
+    assert log.read_bytes() == (prefix + tail if interrupt == "backup" else prefix)
+    args = ["crawl", "https://example.org/doc", "--out", str(tmp_path), "--resume", "--max-pages", "0"]
+    if interrupt == "backup":
+        log.write_bytes(prefix + b"?" * len(tail))
+        assert cli.main(args) == 2
+        assert log.read_bytes() == prefix + b"?" * len(tail) and backup.read_bytes() == tail
+        log.write_bytes(prefix + tail)
+    assert cli.main(args) == cli.main(args) == 0
+    assert log.read_bytes() == prefix
+    assert list(tmp_path.glob("pages.jsonl.tail-*.bin")) == [backup]
+    with closing(sqlite3.connect(tmp_path / ".crawl" / "state.sqlite")) as db:
+        assert not db.execute("SELECT 1 FROM jsonl_tail_repair").fetchone()
+
+
+def test_conflicting_quarantine_is_never_replaced(tmp_path):
+    log = tmp_path / "pages.jsonl"
+    tail = b"{"
+    log.write_bytes(tail)
+    saved = tmp_path / f"pages.jsonl.tail-0-{hashlib.sha256(tail).hexdigest()}.bin"
+    saved.write_bytes(b"external data")
+    f = Frontier(tmp_path / "state.db")
+    try:
+        with pytest.raises(PagePublicationError, match="Conflicting quarantine file"):
+            f.flush_page_files(tmp_path / "pages")
+        assert log.read_bytes() == tail and saved.read_bytes() == b"external data"
+        assert f.db.execute("SELECT damaged FROM jsonl_tail_repair").fetchall() == [(tail,)]
+    finally:
+        f.close()
+
+
+def test_quarantine_must_not_alias_the_log(tmp_path):
+    log = tmp_path / "pages.jsonl"
+    broken = b'{"partial":'
+    log.write_bytes(broken)
+    backup = tmp_path / f"pages.jsonl.tail-0-{hashlib.sha256(broken).hexdigest()}.bin"
+    os.link(log, backup)
+    f = Frontier(tmp_path / "state.db")
+    try:
+        with pytest.raises(PagePublicationError, match="separate regular file"):
+            f.flush_page_files(tmp_path / "pages")
+        assert os.path.samefile(backup, log) and backup.read_bytes() == log.read_bytes() == broken
+    finally:
+        f.close()
+
+
+@pytest.mark.parametrize("written", [0, 4, 1000])
+def test_repair_legacy_journal_against_damaged_unterminated_log(tmp_path, written):
+    prefix, tail = b'{"old":1}\n', b'{"lost":'
+    lines = [b'\n{"page":1}\n', b'{"page":2}\n']
+    log = tmp_path / "pages.jsonl"
+    log.write_bytes(prefix + tail + lines[0][:written])
+    f = Frontier(tmp_path / "state.db")
+    try:
+        offset = len(prefix + tail)
+        for i, line in enumerate(lines):
+            f.db.execute(
+                "INSERT INTO page_publications(filename,markdown,line,log_offset) VALUES(?,?,?,?)",
+                (f"{i:04d}_p_00000000.md", "accepted text", line, offset),
+            )
+            offset += len(line)
+        f.flush_page_files(tmp_path / "pages")
+        f.flush_page_files(tmp_path / "pages")
+        assert log.read_bytes() == prefix + lines[0][1:] + lines[1]
+        [quarantine] = list(tmp_path.glob("pages.jsonl.tail-*.bin"))
+        assert quarantine.read_bytes() == tail
+        assert not f.db.execute("SELECT 1 FROM page_publications").fetchone()
+    finally:
+        f.close()
+
+
+def test_batch_publication_scope_is_bound_to_one_url(tmp_path):
+    f = Frontier(tmp_path / "state.db")
+    first, second = ("https://example.org/a", "https://example.org/b")
+    try:
+        token, _ = f.claim_explicit_batch([(first, 0), (second, 0)], resume=False)
+        with pytest.raises(LeaseLost, match="publish_claim"):
+            f.stage_page_file(tmp_path / "pages", "unclaimed.md", "oops", b"{}\n")
+        with f.publish_claim(first, token):
+            with pytest.raises(LeaseLost, match="publish_claim"):
+                f.mark(second, "done")
+            with pytest.raises(LeaseLost, match="publish_claim"):
+                f.requeue_if_retriable(second)
+            with pytest.raises(LeaseLost, match="publish_claim"):
+                f.save_page(second, "wrong.md", "wrong", 1)
+            with f.publish_claim(second, token):
+                f.mark(second, "skip")
+            f.mark(first, "done")
+        assert f.stats() == {"done": 1, "skip": 1}
+        assert not f.db.execute("SELECT 1 FROM pages").fetchone()
+        assert not f.db.execute("SELECT 1 FROM page_publications").fetchone()
+    finally:
+        f.close()
+
+
+def test_same_connection_legacy_claim_cannot_publish_to_new_generation(tmp_path):
+
+    f = Frontier(tmp_path / "state.db")
+    url = "https://example.org/article"
+    try:
+        f.add(url, 0)
+        assert f.claim_pending(1) == [(url, 0)]
+        f.db.execute("UPDATE urls SET started_at=0")
+        assert f.reclaim_stale() == 1
+        with pytest.raises(LeaseLost, match="claim_pending_batch"):
+            f.claim_pending(1)
+        token, rows = f.claim_pending_batch(1)
+        assert rows == [(url, 0)]
+        with pytest.raises(LeaseLost):
+            f.mark(url, "dead")
+        with pytest.raises(LeaseLost):
+            f.requeue_if_retriable(url)
+        with pytest.raises(LeaseLost):
+            f.save_page(url, "stale.md", "bad", 1)
+        assert f.stats() == {"running": 1}
+        assert not f.db.execute("SELECT 1 FROM pages").fetchone()
+        with f.publish_claim(url, token):
+            f.mark(url, "done")
+        assert f.stats() == {"done": 1}
+    finally:
+        f.close()
+
+
+def test_concurrent_legacy_frontier_migration(tmp_path):
+    path = tmp_path / "state.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE urls(url TEXT PRIMARY KEY, depth INT, status TEXT, engine TEXT,"
+               " title TEXT, sha TEXT, err TEXT, ts REAL)")
+    db.execute("INSERT INTO urls(url,status) VALUES('https://example.org/x','pending')")
+    db.commit()
+    db.close()
+    barrier = Barrier(4)
+
+    def open_and_check(_):
+        barrier.wait(timeout=5)
+        f = Frontier(path)
+        try:
+            return f.db.execute("SELECT host,lease_token FROM urls").fetchall()
+        finally:
+            f.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(open_and_check, range(4))) == [[("example.org", None)]] * 4
 
 
 def test_crawl_mcp_server_registers_10_tools_and_blocks_ssrf() -> None:
@@ -851,3 +1383,32 @@ def test_browser_engine_ephemeral_profile_isolation_and_cleanup(
 
 
 
+
+
+def test_cli_page_budget_and_normalized_batch(tmp_path, monkeypatch):
+    from crawl import crawl as cli
+
+    doc = "https://example.org/doc"
+    root = tmp_path / "crawl"
+    frontier = Frontier(root / ".crawl" / "state.sqlite")
+    try:
+        for i in range(4):
+            frontier.add(doc + str(i), 0)
+    finally:
+        frontier.close()
+
+    visits = []
+
+    async def process(rows, **kw):
+        for url, _ in rows:
+            visits.append(url)
+            with kw["frontier"].publish_claim(url, kw["lease_token"]):
+                kw["frontier"].mark(url, "skip", err="robots")
+        return []
+
+    monkeypatch.setattr(cli, "_run_pool", process)
+    assert cli.main(["crawl", doc, "--out", str(root), "--resume", "--max-pages", "2"]) == 0
+    assert len(visits) == 2
+    visits.clear()
+    cli.main(["batch", doc, doc + "#section", "--out", str(tmp_path / "batch")])
+    assert visits == [doc]

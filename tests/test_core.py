@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import shutil
+import subprocess
 import json
 import multiprocessing
 from pathlib import Path
@@ -91,6 +95,114 @@ def test_subproc_timeout_and_output_cap():
     assert rc == 0
     assert b"hello-core" in out
     assert err == b""
+
+
+def test_file_lock_allows_nested_owner_and_bounds_contending_thread(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "nested.lock"
+
+    def contend():
+        with locking.file_lock(path, timeout=0.05):
+            return True
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with locking.file_lock(path):
+            with locking.file_lock(path, timeout=0):
+                future = pool.submit(contend)
+                with pytest.raises(TimeoutError, match="acquiring lock"):
+                    future.result(timeout=2)
+        assert pool.submit(contend).result(timeout=2)
+
+
+def test_lock_strict_mode_rejects_nested_owner(tmp_path):
+    path = tmp_path / "deploy.lock"
+    with locking.file_lock(path, timeout=0, reentrant=False):
+        with pytest.raises(TimeoutError, match="acquiring lock"):
+            with locking.file_lock(path, timeout=0, reentrant=False):
+                pytest.fail("nested strict owner acquired lock")
+    with locking.file_lock(path, timeout=0, reentrant=False):
+        pass
+
+
+@pytest.mark.skipif(os.name != "nt" or not shutil.which("wsl.exe"), reason="requires Windows and WSL")
+@pytest.mark.parametrize("owner", ["windows", "wsl"])
+def test_cross_host_lock_owner_and_waiter_crashes(tmp_path, owner):
+    wsl = ["wsl.exe"]
+    distro = os.environ.get("WSC_TEST_WSL_DISTRO")
+    if distro:
+        wsl.extend(["--distribution", distro])
+    wsl.append("--exec")
+    try:
+        subprocess.run(wsl + ["python3", "-c", "pass"], timeout=10, check=True, capture_output=True)
+        mount = subprocess.check_output(wsl + ["wslpath", "-u", str(tmp_path)], timeout=10, text=True).strip()
+        source = subprocess.check_output(wsl + ["wslpath", "-u", str(ROOT)], timeout=10, text=True).strip()
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("The selected WSL distribution or its Python 3 interpreter is unavailable")
+    # A backtick or a quote in the Windows path must travel as data to the helper.
+    name = "shared 'quoted' $file.lock"
+    script = """
+import os,sys,time
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from core import locking
+name, base, marker, action = sys.argv[2:]
+ready = Path(base,marker)
+sleep = time.sleep
+def contended(seconds):
+    if action == 'wait':
+        ready.write_text(str(os.getpid()))
+    sleep(seconds)
+locking.time.sleep = contended
+try:
+    with locking.file_lock(Path(base,name), timeout={'hold':5, 'wait':15, 'try':0}[action]):
+        if action == 'hold':
+            ready.write_text(str(os.getpid()))
+            sys.stdin.readline()
+except TimeoutError:
+    sys.exit(23)
+"""
+
+    def command(host, action, marker):
+        if host == "windows":
+            return [sys.executable, "-c", script, str(ROOT), name, str(tmp_path), marker, action]
+        return [*wsl, "python3", "-c", script, source, name, mount, marker, action]
+
+    def kill(process, host, pid):
+        if host == "windows":
+            process.kill()
+        else:
+            subprocess.run(wsl + ["kill", "-KILL", str(pid)], timeout=5, check=True)
+        process.wait(timeout=5)
+
+    @contextlib.contextmanager
+    def started(host, action, marker):
+        process = subprocess.Popen(command(host, action, marker), stdin=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                message = tmp_path / marker
+                if message.exists() and (pid := message.read_text()).isdigit():
+                    yield process, int(pid)
+                    return
+                assert process.poll() is None
+                time.sleep(0.025)
+            pytest.fail(f"{host} did not signal {action}")
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+
+    contender = "windows" if owner == "wsl" else "wsl"
+    with started(owner, "hold", "owner") as (holder, owner_pid):
+        assert subprocess.run(command(contender, "try", "-"), timeout=10).returncode == 23
+        with started(contender, "wait", "contended") as (waiting, waiting_pid):
+            kill(waiting, contender, waiting_pid)
+        kill(holder, owner, owner_pid)
+    assert subprocess.run(command(contender, "try", "-"), timeout=10).returncode == 0
 
 
 def test_locking_multiprocess_no_lost_updates(tmp_path):

@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import math
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -62,12 +61,17 @@ def sha(s: str) -> str:
 
 
 def normalize_url(u: str, base: str | None = None) -> str:
-    if base:
-        u = urllib.parse.urljoin(base, u)
-    p = urllib.parse.urlsplit(str(u or "").strip())
-    if p.scheme.lower() not in ("http", "https"):
-        return ""
-    if p.username is not None or p.password is not None:
+    try:
+        if base:
+            u = urllib.parse.urljoin(base, u)
+        p = urllib.parse.urlsplit(str(u or "").strip())
+        if p.scheme.lower() not in ("http", "https") or not p.hostname:
+            return ""
+        if p.username is not None or p.password is not None:
+            return ""
+        # Accessing port also checks its syntax and numeric range.
+        _ = p.port
+    except ValueError:
         return ""
     path = p.path or "/"
     return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(), path, p.query, ""))
@@ -108,6 +112,30 @@ class Page:
     meta: dict = field(default_factory=dict)
     error: str = ""
     elapsed: float = 0.0
+
+    @property
+    def content_signals(self):
+        from wsc.contracts import ContentSignals
+
+        meta = self.meta.get("content_signals") or {}
+        return ContentSignals(
+            ai_input_allowed=meta.get("ai_input_allowed", meta.get("allow_persistent_storage", True)),
+            ai_train_allowed=meta.get("ai_train_allowed", True),
+            search_allowed=meta.get("search_allowed", True),
+            retention_mode=meta.get("retention_mode", "full"),
+        )
+
+    def record_content_signals(self, headers: dict[str, str] | None) -> None:
+        from wsc.contracts import parse_content_signals_headers
+
+        signals = parse_content_signals_headers(headers)
+        self.meta["content_signals"] = {
+            "allow_persistent_storage": signals.allow_persistent_storage,
+            "ai_input_allowed": signals.ai_input_allowed,
+            "ai_train_allowed": signals.ai_train_allowed,
+            "search_allowed": signals.search_allowed,
+            "retention_mode": signals.retention_mode,
+        }
 
     def ok(self) -> bool:
         return (
@@ -163,7 +191,7 @@ def _prune_boilerplate_html(html: str) -> str:
 
 
 def _query_bm25_prune_markdown(md: str, query: str, *, min_keep_chars: int = 320) -> str:
-    """Rank markdown sections/paragraphs by lightweight BM25 overlap with `query` when content is long."""
+    """Keep matching paragraphs and their headings, filling short results in document order."""
     s = (md or "").strip()
     q = (query or "").strip()
     if not s or not q or len(s) <= 1200:
@@ -172,66 +200,39 @@ def _query_bm25_prune_markdown(md: str, query: str, *, min_keep_chars: int = 320
     if len(blocks) <= 4:
         return s
 
-    def _tok(txt: str) -> list[str]:
-        low = txt.lower()
-        words = re.findall(r"[a-z0-9_]{2,}", low)
-        cjk = [ch for ch in low if "\u4e00" <= ch <= "\u9fff"]
-        bigrams = [cjk[i] + cjk[i + 1] for i in range(len(cjk) - 1)] if len(cjk) >= 2 else cjk
-        return words + bigrams
+    def terms(text: str) -> list[str]:
+        lower = text.lower()
+        words = re.findall(r"[a-z0-9_]{2,}", lower)
+        if lower.isascii():
+            return words
+        chars = re.findall(r"[\u4e00-\u9fff]", lower)
+        return words + ([a + b for a, b in zip(chars, chars[1:])] if len(chars) > 1 else chars)
 
-    q_terms = list(dict.fromkeys(_tok(q)))
-    if not q_terms:
+    query_terms = set(terms(q))
+    if not query_terms:
         return s
 
-    df: dict[str, int] = {t: 0 for t in q_terms}
-    doc_toks: list[list[str]] = []
-    for blk in blocks:
-        toks = _tok(blk)
-        doc_toks.append(toks)
-        tset = set(toks)
-        for t in q_terms:
-            if t in tset:
-                df[t] += 1
+    # BM25 scores were used only to distinguish matches from zero scores.
+    # Every match survives, and zero-score ties retain their document order.
+    keep = [False] * len(blocks)
+    keep[0] = True
+    heading = None
+    for i, block in enumerate(blocks):
+        if block.startswith("#"):
+            heading = i
+        if not query_terms.isdisjoint(terms(block)):
+            keep[i] = True
+            if heading is not None:
+                keep[heading] = True
 
-    n_docs = len(blocks)
-    avgdl = max(1.0, sum(len(dt) for dt in doc_toks) / n_docs)
-    k1, b_param = 1.2, 0.75
-    scored: list[tuple[int, float, bool]] = []
-    for idx, (blk, toks) in enumerate(zip(blocks, doc_toks)):
-        dl = len(toks)
-        bm25 = 0.0
-        for t in q_terms:
-            tf = toks.count(t)
-            if tf == 0:
-                continue
-            idf = math.log(1.0 + (n_docs - df[t] + 0.5) / (df[t] + 0.5))
-            bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b_param + b_param * (dl / avgdl)))
-        if blk.startswith("#") and bm25 > 0.0:
-            bm25 *= 1.5
-        scored.append((idx, bm25, blk.startswith("#")))
-
-    keep_indices = {0}  # Always preserve leading title/context
-    last_heading_idx: int | None = None
-    heading_of: dict[int, int] = {}
-    for idx, _sc, is_head in scored:
-        if is_head:
-            last_heading_idx = idx
-        elif last_heading_idx is not None:
-            heading_of[idx] = last_heading_idx
-
-    for idx, sc, _is_head in scored:
-        if sc > 0.0:
-            keep_indices.add(idx)
-            if idx in heading_of:
-                keep_indices.add(heading_of[idx])
-    if sum(len(blocks[i]) for i in keep_indices) < min_keep_chars:
-        for idx, _, _is_head in sorted(scored, key=lambda x: x[1], reverse=True):
-            keep_indices.add(idx)
-            if idx in heading_of:
-                keep_indices.add(heading_of[idx])
-            if sum(len(blocks[i]) for i in keep_indices) >= min_keep_chars:
-                break
-    return "\n\n".join(blocks[i] for i in sorted(keep_indices)).strip()
+    needed = min_keep_chars - sum(len(b) for b, selected in zip(blocks, keep) if selected)
+    for i, block in enumerate(blocks):
+        if needed <= 0:
+            break
+        if not keep[i]:
+            keep[i] = True
+            needed -= len(block)
+    return "\n\n".join(b for b, selected in zip(blocks, keep) if selected)
 
 
 def strip_markdown_for_eval(md: str) -> str:
@@ -321,11 +322,9 @@ def to_markdown(
     with contextlib.suppress(Exception):
         from wsc.registry import get_registry
 
-        reg = get_registry()
-        if reg.is_active("single_pass_distiller"):
-            from wsc.capsules.single_pass_distiller import distill_single_pass
-
-            res = distill_single_pass(html, url, query=query, prune=prune)
+        distiller = get_registry().get_capsule_module("single_pass_distiller")
+        if distiller is not None:
+            res = distiller.distill_single_pass(html, url, query=query, prune=prune)
             if res.get("markdown") or res.get("text"):
                 return str(res.get("markdown") or ""), str(res.get("text") or "")
 
@@ -406,8 +405,11 @@ def extract_links(html: str, base: str) -> list[str]:
                 seen.add(u)
                 out.append(u)
         return out
-    for m in re.finditer(r"""<a\b[^>]*?href\s*=\s*["']([^"'#]+)["']""", html, re.I):
-        u = normalize_url(m.group(1), base)
+    for m in re.finditer(r"""<a\b[^>]*?href\s*=\s*["']([^"']+)["']""", html, re.I):
+        href = m.group(1)
+        if href.startswith("#"):
+            continue
+        u = normalize_url(href, base)
         if u and u not in seen:
             seen.add(u)
             out.append(u)

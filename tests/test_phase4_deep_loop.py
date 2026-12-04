@@ -47,6 +47,22 @@ def test_schema_version_validation_and_v1_preserved():
     assert v2["schema_version"] == 2 and v2["mode"] == "beast"
 
 
+@pytest.mark.parametrize(("version", "expected"), [
+    (1, "Budget 'chars' must be at least 100, got 99"),
+    (2, "Budget 'chars' must be in 100..200000, got 99"),
+])
+def test_validation_preserves_versioned_budget_errors_and_precedence(version, expected):
+    plan = {
+        "schema_version": version, "questions": [{"id": "q", "text": "A question"}],
+        "urls": ["an archived document"], "budget": {"chars": 99},
+    }
+    if version == 2:
+        plan["offload_dir"] = ""
+    with pytest.raises(ResearchError) as exc:
+        research.validate_plan(plan)
+    assert exc.value.to_dict() == {"state": "rejected", "reason": expected}
+
+
 def test_deep_loop_gap_convergence_chase_offload_and_contradiction(tmp_path: Path):
     offload_dir = tmp_path / "offload"
     search_calls = []

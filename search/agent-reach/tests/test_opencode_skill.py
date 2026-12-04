@@ -60,7 +60,7 @@ def test_install_skill_discovers_opencode_global_directory(tmp_path: Path):
     with patch(
         "agent_reach.cli.os.path.expanduser",
         side_effect=lambda value: value.replace("~", os.fspath(tmp_path)),
-    ), patch.dict(os.environ, {}, clear=True):
+    ), patch.object(os, "environ", {}):
         _install_skill()
 
     installed = skill_parent / "agent-reach" / "SKILL.md"
@@ -76,7 +76,7 @@ def test_uninstall_skill_removes_opencode_global_directory(tmp_path: Path):
     with patch(
         "agent_reach.cli.os.path.expanduser",
         side_effect=lambda value: value.replace("~", os.fspath(tmp_path)),
-    ), patch.dict(os.environ, {}, clear=True):
+    ), patch.object(os, "environ", {}):
         _uninstall_skill()
 
     assert not installed.exists()

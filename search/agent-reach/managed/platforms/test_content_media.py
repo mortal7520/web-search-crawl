@@ -348,8 +348,9 @@ class VideoTests(unittest.TestCase):
         self.assertNotIn("secret=abc", caught.exception.reason)
         self.assertNotIn("private", caught.exception.reason)
 
-    def test_missing_pinned_dependency_does_not_use_path_fallback(self):
-        with self.assertRaises(media.MediaError) as caught:
+    def test_missing_dependency_checks_all_supported_locations(self):
+        with patch.object(media.sys, "executable", str(self.center / "empty/python")), \
+             patch.object(media.shutil, "which", return_value=None), self.assertRaises(media.MediaError) as caught:
             media.video(YOUTUBE, validate_url=self.validate, center=self.center / "absent")
         self.assertEqual(caught.exception.state, "dependency_missing")
 
@@ -402,7 +403,7 @@ class VideoTests(unittest.TestCase):
 
 class ProcessBudgetTests(unittest.TestCase):
     def test_environment_drops_proxies_and_pythonpath(self):
-        with patch.dict(os.environ, {"HTTPS_PROXY": "secret", "PYTHONPATH": "secret", "TOKEN": "secret"}):
+        with patch.object(media.os, "environ", {"HTTPS_PROXY": "secret", "PYTHONPATH": "secret", "TOKEN": "secret"}):
             env = media._environment()
         for key in ("HTTPS_PROXY", "PYTHONPATH", "TOKEN"):
             self.assertNotIn(key, env)
@@ -410,7 +411,7 @@ class ProcessBudgetTests(unittest.TestCase):
     def test_real_child_captures_both_pipes_and_reaps(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = media._run([sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"], tmp, time.monotonic() + 3)
-        self.assertEqual(result, (0, b"out\n", b"err\n"))
+        self.assertEqual(result, (0, ("out" + os.linesep).encode(), ("err" + os.linesep).encode()))
 
     def test_real_child_timeout_and_output_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -430,9 +431,20 @@ class ProcessBudgetTests(unittest.TestCase):
                 media._check_files(tmp)
             self.assertEqual(caught.exception.state, "output_limit")
             path.unlink()
-            path.symlink_to("/dev/null")
-            with self.assertRaises(media.MediaError) as caught:
-                media._check_files(tmp)
+            target = Path(tmp) / "caption-target.txt"
+            target.touch()
+            try:
+                path.symlink_to(target)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                # Windows user tokens may lack SeCreateSymbolicLinkPrivilege.
+                path.touch()
+                with patch.object(Path, "is_symlink", return_value=True), self.assertRaises(media.MediaError) as caught:
+                    media._check_files(tmp)
+            else:
+                with self.assertRaises(media.MediaError) as caught:
+                    media._check_files(tmp)
             self.assertEqual(caught.exception.state, "content_error")
 
     def test_check_files_file_count_and_total_directory_size_limits(self):

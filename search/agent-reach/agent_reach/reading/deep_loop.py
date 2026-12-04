@@ -21,17 +21,10 @@ from urllib.parse import urlsplit
 
 from . import dedup, query_intel, rerank
 from .research import (
-    ALLOWED_BUDGET_KEYS,
-    ALLOWED_CLAIM_KEYS,
-    ALLOWED_EVIDENCE_KEYS,
-    ALLOWED_QUERY_KEYS,
-    ALLOWED_QUERY_OPTIONS_KEYS,
-    ALLOWED_QUESTION_KEYS,
     ALLOWED_TOP_LEVEL_KEYS,
-    ALLOWED_URL_ENTRY_KEYS,
-    DEFAULT_BUDGET,
-    MAX_BUDGET,
+    _validate_plan_fields,
     ResearchError,
+    _bind_claims,
     _build_passages,
     _invoke_read,
     compute_cormack_rrf,
@@ -79,197 +72,18 @@ _STOP_TERMS = frozenset({
 })
 
 
+def _optional_plan_path(plan: Dict[str, Any], key: str) -> Optional[str]:
+    path = plan.get(key)
+    if path is None:
+        return None
+    if not isinstance(path, str) or not path.strip() or len(path) > 512:
+        raise ResearchError("rejected", f"'{key}' must be a non-empty string path <= 512 chars")
+    return path.strip()
+
+
 def validate_plan_v2(plan: Dict[str, Any]) -> Dict[str, Any]:
     """Validate incoming `schema_version=2` iterative Deep Research plan."""
-    if not isinstance(plan, dict):
-        raise ResearchError("rejected", f"Plan must be a dictionary, got {type(plan).__name__}")
-
-    extra_top = set(plan.keys()) - ALLOWED_V2_TOP_LEVEL_KEYS
-    if extra_top:
-        raise ResearchError("rejected", f"Unknown top-level key(s) in plan: {sorted(extra_top)}")
-
-    version = plan.get("schema_version")
-    if version != SCHEMA_VERSION_V2 or isinstance(version, bool):
-        raise ResearchError("rejected", f"Plan schema_version must be {SCHEMA_VERSION_V2}, got {version}")
-
-    raw_questions = plan.get("questions")
-    if not isinstance(raw_questions, list) or len(raw_questions) == 0:
-        raise ResearchError("rejected", "Plan must include at least one question in 'questions'")
-    if len(raw_questions) > 16:
-        raise ResearchError("rejected", f"Plan questions count ({len(raw_questions)}) exceeds maximum of 16")
-
-    questions: List[Dict[str, str]] = []
-    question_ids: Set[str] = set()
-    for idx, q in enumerate(raw_questions):
-        if not isinstance(q, dict):
-            raise ResearchError("rejected", f"Question at index {idx} must be a dictionary")
-        extra_q = set(q.keys()) - ALLOWED_QUESTION_KEYS
-        if extra_q:
-            raise ResearchError("rejected", f"Unknown key(s) in question at index {idx}: {sorted(extra_q)}")
-        qid = q.get("id")
-        qtext = q.get("text")
-        if not isinstance(qid, str) or not (1 <= len(qid) <= 64):
-            raise ResearchError("rejected", f"Question 'id' must be a string with length 1..64, got {qid!r}")
-        if not isinstance(qtext, str) or not (1 <= len(qtext) <= 1000):
-            raise ResearchError("rejected", f"Question 'text' must be a string with length 1..1000 for id '{qid}'")
-        if qid in question_ids:
-            raise ResearchError("rejected", f"Duplicate question id: '{qid}'")
-        question_ids.add(qid)
-        questions.append({"id": qid, "text": qtext})
-
-    raw_queries = plan.get("queries", [])
-    raw_urls = plan.get("urls", [])
-    if not isinstance(raw_queries, list):
-        raise ResearchError("rejected", f"'queries' must be a list, got {type(raw_queries).__name__}")
-    if not isinstance(raw_urls, list):
-        raise ResearchError("rejected", f"'urls' must be a list, got {type(raw_urls).__name__}")
-    if len(raw_queries) > 32:
-        raise ResearchError("rejected", f"Queries count ({len(raw_queries)}) exceeds maximum of 32")
-    if len(raw_urls) > 32:
-        raise ResearchError("rejected", f"Urls count ({len(raw_urls)}) exceeds maximum of 32")
-
-    from . import search_registry
-
-    valid_platforms = set(search_registry.PLATFORM_IDS)
-    queries: List[Dict[str, Any]] = []
-    query_ids: Set[str] = set()
-    for idx, q in enumerate(raw_queries):
-        if not isinstance(q, dict):
-            raise ResearchError("rejected", f"Query at index {idx} must be a dictionary")
-        extra_query_keys = set(q.keys()) - ALLOWED_QUERY_KEYS
-        if extra_query_keys:
-            raise ResearchError("rejected", f"Unknown key(s) in query at index {idx}: {sorted(extra_query_keys)}")
-        qid = q.get("id")
-        target_qid = q.get("question_id")
-        platform = q.get("platform", "web")
-        query_text = q.get("query")
-        options = q.get("options", {})
-        if not isinstance(qid, str) or not (1 <= len(qid) <= 64):
-            raise ResearchError("rejected", f"Query 'id' must be a string with length 1..64, got {qid!r}")
-        if qid in query_ids:
-            raise ResearchError("rejected", f"Duplicate query id: '{qid}'")
-        if not isinstance(target_qid, str) or target_qid not in question_ids:
-            raise ResearchError("rejected", f"Query '{qid}' references unknown question_id '{target_qid}'")
-        if not isinstance(platform, str) or platform not in valid_platforms:
-            raise ResearchError("rejected", f"Query '{qid}' has unsupported platform '{platform}'", supported=sorted(valid_platforms))
-        if not isinstance(query_text, str) or not (1 <= len(query_text) <= 2000):
-            raise ResearchError("rejected", f"Query 'query' text must be a string with length 1..2000 for query '{qid}'")
-        if not isinstance(options, dict):
-            raise ResearchError("rejected", f"Query '{qid}' options must be a dictionary")
-        if "timeout" in options or "remaining_seconds" in options:
-            raise ResearchError("rejected", f"Query '{qid}' options cannot override 'timeout' or 'remaining_seconds'")
-        extra_opt = set(options.keys()) - ALLOWED_QUERY_OPTIONS_KEYS
-        if extra_opt:
-            raise ResearchError("rejected", f"Query '{qid}' has unknown options key(s): {sorted(extra_opt)}")
-        query_ids.add(qid)
-        queries.append({
-            "id": qid,
-            "question_id": target_qid,
-            "platform": platform,
-            "query": query_text,
-            "options": options,
-        })
-
-    urls: List[Dict[str, str]] = []
-    for idx, u in enumerate(raw_urls):
-        if isinstance(u, str):
-            if not (1 <= len(u) <= 2048):
-                raise ResearchError("rejected", f"URL string at index {idx} must have length 1..2048")
-            urls.append({"url": u, "question_id": questions[0]["id"]})
-        elif isinstance(u, dict):
-            extra_u = set(u.keys()) - ALLOWED_URL_ENTRY_KEYS
-            if extra_u:
-                raise ResearchError("rejected", f"Unknown key(s) in URL entry at index {idx}: {sorted(extra_u)}")
-            target_url = u.get("url")
-            target_qid = u.get("question_id", questions[0]["id"])
-            if not isinstance(target_url, str) or not (1 <= len(target_url) <= 2048):
-                raise ResearchError("rejected", f"URL entry at index {idx} 'url' must be string length 1..2048")
-            if not isinstance(target_qid, str) or target_qid not in question_ids:
-                raise ResearchError("rejected", f"URL entry at index {idx} references unknown question_id '{target_qid}'")
-            urls.append({"url": target_url, "question_id": target_qid})
-        else:
-            raise ResearchError("rejected", f"URL entry at index {idx} must be a string or dictionary")
-
-    claims: List[Dict[str, Any]] = []
-    claim_ids: Set[str] = set()
-    raw_claims = plan.get("claims", [])
-    if not isinstance(raw_claims, list):
-        raise ResearchError("rejected", f"'claims' must be a list, got {type(raw_claims).__name__}")
-    if len(raw_claims) > 32:
-        raise ResearchError("rejected", f"Claims count ({len(raw_claims)}) exceeds maximum of 32")
-
-    for idx, c in enumerate(raw_claims):
-        if not isinstance(c, dict):
-            raise ResearchError("rejected", f"Claim at index {idx} must be a dictionary")
-        extra_c = set(c.keys()) - ALLOWED_CLAIM_KEYS
-        if extra_c:
-            raise ResearchError("rejected", f"Unknown key(s) in claim at index {idx}: {sorted(extra_c)}")
-        cid = c.get("id")
-        ctext = c.get("text")
-        target_qid = c.get("question_id", questions[0]["id"])
-        evidence_list = c.get("evidence", [])
-        if not isinstance(cid, str) or not (1 <= len(cid) <= 64):
-            raise ResearchError("rejected", f"Claim 'id' must be a string with length 1..64, got {cid!r}")
-        if cid in claim_ids:
-            raise ResearchError("rejected", f"Duplicate claim id: {cid}")
-        claim_ids.add(cid)
-        if not isinstance(ctext, str) or not (1 <= len(ctext) <= 1000):
-            raise ResearchError("rejected", f"Claim 'text' must be a string with length 1..1000 for id '{cid}'")
-        if not isinstance(target_qid, str) or target_qid not in question_ids:
-            raise ResearchError("rejected", f"Claim '{cid}' references unknown question_id '{target_qid}'")
-        if not isinstance(evidence_list, list) or len(evidence_list) > 32:
-            raise ResearchError("rejected", f"Claim '{cid}' evidence must be a list of <= 32 items")
-        validated_ev: List[Dict[str, Any]] = []
-        for ev_idx, ev in enumerate(evidence_list):
-            if not isinstance(ev, dict):
-                raise ResearchError("rejected", f"Claim '{cid}' evidence at index {ev_idx} must be a dictionary")
-            extra_ev = set(ev.keys()) - ALLOWED_EVIDENCE_KEYS
-            if extra_ev:
-                raise ResearchError("rejected", f"Unknown key(s) in claim '{cid}' evidence at index {ev_idx}: {sorted(extra_ev)}")
-            src_url = ev.get("source_url")
-            quote = ev.get("quote")
-            if not isinstance(src_url, str) or not (1 <= len(src_url) <= 2048):
-                raise ResearchError("rejected", "Evidence 'source_url' must be string length 1..2048")
-            if not isinstance(quote, str) or not (1 <= len(quote) <= 5000):
-                raise ResearchError("rejected", "Evidence 'quote' must be string length 1..5000")
-            cstart = ev.get("char_start")
-            cend = ev.get("char_end")
-            if (cstart is None) != (cend is None):
-                raise ResearchError("rejected", "Evidence character ranges require both start and end")
-            if cstart is not None:
-                if not isinstance(cstart, int) or isinstance(cstart, bool) or cstart < 0:
-                    raise ResearchError("rejected", "Evidence 'char_start' must be non-negative int")
-                if not isinstance(cend, int) or isinstance(cend, bool) or cend < cstart:
-                    raise ResearchError("rejected", "Evidence 'char_end' must be int >= char_start")
-            rel = ev.get("relation")
-            if rel is not None and (not isinstance(rel, str) or not (1 <= len(rel) <= 64)):
-                raise ResearchError("rejected", "Evidence 'relation' must be string length 1..64")
-            validated_ev.append({
-                "source_url": src_url,
-                "quote": quote,
-                "char_start": cstart,
-                "char_end": cend,
-                "relation": rel,
-            })
-        claims.append({"id": cid, "text": ctext, "question_id": target_qid, "evidence": validated_ev})
-
-    budget = dict(DEFAULT_BUDGET)
-    raw_budget = plan.get("budget", {})
-    if not isinstance(raw_budget, dict):
-        raise ResearchError("rejected", f"Budget must be a dictionary, got {type(raw_budget).__name__}")
-    extra_b = set(raw_budget.keys()) - ALLOWED_BUDGET_KEYS
-    if extra_b:
-        raise ResearchError("rejected", f"Unknown key(s) in budget: {sorted(extra_b)}")
-    for key, max_val in MAX_BUDGET.items():
-        if key in raw_budget:
-            val = raw_budget[key]
-            if not isinstance(val, int) or isinstance(val, bool):
-                raise ResearchError("rejected", f"Budget '{key}' must be finite integer, got {val!r}")
-            min_val = 100 if key == "chars" else 1
-            if val < min_val or val > max_val:
-                raise ResearchError("rejected", f"Budget '{key}' must be in {min_val}..{max_val}, got {val}")
-            budget[key] = val
-
+    common = _validate_plan_fields(plan, SCHEMA_VERSION_V2, ALLOWED_V2_TOP_LEVEL_KEYS)
     max_iterations = plan.get("max_iterations", 3)
     if not isinstance(max_iterations, int) or isinstance(max_iterations, bool) or not (1 <= max_iterations <= 6):
         raise ResearchError("rejected", f"'max_iterations' must be an integer in 1..6, got {max_iterations!r}")
@@ -295,28 +109,15 @@ def validate_plan_v2(plan: Dict[str, Any]) -> Dict[str, Any]:
     ):
         raise ResearchError("rejected", f"'min_usefulness' must be float in 0.0..1.0, got {min_usefulness!r}")
 
-    offload_dir = plan.get("offload_dir")
-    if offload_dir is not None and (not isinstance(offload_dir, str) or not offload_dir.strip() or len(offload_dir) > 512):
-        raise ResearchError("rejected", "'offload_dir' must be a non-empty string path <= 512 chars")
-
-    memory_dir = plan.get("memory_dir")
-    if memory_dir is not None and (not isinstance(memory_dir, str) or not memory_dir.strip() or len(memory_dir) > 512):
-        raise ResearchError("rejected", "'memory_dir' must be a non-empty string path <= 512 chars")
-
     return {
-        "schema_version": SCHEMA_VERSION_V2,
-        "questions": questions,
-        "queries": queries,
-        "urls": urls,
-        "claims": claims,
-        "budget": budget,
+        **common,
         "max_iterations": max_iterations,
         "mode": mode,
         "chase_links": chase_links,
         "max_chased_links": max_chased_links,
         "min_usefulness": float(min_usefulness),
-        "offload_dir": offload_dir.strip() if offload_dir else None,
-        "memory_dir": memory_dir.strip() if memory_dir else None,
+        "offload_dir": _optional_plan_path(plan, "offload_dir"),
+        "memory_dir": _optional_plan_path(plan, "memory_dir"),
     }
 
 
@@ -439,127 +240,7 @@ def audit_claims_and_contradictions(
     documents: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Decoupled auditor: verify literal quote bindings & flag cross-domain numeric contradictions."""
-    claims_results: List[Dict[str, Any]] = []
-    for claim in claims:
-        cid = claim["id"]
-        ctext = claim["text"]
-        target_qid = claim["question_id"]
-        declared_evidences = claim.get("evidence", [])
-        verified_evidences: List[Dict[str, Any]] = []
-        unbound_reasons: List[str] = []
-
-        if declared_evidences:
-            for ev in declared_evidences:
-                src_url = ev["source_url"]
-                quote = ev["quote"]
-                cstart = ev.get("char_start")
-                cend = ev.get("char_end")
-                rel = ev.get("relation")
-                matched_doc = next(
-                    (d for d in documents if d["source_url"] == src_url or d.get("resolved_url") == src_url),
-                    None,
-                )
-                if matched_doc is None:
-                    unbound_reasons.append(f"Evidence source_url '{src_url}' was not successfully read")
-                    verified_evidences.append({
-                        "source_url": src_url,
-                        "quote": quote,
-                        "status": "unbound",
-                        "user_declared_relation": rel,
-                        "unbound_reason": f"Source URL '{src_url}' was not read",
-                    })
-                    continue
-
-                doc_body = matched_doc["text"]
-                doc_offset = matched_doc.get("offset", 0)
-                matched_range = None
-                if cstart is not None and cend is not None:
-                    rel_s, rel_e = cstart - doc_offset, cend - doc_offset
-                    if 0 <= rel_s <= rel_e <= len(doc_body) and doc_body[rel_s:rel_e] == quote:
-                        matched_range = [cstart, cend]
-                    else:
-                        unbound_reasons.append(f"Character range [{cstart}:{cend}] did not match quote in '{src_url}'")
-                        verified_evidences.append({
-                            "source_url": src_url,
-                            "quote": quote,
-                            "status": "unbound",
-                            "user_declared_relation": rel,
-                            "unbound_reason": f"Character range [{cstart}:{cend}] did not match quote",
-                        })
-                        continue
-                else:
-                    pos = doc_body.find(quote)
-                    if pos != -1:
-                        matched_range = [doc_offset + pos, doc_offset + pos + len(quote)]
-                    else:
-                        unbound_reasons.append(f"Quote not found verbatim in read body of '{src_url}'")
-                        verified_evidences.append({
-                            "source_url": src_url,
-                            "quote": quote,
-                            "status": "unbound",
-                            "user_declared_relation": rel,
-                            "unbound_reason": f"Quote not found verbatim in '{src_url}'",
-                        })
-                        continue
-
-                matched_block_id = None
-                if matched_range:
-                    abs_s, abs_e = matched_range
-                    for p in matched_doc.get("passages", []):
-                        if (p.get("char_start", 0) <= abs_s and abs_e <= p.get("char_end", 0)) or quote in p.get("text", ""):
-                            matched_block_id = p.get("block_id")
-                            break
-                ev_entry: Dict[str, Any] = {
-                    "doc_id": matched_doc["doc_id"],
-                    "source_url": src_url,
-                    "quote": quote,
-                    "char_range": matched_range,
-                    "offset_unit": "unicode_codepoints",
-                    "status": "quote_matched",
-                    "user_declared_relation": rel,
-                }
-                if matched_block_id:
-                    ev_entry["block_id"] = matched_block_id
-                verified_evidences.append(ev_entry)
-        else:
-            relevant_docs = [d for d in documents if target_qid in d["question_ids"]]
-            found = False
-            for doc in relevant_docs:
-                pos = doc["text"].find(ctext)
-                if pos != -1:
-                    doc_off = doc.get("offset", 0)
-                    abs_s = doc_off + pos
-                    abs_e = abs_s + len(ctext)
-                    mp = next((p for p in doc["passages"] if p["char_start"] <= abs_s <= p["char_end"]), None)
-                    ev_entry = {
-                        "doc_id": doc["doc_id"],
-                        "source_url": doc["source_url"],
-                        "quote": doc["text"][pos:pos + len(ctext)],
-                        "char_range": [abs_s, abs_e],
-                        "offset_unit": "unicode_codepoints",
-                        "passage_index": mp["index"] if mp else 1,
-                        "status": "quote_matched",
-                        "user_declared_relation": None,
-                    }
-                    if mp and mp.get("block_id"):
-                        ev_entry["block_id"] = mp["block_id"]
-                    verified_evidences.append(ev_entry)
-                    found = True
-                    break
-            if not found:
-                unbound_reasons.append("Claim text was not found verbatim in any read document body")
-
-        has_match = any(e.get("status") == "quote_matched" for e in verified_evidences)
-        cstatus = "quote_matched" if has_match else "unverified"
-        claims_results.append({
-            "claim_id": cid,
-            "text": ctext,
-            "question_id": target_qid,
-            "status": cstatus,
-            "verified_evidence": verified_evidences,
-            "unverified_reason": "; ".join(unbound_reasons) if cstatus == "unverified" else None,
-            "epistemic_warning": "quote_matched verifies verbatim string presence only; cross-source semantic truth requires synthesis review.",
-        })
+    claims_results = _bind_claims(claims, documents, version=2)
 
     # Cross-domain numeric/year contradiction scan per question
     doc_facts = []

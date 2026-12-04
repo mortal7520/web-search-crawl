@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import hashlib
+import logging
 import math
 import os
 import re
@@ -12,17 +13,17 @@ import sqlite3
 import struct
 import threading
 import time
-import weakref
 from pathlib import Path
 from typing import Any
 
 from core.env import APP_ROOT
+from core.sqlite_util import open_wal
 from crawl.cond_cache import simhash64, simhash_distance
 from crawl.models import Page, domain_of, normalize_url
+from memory.vectors import PassageVectors
 
 _LOCK = threading.RLock()
 _STORES: dict[str, "MemoryStore"] = {}
-_LIVE_INSTANCES: "weakref.WeakSet[MemoryStore]" = weakref.WeakSet()
 _VEC_DIM = 128
 _USEARCH_SWITCH_THRESHOLD = 50_000
 
@@ -84,8 +85,10 @@ def _cjk_bigrams(text: str) -> str:
         if len(run) == 1:
             grams.append(run)
         else:
-            grams.extend(run[i : i + 2] for i in range(len(run) - 1))
-    return " ".join(grams[:2500])
+            grams.extend(run[i : i + 2] for i in range(min(len(run) - 1, 2500 - len(grams))))
+        if len(grams) >= 2500:
+            break
+    return " ".join(grams)
 
 
 def _convex_fuse_rows(
@@ -128,54 +131,38 @@ def _convex_fuse_rows(
 
 
 def _chunk_markdown_passages(md: str, *, max_chars: int = 1200, min_chars: int = 20) -> list[dict[str, Any]]:
-    """Split markdown into heading-aware passages with exact unicode char offsets."""
+    """Split normalized Markdown into passages with offsets into the trimmed source."""
     text = str(md or "").strip()
-    if not text:
-        return []
-    blocks = re.split(r"(\n{2,})", text)
-    passages: list[dict[str, Any]] = []
-    cur_heading = ""
-    buf = ""
-    buf_start = 0
-    cursor = 0
+    passages = []
+    heading, buffer = "", ""
+    group_start = part_start = part_end = 0
 
-    for part in blocks:
-        if not part:
-            continue
-        if part.startswith("\n"):
-            cursor += len(part)
-            continue
-        stripped = part.strip()
-        is_heading = bool(re.match(r"^#{1,4}\s+", stripped))
-        if is_heading and not buf:
-            cur_heading = re.sub(r"^#+\s+", "", stripped)[:180]
-        if buf and len(buf) + len(part) + 2 > max_chars:
-            if len(buf.strip()) >= min_chars:
-                passages.append({
-                    "heading": cur_heading,
-                    "char_start": buf_start,
-                    "char_end": buf_start + len(buf),
-                    "text": buf.strip(),
-                })
-            buf = part
-            buf_start = cursor
-            if is_heading:
-                cur_heading = re.sub(r"^#+\s+", "", stripped)[:180]
+    def emit(last: bool = False) -> None:
+        stripped = buffer.strip()
+        if stripped and (len(stripped) >= min_chars or (last and not passages)):
+            source = text[group_start:part_end]
+            passages.append({
+                "heading": heading,
+                "char_start": group_start + len(source) - len(source.lstrip()),
+                "char_end": part_end - (len(source) - len(source.rstrip())),
+                "text": stripped,
+            })
+
+    for separator in re.finditer(r"\n{2,}|\Z", text):
+        part = text[part_start:separator.start()]
+        if buffer and len(buffer) + len(part) + 2 > max_chars:
+            emit()
+            buffer = ""
+        if buffer:
+            buffer += "\n\n" + part
         else:
-            if not buf:
-                buf_start = cursor
-                buf = part
-            else:
-                buf = f"{buf}\n\n{part}"
-        cursor += len(part)
-
-    if buf.strip() and (len(buf.strip()) >= min_chars or not passages):
-        passages.append({
-            "heading": cur_heading,
-            "char_start": buf_start,
-            "char_end": buf_start + len(buf),
-            "text": buf.strip(),
-        })
+            group_start = part_start
+            buffer = part
+            title = re.match(r"^#{1,4}\s+", part.strip())
+            if title:
+                heading = part.strip()[title.end():][:180]
+        part_end, part_start = separator.start(), separator.end()
+    emit(last=True)
     return passages
 
 
@@ -197,28 +184,20 @@ class MemoryStore:
         self._lock = threading.RLock()
         self._vec_dim = int(vec_dim)
         self._requested_backend = (vector_backend or "auto").strip().lower()
-        self.embedding_model_id = (
-            embedding_model_id
-            or os.environ.get("WSC_EMBEDDING_MODEL_ID")
-            or "hashed-cjk-128d-v2"
-        )
-        self.db = sqlite3.connect(
-            str(self.db_path),
-            timeout=15.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=15000")
-        self.db.execute("PRAGMA synchronous=NORMAL")
-        self._sqlite_vec_loaded = self._try_load_sqlite_vec()
-        self._usearch_index = None
-        self._usearch_dirty = 0
-        _LIVE_INSTANCES.add(self)
-        self._active_vector_backend = self._resolve_vector_backend()
-        self._init_schema()
-        if self._active_vector_backend == "usearch":
-            self._ensure_usearch_index()
+        requested_model = embedding_model_id or os.environ.get("WSC_EMBEDDING_MODEL_ID")
+        self.db = open_wal(self.db_path)
+        try:
+            self._sqlite_vec_loaded = self._try_load_sqlite_vec()
+            self._vectors = PassageVectors(self.db, self.usearch_path, self._vec_dim, self._sqlite_vec_loaded)
+            self._active_vector_backend = self._resolve_vector_backend()
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._init_schema(requested_model)
+                self._vectors.install()
+            self._recover_vectors()
+        except BaseException:
+            self.db.close()
+            raise
 
     def _try_load_sqlite_vec(self) -> bool:
         try:
@@ -259,17 +238,18 @@ class MemoryStore:
             return "usearch"
         return "python-cosine"
 
-    def _init_schema(self) -> None:
+    def _init_schema(self, requested_model: str | None) -> None:
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS memory_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )"""
         )
-        self.db.execute(
-            "INSERT INTO memory_meta(key, value) VALUES ('embedding_model_id', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (self.embedding_model_id,),
-        )
+        stored = self.db.execute("SELECT value FROM memory_meta WHERE key='embedding_model_id'").fetchone()
+        if stored and requested_model and requested_model != stored[0]:
+            raise ValueError(f"Store uses embedding model {stored[0]!r}, requested {requested_model!r}")
+        self.embedding_model_id = requested_model or (stored[0] if stored else "hashed-cjk-128d-v2")
+        self.db.execute("INSERT OR IGNORE INTO memory_meta VALUES ('embedding_model_id', ?)", (self.embedding_model_id,))
         self.db.execute(
             "INSERT INTO memory_meta(key, value) VALUES ('vector_backend', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (self._active_vector_backend,),
@@ -317,6 +297,19 @@ class MemoryStore:
                 text, heading, url_norm, cjk_grams, content='passages', content_rowid='id'
             )"""
         )
+        # Older releases recreated the FTS table without indexing pre-existing passages.
+        fts_version = self.db.execute("SELECT value FROM memory_meta WHERE key='passages_fts_version'").fetchone()
+        if fts_version is None or "cjk_grams" not in ftscols:
+            self.db.create_function("wsc_cjk_bigrams", 1, _cjk_bigrams)
+            try:
+                self.db.execute(
+                    "UPDATE passages SET cjk_grams=wsc_cjk_bigrams(text) "
+                    "WHERE cjk_grams='' AND text GLOB '*[一-鿿]*'"
+                )
+            finally:
+                self.db.create_function("wsc_cjk_bigrams", 1, None)
+            self.db.execute("INSERT INTO passages_fts(passages_fts) VALUES ('rebuild')")
+            self.db.execute("INSERT OR REPLACE INTO memory_meta VALUES ('passages_fts_version', '1')")
         self.db.execute(
             """CREATE TRIGGER IF NOT EXISTS passages_ai AFTER INSERT ON passages BEGIN
                 INSERT INTO passages_fts(rowid, text, heading, url_norm, cjk_grams)
@@ -344,30 +337,38 @@ class MemoryStore:
                 f"CREATE VIRTUAL TABLE IF NOT EXISTS passage_vecs USING vec0(passage_id INTEGER PRIMARY KEY, embedding float[{self._vec_dim}])"
             )
 
-    def _ensure_usearch_index(self):
-        if self._usearch_index is not None:
-            return self._usearch_index
-        try:
-            from usearch.index import Index
+    def _recover_vectors(self) -> bool:
+        """Finish durable work left by a failed embedder or an interrupted writer."""
+        limit = self.db.execute("SELECT MAX(passage_id) FROM memory_vectors WHERE embedding IS NULL").fetchone()[0]
+        if limit is None:
+            return True
+        while True:
+            rows = self.db.execute(
+                """SELECT v.passage_id,v.pending_text,p.heading,p.text,d.title,d.domain FROM memory_vectors v
+                   JOIN passages p ON p.id=v.passage_id JOIN documents d ON d.url_norm=p.url_norm
+                   WHERE v.embedding IS NULL AND v.passage_id<=? ORDER BY v.passage_id LIMIT 64""", (limit,)
+            ).fetchall()
+            if not rows:
+                return not self._vectors.pending()
+            texts = [
+                context if context is not None else self._passage_context(title, domain, heading, body)
+                for _, context, heading, body, title, domain in rows
+            ]
+            try:
+                vecs = self._embed_batch(texts)
+                if len(vecs) != len(rows):
+                    raise ValueError("Embedding batch size does not match the pending passages")
+                self._vectors.complete((row[0], _pack_f32(vec)) for row, vec in zip(rows, vecs))
+            except (ValueError, OSError, RuntimeError, sqlite3.Error):
+                logging.getLogger(__name__).warning("Passage embeddings remain queued for retry", exc_info=True)
+                return False
 
-            idx = Index(ndim=self._vec_dim, metric="cos", dtype="f32")
-            if self.usearch_path.is_file():
-                idx.load(str(self.usearch_path))
-            self._usearch_index = idx
-            return idx
-        except Exception:
-            return None
+    @staticmethod
+    def _passage_context(title, domain, heading, text):
+        from wsc.registry import get_registry
 
-    def _save_usearch_index(self) -> None:
-        if self._usearch_index is None:
-            return
-        try:
-            tmp = self.usearch_path.with_suffix(".usearch.tmp")
-            self._usearch_index.save(str(tmp))
-            tmp.replace(self.usearch_path)
-        except Exception:
-            with contextlib.suppress(OSError, RuntimeError):
-                self._usearch_index.save(str(self.usearch_path))
+        mrl = get_registry().get_capsule_module("mrl_memory_graph")
+        return mrl.build_ast_contextual_text(title=title or "", domain=domain, heading=heading, chunk_text=text) if mrl else text
 
     def _embed_batch(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
         if not texts:
@@ -397,45 +398,10 @@ class MemoryStore:
     def _embed_text(self, text: str, *, is_query: bool = False) -> list[float]:
         return self._embed_batch([text], is_query=is_query)[0]
 
-    def _upsert_vectors(self, old_ids: list[int], new_items: list[tuple[int, list[float]]]) -> bool:
-        if self._active_vector_backend == "sqlite-vec" and self._sqlite_vec_loaded:
-            try:
-                for oid in old_ids:
-                    self.db.execute("DELETE FROM passage_vecs WHERE passage_id = ?", (int(oid),))
-                for pid, vec in new_items:
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO passage_vecs(passage_id, embedding) VALUES (?, ?)",
-                        (int(pid), _pack_f32(vec)),
-                    )
-                return True
-            except Exception:
-                return False
-
-        if self._active_vector_backend == "usearch":
-            idx = self._ensure_usearch_index()
-            if idx is None:
-                return False
-            try:
-                import numpy as np
-
-                for oid in old_ids:
-                    with contextlib.suppress(KeyError, ValueError, RuntimeError):
-                        idx.remove(int(oid))
-                for pid, vec in new_items:
-                    idx.add(int(pid), np.asarray(vec, dtype=np.float32))
-                self._usearch_dirty += len(new_items)
-                # Dirty-watermark checkpointing avoids O(N^2) full HNSW disk rewrite on every single page!
-                if self._usearch_dirty >= 2000 or not self.usearch_path.is_file():
-                    self._save_usearch_index()
-                    self._usearch_dirty = 0
-                return True
-            except Exception:
-                return False
-        return False
-
     def _search_vectors(self, qvec: list[float], *, k: int, min_ts: float, domain: str | None = None) -> list[dict[str, Any]]:
         matches: list[tuple[int, float]] = []
         if self._active_vector_backend == "sqlite-vec" and self._sqlite_vec_loaded:
+            self._vectors.refresh_mirror()
             try:
                 rows = self.db.execute(
                     "SELECT passage_id, distance FROM passage_vecs WHERE embedding MATCH ? AND k = ? ORDER BY distance",
@@ -445,7 +411,7 @@ class MemoryStore:
             except Exception:
                 matches = []
         elif self._active_vector_backend == "usearch":
-            idx = self._ensure_usearch_index()
+            idx = self._vectors.current_index()
             if idx is not None and len(idx) > 0:
                 try:
                     import numpy as np
@@ -492,117 +458,108 @@ class MemoryStore:
 
     def ingest_page(self, page: Page, *, now: float | None = None) -> dict[str, Any]:
         """Ingest a clean public `Page`, skipping unchanged SHA-256 / near-identical SimHash updates."""
+        if not page.content_signals.allow_persistent_storage:
+            return {"ingested": False, "reason": "retention_disallowed"}
         body = (page.markdown or page.text or "").strip()
         if not page.ok() or len(body) < 20:
             return {"ingested": False, "reason": "empty_or_failed"}
         norm = normalize_url(page.url) or page.url
-        dom = domain_of(norm)
         digest = hashlib.sha256(body.encode("utf-8", "ignore")).hexdigest()
-        sh64 = simhash64(body)
         cur_now = float(time.time() if now is None else now)
 
         with self._lock:
-            prev = self.db.execute(
-                "SELECT sha256, simhash64 FROM documents WHERE url_norm = ?",
-                (norm,),
-            ).fetchone()
-            if prev and (prev[0] == digest or simhash_distance(str(prev[1] or ""), sh64) <= 1):
-                self.db.execute(
-                    "UPDATE documents SET updated_at = ? WHERE url_norm = ?",
-                    (cur_now, norm),
-                )
-                return {"ingested": False, "dedup_unchanged": True, "url_norm": norm, "sha256": digest}
+            same_page = {"ingested": False, "dedup_unchanged": True, "url_norm": norm, "sha256": digest}
+            # One conditional write both checks the digest and refreshes the exact version seen.
+            if self.db.execute(
+                "UPDATE documents SET updated_at = ? WHERE url_norm = ? AND sha256 = ?",
+                (cur_now, norm, digest),
+            ).rowcount:
+                self._recover_vectors()
+                return same_page
 
-            passages = _chunk_markdown_passages(body)
-            old_ids = [int(r[0]) for r in self.db.execute("SELECT id FROM passages WHERE url_norm = ?", (norm,)).fetchall()]
-            new_vec_items: list[tuple[int, list[float]]] = []
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                self.db.execute(
-                    """INSERT INTO documents(
-                        url_norm, url, domain, title, sha256, simhash64,
-                        etag, last_modified, source_engine, fetched_at, updated_at, char_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(url_norm) DO UPDATE SET
-                        title=excluded.title,
-                        sha256=excluded.sha256,
-                        simhash64=excluded.simhash64,
-                        etag=excluded.etag,
-                        last_modified=excluded.last_modified,
-                        source_engine=excluded.source_engine,
-                        fetched_at=excluded.fetched_at,
-                        updated_at=excluded.updated_at,
-                        char_count=excluded.char_count""",
-                    (
-                        norm,
-                        page.url,
-                        dom,
-                        str(page.title or "")[:300],
-                        digest,
-                        sh64,
-                        str(page.meta.get("etag") or "")[:256],
-                        str(page.meta.get("last_modified") or "")[:256],
-                        str(page.engine or "")[:40],
-                        cur_now,
-                        cur_now,
-                        len(body),
-                    ),
-                )
-                mrl_mod = None
-                with contextlib.suppress(Exception):
-                    from wsc.registry import get_registry
+            sh64 = simhash64(body)
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                prev = self.db.execute(
+                    "SELECT sha256, simhash64 FROM documents WHERE url_norm = ?", (norm,)
+                ).fetchone()
+                if prev and (prev[0] == digest or simhash_distance(prev[1] or "", sh64) <= 1):
+                    self.db.execute("UPDATE documents SET updated_at = ? WHERE url_norm = ?", (cur_now, norm))
+                    count = None
 
-                    mrl_mod = get_registry().get_capsule_module("mrl_memory_graph")
+                else:
+                    count = self._replace_page(page, norm, body, digest, sh64, cur_now)
 
-                self.db.execute("DELETE FROM passages WHERE url_norm = ?", (norm,))
-                inserted_pids: list[int] = []
-                ctx_texts: list[str] = []
-                for idx, psg in enumerate(passages):
-                    psg_sha = hashlib.sha256(psg["text"].encode("utf-8", "ignore")).hexdigest()[:16]
-                    ctx_body = (
-                        mrl_mod.build_ast_contextual_text(
-                            title=page.title or "",
-                            domain=dom,
-                            heading=psg["heading"],
-                            chunk_text=psg["text"],
-                        )
-                        if mrl_mod
-                        else psg["text"]
-                    )
-                    cjk_str = _cjk_bigrams(ctx_body)
-                    cur = self.db.execute(
-                        """INSERT INTO passages(url_norm, chunk_idx, heading, char_start, char_end, text, cjk_grams, sha256)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            norm,
-                            idx,
-                            psg["heading"],
-                            int(psg["char_start"]),
-                            int(psg["char_end"]),
-                            psg["text"],
-                            cjk_str,
-                            psg_sha,
-                        ),
-                    )
-                    inserted_pids.append(int(cur.lastrowid))
-                    ctx_texts.append(ctx_body)
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
-
-            batch_vecs = self._embed_batch(ctx_texts, is_query=False)
-            new_vec_items = list(zip(inserted_pids, batch_vecs))
-            vec_ok = self._upsert_vectors(old_ids, new_vec_items)
+            vec_ok = self._recover_vectors() and self._active_vector_backend != "python-cosine"
+            if count is None:
+                return same_page
 
         return {
             "ingested": True,
             "url_norm": norm,
-            "passages": len(passages),
+            "passages": count,
             "sha256": digest,
             "vector_backend": self._active_vector_backend,
             "vector_ready": vec_ok,
         }
+
+    def _replace_page(self, page: Page, norm: str, body: str, digest: str, sh64: str, cur_now: float) -> int:
+        """Write document, FTS passages and embedding jobs within the caller's transaction."""
+        dom = domain_of(norm)
+        passages = _chunk_markdown_passages(body)
+        self.db.execute(
+            """INSERT INTO documents(
+                url_norm, url, domain, title, sha256, simhash64,
+                etag, last_modified, source_engine, fetched_at, updated_at, char_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(url_norm) DO UPDATE SET
+                title=excluded.title,
+                sha256=excluded.sha256,
+                simhash64=excluded.simhash64,
+                etag=excluded.etag,
+                last_modified=excluded.last_modified,
+                source_engine=excluded.source_engine,
+                fetched_at=excluded.fetched_at,
+                updated_at=excluded.updated_at,
+                char_count=excluded.char_count""",
+            (
+                norm,
+                page.url,
+                dom,
+                str(page.title or "")[:300],
+                digest,
+                sh64,
+                str(page.meta.get("etag") or "")[:256],
+                str(page.meta.get("last_modified") or "")[:256],
+                str(page.engine or "")[:40],
+                cur_now,
+                cur_now,
+                len(body),
+            ),
+        )
+        self._vectors.replacing(norm)
+        self.db.execute("DELETE FROM passages WHERE url_norm = ?", (norm,))
+        for idx, psg in enumerate(passages):
+            psg_sha = hashlib.sha256(psg["text"].encode("utf-8", "ignore")).hexdigest()[:16]
+            ctx_body = self._passage_context(page.title, dom, psg["heading"], psg["text"])
+            cjk_str = _cjk_bigrams(ctx_body)
+            cur = self.db.execute(
+                """INSERT INTO passages(url_norm, chunk_idx, heading, char_start, char_end, text, cjk_grams, sha256)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    norm,
+                    idx,
+                    psg["heading"],
+                    int(psg["char_start"]),
+                    int(psg["char_end"]),
+                    psg["text"],
+                    cjk_str,
+                    psg_sha,
+                ),
+            )
+            self._vectors.queue(cur.lastrowid, ctx_body)
+
+        return len(passages)
 
     def record_claim(self, url_norm: str, claim_text: str, *, passage_id: int | None = None, status: str = "cited") -> None:
         with self._lock:
@@ -672,7 +629,9 @@ class MemoryStore:
 
         # 2. Vector pass via sqlite-vec / usearch (with asymmetric instruction prefix when Qwen3 active)
         qvec = self._embed_text(q, is_query=True)
-        vec_rows = self._search_vectors(qvec, k=max(20, top_k * 3), min_ts=min_ts, domain=domain)
+        with self._lock:
+            self._recover_vectors()
+            vec_rows = self._search_vectors(qvec, k=max(20, top_k * 3), min_ts=min_ts, domain=domain)
 
         # 3. Fuse FTS5 + Vector via Convex Combination
         fused = _convex_fuse_rows(fts_rows, vec_rows, alpha=0.60) if (fts_rows or vec_rows) else []
@@ -700,10 +659,7 @@ class MemoryStore:
             docs = self.db.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
             psgs = self.db.execute("SELECT COUNT(*) FROM passages").fetchone()[0]
             clms = self.db.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
-        vec_ready = (
-            (self._active_vector_backend == "sqlite-vec" and self._sqlite_vec_loaded)
-            or (self._active_vector_backend == "usearch" and self._ensure_usearch_index() is not None)
-        )
+            vec_ready = self._active_vector_backend != "python-cosine" and not self._vectors.pending()
         return {
             "root": str(self.root),
             "documents": int(docs),
@@ -717,11 +673,12 @@ class MemoryStore:
 
     def close(self) -> None:
         with self._lock:
-            if self._active_vector_backend == "usearch" and self._usearch_index is not None:
-                self._save_usearch_index()
-            with contextlib.suppress(sqlite3.Error, OSError):
+            try:
+                if self._active_vector_backend == "usearch" and self._vectors is not None:
+                    self._vectors.current_index(checkpoint=True)
+            finally:
                 self.db.close()
-            self._usearch_index = None
+                self._vectors = None
 
 
 def get_store(memory_dir: str | Path | None = None) -> MemoryStore | None:
@@ -755,11 +712,6 @@ def close_stores() -> None:
         for st in list(_STORES.values()):
             st.close()
         _STORES.clear()
-    for inst in list(_LIVE_INSTANCES):
-        with contextlib.suppress(Exception):
-            if getattr(inst, "_usearch_dirty", 0) > 0:
-                inst._save_usearch_index()
-                inst._usearch_dirty = 0
 
 
 atexit.register(close_stores)

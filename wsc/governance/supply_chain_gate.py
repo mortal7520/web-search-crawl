@@ -158,7 +158,7 @@ def run_supply_chain_audit(*, strict: bool = True, root: str | Path | None = Non
             info = BLOCKED_MODELS[norm_m]
             blocked.append({"kind": "model", "name": mid, "license": info["license"], "reason": info["reason"]})
 
-    missing_components: list[str] = []
+    missing_components: list[str] = [] if (repo / "provenance.json").is_file() else ["provenance.json"]
     loc_violations: list[dict[str, Any]] = []
     for comp in prov.get("core_components") or []:
         cpath = repo / str(comp.get("capsule_path") or "")
@@ -201,3 +201,15 @@ def export_cyclonedx_sbom(out_path: str | Path | None = None) -> dict[str, Any]:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(sbom, indent=2, ensure_ascii=False), encoding="utf-8")
     return sbom
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Audit installed project dependencies and capsule provenance")
+    parser.add_argument("--strict", action="store_true", help="Also require manifest files and capsule size limits")
+    parser.add_argument("--root", type=Path, help="Project directory containing provenance.json")
+    args = parser.parse_args()
+    report = run_supply_chain_audit(strict=args.strict, root=args.root)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    raise SystemExit(0 if report["ok"] else 1)

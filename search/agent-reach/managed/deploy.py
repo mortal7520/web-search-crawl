@@ -22,11 +22,17 @@ import sys
 import tempfile
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from email.parser import BytesParser
-from pathlib import Path, PurePosixPath
-from urllib.parse import unquote, urlsplit
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+if __package__:
+    from .wsc_filelock import file_lock
+else:
+    from wsc_filelock import file_lock
 
 SOURCE = Path(__file__).resolve().parent.parent
 DEFAULT_CENTER = SOURCE.parent.parent
@@ -47,6 +53,28 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def same_center(recorded, center):
+    if not isinstance(recorded, (str, Path)):
+        return False
+    recorded, center = Path(recorded), Path(center).absolute()
+    if recorded == center:
+        return True
+    if not recorded.is_absolute() or recorded.anchor.casefold() != center.anchor.casefold() or '..' in recorded.parts:
+        return False
+    try:
+        return recorded.samefile(center)
+    except (OSError, ValueError):
+        return False
+
+
+def center_relative_artifact(path, center):
+    # Wheel and backup names each have three managed components below the center.
+    # Compare only the root by identity. safe_path checks every managed component.
+    if len(path.parents) < 3 or not same_center(path.parents[2], center):
+        raise DeployError('Artifact must belong to selected center')
+    return PurePosixPath(*path.parts[-3:]).as_posix()
+
+
 def read(path):
     path = Path(path)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE:
@@ -59,13 +87,18 @@ def safe_path(center, relative):
     if not isinstance(relative, str):
         raise DeployError('Invalid metadata path')
     parts = PurePosixPath(relative)
-    if parts.is_absolute() or not parts.parts or any(p in ('', '.', '..') for p in relative.split('/')) or '\\' in relative:
+    if parts.is_absolute() or PureWindowsPath(relative).drive or not parts.parts or any(p in ('', '.', '..') for p in relative.split('/')) or '\\' in relative:
         raise DeployError('Unsafe metadata path')
     target = Path(center).joinpath(*parts.parts)
     current = Path(center)
     for part in parts.parts:
         current = current / part
-        if current.is_symlink():
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(metadata.st_mode)
+                or getattr(metadata, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise DeployError('Symlink target refused')
     return target
 
@@ -137,21 +170,22 @@ def native_files(source=SOURCE):
     return files
 
 
+_WHEEL_PIN = re.compile(
+    r'^agent-reach[^\S\r\n]*@[^\S\r\n]*(file://[^\s]+)[^\S\r\n]*\\\r?\n'
+    r'[ \t]*--hash=sha256:([0-9a-f]{64})(?=\r?$)', re.M)
+
+
 def locked_wheel(center):
     text = read(safe_path(center, LOCK)).decode('utf-8')
-    matches = list(re.finditer(
-        r'^agent-reach\s*@\s*(file://[^\s]+)\s*\\\n\s*--hash=sha256:([0-9a-f]{64})(?:\n|$)', text, re.M))
+    matches = list(_WHEEL_PIN.finditer(text))
     if len(matches) != 1:
         raise DeployError('Expected one hashed local Agent Reach wheel in requirements.lock')
     match = matches[0]
     url = urlsplit(match.group(1))
-    wheel = Path(unquote(url.path))
+    wheel = Path(url2pathname(url.path))
     if url.netloc or url.query or url.fragment:
         raise DeployError('Invalid local wheel URI')
-    try:
-        relative = wheel.relative_to(Path(center)).as_posix()
-    except ValueError:
-        raise DeployError('Locked wheel must belong to selected center') from None
+    relative = center_relative_artifact(wheel, center)
     if not allowed(relative) or not relative.startswith('web-tools/dist/'):
         raise DeployError('Locked wheel has unexpected path')
     wheel = safe_path(center, relative)
@@ -161,9 +195,12 @@ def locked_wheel(center):
 
 
 def update_lock(text, wheel, payload):
-    pattern = r'^agent-reach\s*@\s*file://[^\s]+\s*\\\n\s*--hash=sha256:[0-9a-f]{64}(?:\n|$)'
-    replacement = 'agent-reach @ ' + Path(wheel).as_uri() + ' \\\n    --hash=sha256:' + sha(payload) + '\n'
-    updated, count = re.subn(pattern, lambda _: replacement, text, flags=re.M)
+    def replacement(match):
+        start = match.start()
+        return (text[start:match.start(1)] + Path(wheel).as_uri()
+                + text[match.end(1):match.start(2)] + sha(payload))
+
+    updated, count = _WHEEL_PIN.subn(replacement, text)
     if count != 1:
         raise DeployError('Expected exactly one local wheel lock entry')
     return updated.encode('utf-8')
@@ -210,7 +247,10 @@ def patch_wheel(seed, source=SOURCE):
         raise DeployError('Native patch requires a pure Python wheel')
     entries.update(files)
     for name in files:
-        mode = 0o100755 if (Path(source) / name).stat().st_mode & 0o111 else 0o100644
+        executable = (Path(source) / name).stat().st_mode & 0o111
+        if os.name == 'nt':
+            executable = (modes.get(name, 0) >> 16) & 0o111 or name.endswith('.sh') and files[name].startswith(b'#!')
+        mode = 0o100755 if executable else 0o100644
         modes[name] = mode << 16
     record_path = metadata_path.replace('/METADATA', '/RECORD')
     record = io.StringIO(newline='')
@@ -264,7 +304,7 @@ def plan(center, source=SOURCE, native=False):
     center = Path(center).resolve()
     desired = managed_files(source)
     old = previous_manifest(center)
-    if old and (old.get('version') != 1 or old.get('center') != str(center)):
+    if old and (old.get('version') != 1 or not same_center(old.get('center'), center)):
         raise DeployError('Invalid prior deployment manifest')
     for relative in old.get('files', {}):
         if not allowed(relative):
@@ -317,6 +357,8 @@ def install(center, wheel, runner=subprocess.run):
     """Use existing uv; no index, resolver, upstream installer, or new deps."""
     uv = shutil.which('uv')
     python = Path(center) / 'web-tools/python/bin/python'
+    if not python.is_file():
+        python = Path(center) / 'web-tools/python/Scripts/python.exe'
     if not uv or not python.is_file():
         raise DeployError('Existing uv and shared Python runtime are required')
     command = [uv, 'pip', 'install', '--python', str(python), '--no-deps', '--no-index',
@@ -331,13 +373,11 @@ def install(center, wheel, runner=subprocess.run):
 
 @contextmanager
 def deployment_lock(center):
-    import fcntl
     lock_path = safe_path(center, 'state/agent-reach-deploy.lock')
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open('a') as lock:
+    with ExitStack() as scope:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            scope.enter_context(file_lock(lock_path, timeout=0, reentrant=False))
+        except TimeoutError:
             raise DeployError('Another managed deployment is active') from None
         yield
 
@@ -401,7 +441,7 @@ def apply(center, source=SOURCE, native=True, installer=install):
                 installer(center, seed)
         except Exception as error:
             try:
-                _rollback(center, backup, installer=installer, force=True)
+                _rollback(center, backup, installer=installer)
             except Exception as restore_error:
                 raise DeployError(f'Deployment failed; recovery required from {backup}; {type(restore_error).__name__}') from error
             raise DeployError('Deployment failed; previous files and native wheel restored') from error
@@ -417,17 +457,14 @@ def rollback(center, backup, *, execute=True, installer=install):
         return _rollback(center, backup, installer=installer)
 
 
-def _rollback(center, backup, *, execute=True, installer=install, force=False):
+def _rollback(center, backup, *, execute=True, installer=install):
     center, backup = Path(center).resolve(), Path(backup).absolute()
-    try:
-        backup_relative = backup.relative_to(center).as_posix()
-    except ValueError:
-        raise DeployError('Backup is outside selected center') from None
+    backup_relative = center_relative_artifact(backup, center)
     if not backup_relative.startswith(BACKUPS + '/') or len(PurePosixPath(backup_relative).parts) != 3:
         raise DeployError('Unexpected backup directory')
     backup = safe_path(center, backup_relative)
     meta = json.loads(read(safe_path(backup, 'metadata.json')))
-    if meta.get('version') != 1 or meta.get('center') != str(center):
+    if meta.get('version') != 1 or not same_center(meta.get('center'), center):
         raise DeployError('Invalid backup metadata center/version')
     entries = meta.get('files')
     if not isinstance(entries, list) or not entries:
@@ -448,7 +485,8 @@ def _rollback(center, backup, *, execute=True, installer=install, force=False):
         if (sha(data) if data is not None else None) != entry.get('sha256'):
             raise DeployError('Backup content hash mismatch')
         current = sha(read(path)) if path.exists() else None
-        if not force and current != entry.get('after_sha256'):
+        # An interrupted apply or rollback can leave either recorded version at each path.
+        if current not in (entry.get('after_sha256'), entry.get('sha256')):
             raise DeployError('Installed target changed after deployment; rollback stopped')
         validated.append((entry, path, data))
     native = meta.get('native')

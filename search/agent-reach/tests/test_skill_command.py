@@ -162,12 +162,8 @@ class TestSkillCommand(unittest.TestCase):
             with patch(
                 "agent_reach.cli.os.path.expanduser",
                 side_effect=lambda p: p.replace("~", tmpdir),
-            ), patch.dict(os.environ, {}, clear=False):
-                # Remove OPENCLAW_HOME to avoid interference
-                env = os.environ.copy()
-                env.pop("OPENCLAW_HOME", None)
-                with patch.dict(os.environ, env, clear=True):
-                    _install_skill()
+            ), patch.object(os, "environ", {}):
+                _install_skill()
 
             # Check at least one known skill dir pattern
             for dirpath, _, filenames in os.walk(tmpdir):
@@ -193,11 +189,8 @@ class TestSkillCommand(unittest.TestCase):
             with patch(
                 "agent_reach.cli.os.path.expanduser",
                 side_effect=lambda p: p.replace("~", tmpdir),
-            ), patch.dict(os.environ, {}, clear=False):
-                env = os.environ.copy()
-                env.pop("OPENCLAW_HOME", None)
-                with patch.dict(os.environ, env, clear=True):
-                    _uninstall_skill()
+            ), patch.object(os, "environ", {}):
+                _uninstall_skill()
 
             self.assertFalse(os.path.exists(skill_path))
 
@@ -211,11 +204,8 @@ class TestSkillCommand(unittest.TestCase):
             with patch(
                 "agent_reach.cli.os.path.expanduser",
                 side_effect=lambda p: p.replace("~", tmpdir),
-            ), patch.dict(os.environ, {}, clear=False):
-                env = os.environ.copy()
-                env.pop("OPENCLAW_HOME", None)
-                with patch.dict(os.environ, env, clear=True):
-                    _install_skill()
+            ), patch.object(os, "environ", {}):
+                _install_skill()
 
             target = os.path.join(skill_parent, "agent-reach", "SKILL.md")
             self.assertTrue(os.path.exists(target))
@@ -232,12 +222,8 @@ class TestSkillCommand(unittest.TestCase):
             with patch(
                 "agent_reach.cli.os.path.expanduser",
                 side_effect=lambda p: p.replace("~", tmpdir),
-            ):
-                env = os.environ.copy()
-                env.pop("OPENCLAW_HOME", None)
-                env["LANG"] = "en_US.UTF-8"
-                with patch.dict(os.environ, env, clear=True):
-                    _install_skill()
+            ), patch.object(os, "environ", {"LANG": "en_US.UTF-8"}):
+                _install_skill()
 
             target = os.path.join(skill_parent, "agent-reach", "SKILL.md")
             self.assertTrue(os.path.exists(target))

@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -31,7 +32,7 @@ class Isolated(unittest.TestCase):
         self.addCleanup(self.state_patch.stop)
         self.addCleanup(self.directory.cleanup)
 
-    def fake_validate(self, url):
+    def fake_validate(self, url, *, allow_configured_host=False, expected_origin=None):
         return p.public_url(url), ADDRESS
 
     def capture_main(self, args):
@@ -526,8 +527,8 @@ class SearchTests(Isolated):
     def test_web_prefix_limit_boundary_still_requests_100_records(self):
         schema = {'tools': [{'name': 'web_search_exa', 'inputSchema': {'properties': {'query': {}, 'numResults': {'maximum': 100}}, 'required': ['query']}}]}
         with patch.object(p.shutil, 'which', return_value='/local/mcporter'), patch.object(p, 'run_command', side_effect=[(0, json.dumps(schema), ''), (0, json.dumps({'results': []}), '')]) as run:
-            result = p.search('web', 'fixture', limit=50, page=2)
-        self.assertEqual(result['source']['requested_records'], 100)
+            _, source = p.web_search('fixture', site=None, after=None, before=None, language=None, limit=50, page=2, official=False)
+        self.assertEqual(source['requested_records'], 100)
         args = json.loads(run.call_args.args[0][run.call_args.args[0].index('--args') + 1])
         self.assertEqual(args['numResults'], 100)
 
@@ -536,10 +537,10 @@ class SearchTests(Isolated):
         payload = {'isError':True,'content':[{'type':'text','text':'429 quota exceeded URL: https://example.com'}]}
         with patch.object(p.shutil, 'which', return_value='/local/mcporter'), patch.object(p, 'run_command', side_effect=[(0,json.dumps(schema),''), (0,json.dumps(payload),'')]) as run:
             with self.assertRaises(p.Failure) as error:
-                p.search('web','fixture query')
+                p.web_search('fixture query', site=None, after=None, before=None, language=None, limit=5, page=1, official=False)
             self.assertEqual(error.exception.state,'rate_limited')
             with self.assertRaises(p.Failure) as error:
-                p.search('web','second query')
+                p.web_search('second query', site=None, after=None, before=None, language=None, limit=5, page=1, official=False)
             self.assertEqual(error.exception.state,'cooldown')
             self.assertEqual(run.call_count,2)
         for bad in ({'error':'failed','results':[{'title':'Fake','url':PUBLIC}]}, {'structuredContent':{'error':'denied','results':[]}}, {'content':[{'type':'text','text':'Error: failed URL: https://example.com'}]}):
@@ -565,7 +566,8 @@ class StateAndBatchTests(Isolated):
             store.put(store.cache_key(str(index),'direct','auto'), {'state':'fetched_unverified','text':'fixture'}, 60)
         self.assertEqual(store.stats()['cache']['entries'], MAX_CACHE_FILES)
         files = list((Path(self.directory.name) / 'cache').iterdir())
-        self.assertTrue(all(x.stat().st_mode & 0o777 == 0o600 for x in files))
+        if os.name == 'posix':
+            self.assertTrue(all(x.stat().st_mode & 0o777 == 0o600 for x in files))
         key = store.cache_key('32','direct','auto')
         self.assertIsNotNone(store.get(key,60))
         clock[0] += 61

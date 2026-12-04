@@ -7,69 +7,17 @@ import json
 import os
 from pathlib import Path
 import tempfile
-import threading
 import time
-from typing import Any, Iterator
+from typing import Any
 
-_THREAD_LOCKS: dict[str, threading.RLock] = {}
-_REGISTRY_LOCK = threading.Lock()
-
-
-def _thread_lock_for(path: Path) -> threading.RLock:
-    key = str(path.resolve())
-    with _REGISTRY_LOCK:
-        lk = _THREAD_LOCKS.get(key)
-        if lk is None:
-            lk = threading.RLock()
-            _THREAD_LOCKS[key] = lk
-        return lk
-
-
-@contextlib.contextmanager
-def file_lock(lock_path: str | Path, *, timeout: float = 15.0) -> Iterator[None]:
-    """Cross-process + intra-process advisory lock using msvcrt on Windows, fcntl on POSIX."""
-    p = Path(lock_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tlock = _thread_lock_for(p)
-    with tlock:
-        if os.name == "nt":
-            import msvcrt
-
-            with open(p, "a+b") as handle:
-                handle.seek(0, os.SEEK_END)
-                if handle.tell() == 0:
-                    handle.write(b"\0")
-                    handle.flush()
-                handle.seek(0)
-                deadline = time.monotonic() + max(0.5, timeout)
-                locked = False
-                while True:
-                    try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                        locked = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError(f"Timed out acquiring lock {p}")
-                        time.sleep(0.015)
-                try:
-                    yield
-                finally:
-                    if locked:
-                        with contextlib.suppress(OSError):
-                            handle.seek(0)
-                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            with open(p, "a+", encoding="utf-8") as handle:
-                with contextlib.suppress(OSError):
-                    os.chmod(handle.name, 0o600)
-                fcntl.flock(handle, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle, fcntl.LOCK_UN)
+try:
+    from wsc_filelock import file_lock
+except ModuleNotFoundError as exc:
+    if exc.name != "wsc_filelock":
+        raise
+    # In an uninstalled checkout the shared package lives alongside the standalone deploy CLI.
+    from importlib import import_module
+    file_lock = import_module("search.agent-reach.managed.wsc_filelock").file_lock
 
 
 def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8") -> Path:

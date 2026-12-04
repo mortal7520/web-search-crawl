@@ -109,6 +109,7 @@ def test_identity_coherence_and_edge_markdown_signals():
     sig_imm = parse_content_signals({"Content-Signal": "search=yes, ai-input=yes, use=immediate"})
     assert sig_imm.retention_mode == "immediate"
     assert sig_imm.allow_persistent_storage is False
+    assert parse_content_signals({"Content-Signal": "use=immediate, use=full"}).retention_mode == "immediate"
 
     sig_deny = parse_content_signals({"Content-Usage": "ai-use=n, train-ai=n"})
     assert sig_deny.ai_input_allowed is False
@@ -495,3 +496,41 @@ def test_mcp_ssrf_private_blocked_doc_sandbox_and_spdx_boolean(tmp_path: Path):
         assert doc_res["isError"] is True and "blocked" in doc_res["content"][0]["text"]
     finally:
         daemon.stop()
+
+
+def test_write_behind_flush_wakes_partial_batch_and_tracks_inline_work(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from wsc.bus import AsyncWriteBehindBus
+
+    # A long batch window makes this deterministic even on slower CI machines.
+    bus = AsyncWriteBehindBus(batch_size=5, flush_interval_sec=60)
+    entered, release = Event(), Event()
+    processed = []
+
+    def persist(item):
+        if item == "inline":
+            entered.set()
+            assert release.wait(timeout=5)
+        if item == "failed":
+            raise OSError("fixture")
+        processed.append(item)
+
+    monkeypatch.setattr(bus, "_process_event", persist)
+    try:
+        bus.publish("failed", sync_override=False)
+        bus.publish("first", sync_override=False)
+        assert bus.flush(timeout=2)
+        assert processed == ["first"]
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(bus.publish, "inline", sync_override=True)
+            try:
+                assert entered.wait(timeout=2)
+                assert not bus.flush(timeout=0.02)
+            finally:
+                release.set()
+            pending.result(timeout=2)
+        assert bus.stats() == {"pending": 0, "processed": 3, "failed": 1}
+    finally:
+        release.set()
+        bus.shutdown()

@@ -127,7 +127,9 @@ def _check_files(directory):
     total, count = 0, 0
     for path in Path(directory).iterdir():
         try:
-            if path.is_symlink() or not path.is_file():
+            if path.is_symlink():
+                raise MediaError("content_error", "Unexpected symbolic link in extractor output")
+            if not path.is_file():
                 continue
             size = path.stat().st_size
         except FileNotFoundError:

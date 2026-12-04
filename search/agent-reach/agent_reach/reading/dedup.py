@@ -43,7 +43,14 @@ def canonical_url_key(url: str) -> str:
             if not k.lower().startswith("utm_") and k.lower() not in _STRIP_PARAMS
         ]
         path = p.path.rstrip("/") or "/"
-        scheme = "https" if p.scheme.lower() in {"http", "https"} else p.scheme.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        scheme = p.scheme.lower()
+        port = p.port
+        if port is not None and port != {"http": 80, "https": 443}.get(scheme):
+            host = f"{host}:{port}"
+        elif scheme == "http":
+            scheme = "https"
         return urlunsplit((scheme, host, path, urlencode(sorted(q)), ""))
     except Exception:
         return raw
@@ -146,49 +153,47 @@ def _item_text(item: dict[str, Any]) -> str:
     return f"{title}\n{snip}".strip()
 
 
-def _best_representative(cluster: list[tuple[int, dict[str, Any]]]) -> tuple[int, dict[str, Any]]:
-    """Keep earliest-ranked highest-authority item per near-duplicate cluster."""
-    def _rank_key(pair: tuple[int, dict[str, Any]]):
-        idx, item = pair
-        auth = domain_authority_score(str(item.get("url") or ""))
-        txt_len = min(400, len(_item_text(item)))
-        return (-round(auth, 2), idx, -txt_len)
-
-    return min(cluster, key=_rank_key)
+def _result_url(item: dict[str, Any]) -> str:
+    return str(item.get("url") or item.get("html_url") or "").strip()
 
 
-def deduplicate_results(
-    items: list[dict[str, Any]],
-    *,
-    jaccard_threshold: float = 0.78,
-    simhash_hamming_max: int = 4,
-) -> list[dict[str, Any]]:
-    """Cluster exact URL duplicates and near-duplicate mirrors using MinHashLSH + SimHash."""
-    if not items:
-        return []
+def _merge_cluster(cluster: list[tuple[int, dict[str, Any]]]) -> tuple[int, dict[str, Any]]:
+    if len(cluster) == 1:
+        return cluster[0]
+    idx, rep = min(cluster, key=lambda pair: (-domain_authority_score(_result_url(pair[1])), pair[0]))
+    rep_url = _result_url(rep)
+    count = len(cluster) - 1
+    urls = dict.fromkeys(rep.get("merged_urls") or ())
+    for _, item in cluster:
+        count += int(item.get("duplicate_count") or 0)
+        urls.setdefault(_result_url(item))
+        urls.update(dict.fromkeys(item.get("merged_urls") or ()))
+    urls.pop(rep_url, None)
+    urls.pop("", None)
+    return idx, {**rep, "duplicate_count": count, "merged_urls": list(urls)[:10]}
 
-    # Stage 1: Exact canonical URL / DOI dedup
-    url_clusters: dict[str, list[tuple[int, dict[str, Any]]]] = {}
-    first_order: list[str] = []
-    for idx, raw in enumerate(items):
-        if not isinstance(raw, dict):
+
+def _exact_clusters(items: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+    groups: dict[tuple[str, str | int], list[tuple[int, dict[str, Any]]]] = {}
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
             continue
-        url = str(raw.get("url") or raw.get("html_url") or "").strip()
-        doi = str(raw.get("DOI") or "").strip().lower()
-        key = f"doi:{doi}" if doi else canonical_url_key(url) or f"row:{idx}"
-        if key not in url_clusters:
-            url_clusters[key] = []
-            first_order.append(key)
-        url_clusters[key].append((idx, dict(raw)))
+        doi = str(item.get("DOI") or item.get("doi") or "").strip().lower()
+        if doi:
+            key = ("doi", doi)
+        elif url := canonical_url_key(_result_url(item)):
+            key = ("url", url)
+        else:
+            key = ("row", idx)
+        groups.setdefault(key, []).append((idx, dict(item)))
+    return [_merge_cluster(cluster) for cluster in groups.values()]
 
-    stage1: list[tuple[int, dict[str, Any]]] = []
-    for key in first_order:
-        cluster = url_clusters[key]
-        rep_idx, rep = _best_representative(cluster)
-        if len(cluster) > 1:
-            rep["duplicate_count"] = len(cluster) - 1
-            rep["merged_urls"] = [str(c[1].get("url") or "") for c in cluster if c[1].get("url") != rep.get("url")]
-        stage1.append((rep_idx, rep))
+
+def _merge_mirrors(
+    stage1: list[tuple[int, dict[str, Any]]], jaccard_threshold: float, simhash_hamming_max: int
+) -> list[dict[str, Any]]:
+    if len(stage1) < 2:
+        return [item for _, item in stage1]
 
     # Stage 2: Near-duplicate text clustering (Rust rensa MinHashLSH -> datasketch MinHashLSH -> SimHash)
     rensa_cls = None
@@ -228,11 +233,10 @@ def deduplicate_results(
         if ra != rb:
             parent[rb] = ra
 
-    sh_list: list[int] = []
     texts = [_item_text(it) for _, it in stage1]
     for idx, txt in enumerate(texts):
-        sh = simhash64(txt)
-        sh_list.append(sh)
+        if rensa_cls is None and not use_lsh:
+            break
         toks = _shingle_tokens(txt, k=3)
         if rensa_cls is not None and rensa_lsh is not None and len(toks) >= 4:
             mh = rensa_cls(num_perm=64, seed=42)
@@ -251,42 +255,26 @@ def deduplicate_results(
             lsh.insert(str(idx), mh)
 
     # Pure-Python SimHash verification / fallback pass (bounded to O(n^2) on small n <= 200)
-    for i in range(n):
-        if len(texts[i]) < 24:
-            continue
-        for j in range(i + 1, min(n, 200)):
-            if len(texts[j]) < 24:
-                continue
-            if _find(i) == _find(j):
-                continue
-            if hamming_distance(sh_list[i], sh_list[j]) <= simhash_hamming_max:
+    candidates = [(i, simhash64(txt)) for i, txt in enumerate(texts[:200]) if len(txt) >= 24]
+    for pos, (i, left) in enumerate(candidates):
+        for j, right in candidates[pos + 1:]:
+            if hamming_distance(left, right) <= simhash_hamming_max:
                 _union(i, j)
 
     grouped: dict[int, list[tuple[int, dict[str, Any]]]] = {}
-    group_order: list[int] = []
     for i, pair in enumerate(stage1):
-        root = _find(i)
-        if root not in grouped:
-            grouped[root] = []
-            group_order.append(root)
-        grouped[root].append(pair)
+        grouped.setdefault(_find(i), []).append(pair)
+    return [_merge_cluster(cluster)[1] for cluster in grouped.values()]
 
-    out: list[dict[str, Any]] = []
-    for root in group_order:
-        cluster = grouped[root]
-        _rep_idx, rep = _best_representative(cluster)
-        extra_dups = int(rep.get("duplicate_count") or 0) + (len(cluster) - 1)
-        if extra_dups > 0:
-            rep["duplicate_count"] = extra_dups
-            merged = list(rep.get("merged_urls") or [])
-            for _, citem in cluster:
-                cu = str(citem.get("url") or "")
-                if cu and cu != rep.get("url") and cu not in merged:
-                    merged.append(cu)
-            if merged:
-                rep["merged_urls"] = merged[:10]
-        out.append(rep)
-    return out
+
+def deduplicate_results(
+    items: list[dict[str, Any]],
+    *,
+    jaccard_threshold: float = 0.78,
+    simhash_hamming_max: int = 4,
+) -> list[dict[str, Any]]:
+    """Cluster exact URL duplicates and near-duplicate mirrors using MinHashLSH + SimHash."""
+    return _merge_mirrors(_exact_clusters(items or []), jaccard_threshold, simhash_hamming_max)
 
 
 def dedup_items(
@@ -297,22 +285,12 @@ def dedup_items(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run two-stage deduplication and return (deduped_items, summary_stats)."""
     before = len(items or [])
-    url_keys = {
-        canonical_url_key(str(it.get("url") or it.get("html_url") or ""))
-        for it in (items or [])
-        if isinstance(it, dict)
-    }
-    exact_collapsed = max(0, before - len(url_keys))
-    out = deduplicate_results(
-        items or [],
-        jaccard_threshold=near_threshold,
-        simhash_hamming_max=simhash_hamming_max,
-    )
-    total_collapsed = max(0, before - len(out))
-    near_collapsed = max(0, total_collapsed - exact_collapsed)
+    stage1 = _exact_clusters(items or [])
+    valid_rows = sum(isinstance(item, dict) for item in items or [])
+    out = _merge_mirrors(stage1, near_threshold, simhash_hamming_max)
     return out, {
         "before": before,
         "after": len(out),
-        "collapsed_exact": exact_collapsed,
-        "collapsed_near": near_collapsed,
+        "collapsed_exact": valid_rows - len(stage1),
+        "collapsed_near": len(stage1) - len(out),
     }

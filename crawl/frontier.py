@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
+import logging
+import os
 import random
 import re
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
+from core.locking import atomic_write_text
 from core.net_guard import NetGuardError
+from core.sqlite_util import open_wal
 from .cond_cache import simhash64, simhash_distance
 from .models import UA_DEFAULT, domain_of
 
@@ -126,40 +136,193 @@ def score_url(
     return round(score, 4)
 
 
+class PagePublicationError(RuntimeError):
+    """Local page files require recovery before publication can proceed."""
+
+
+@dataclass(frozen=True)
+class _LogTail:
+    offset: int
+    separator: bytes = b""
+    damaged: bytes = b""
+    anchor: bytes = b""
+
+
+_MAX_UNTERMINATED_RECORD = 1024 * 1024  # pages.jsonl contains page metadata, not the page body.
+
+
+def _regular_file(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Expected a regular file, not a link or reparse point: {path}")
+    return info
+
+
+def _inspect_jsonl_tail(path: Path, end: int | None = None) -> _LogTail:
+    """Only read the last record when the ordinary final newline is missing."""
+    try:
+        identity = _regular_file(path)
+        stream = path.open("rb")
+    except FileNotFoundError:
+        if end:
+            raise
+        return _LogTail(0)
+    with stream:
+        if not os.path.samestat(identity, os.fstat(stream.fileno())):
+            raise ValueError(f"JSONL file changed during inspection: {path}")
+        size = stream.seek(0, os.SEEK_END)
+        if end is None:
+            end = size
+        elif not 0 <= end <= size:
+            raise ValueError(f"Missing recorded JSONL offset {end} in {path}")
+        if not end:
+            return _LogTail(0)
+        stream.seek(end - 1)
+        if stream.read(1) == b"\n":
+            return _LogTail(end)
+
+        start = end
+        floor = max(0, end - _MAX_UNTERMINATED_RECORD - 1)
+        while start > floor:
+            count = min(start - floor, 8192)
+            start -= count
+            stream.seek(start)
+            sep = stream.read(count).rfind(b"\n")
+            if sep >= 0:
+                start += sep + 1
+                break
+        if end - start > _MAX_UNTERMINATED_RECORD:
+            raise PagePublicationError(f"Unterminated JSONL record exceeds 1 MiB; preserved in {path} (end byte {end})")
+        stream.seek(start)
+        record = stream.read(end - start)
+
+        def reject_constant(value: str):
+            raise ValueError(f"Invalid JSON constant {value}")
+
+        try:
+            json.loads(record.decode("utf-8"), parse_int=str, parse_float=str, parse_constant=reject_constant)
+        except ValueError:
+            anchor_len = min(start, 128)
+            stream.seek(start - anchor_len)
+            return _LogTail(start, damaged=record, anchor=stream.read(anchor_len))
+        except RecursionError as exc:
+            raise PagePublicationError(f"Cannot verify deeply nested JSON at byte {start} of {path}") from exc
+        return _LogTail(end, separator=b"\n")
+
+
+def _preserve_tail(path: Path, original: bytes) -> os.stat_result:
+    """Publish a complete binary copy without replacing an existing quarantine file."""
+    try:
+        _regular_file(path)
+    except FileNotFoundError:
+        fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".jsonl-tail-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(original)
+                output.flush()
+                os.fsync(output.fileno())
+            try:
+                if os.name == "nt":
+                    os.rename(temp, path)  # Windows rename refuses an existing destination.
+                else:
+                    os.link(temp, path)
+            except FileExistsError:
+                pass  # Verify the competing copy below.
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    backup = _regular_file(path)
+    with path.open("rb") as existing:
+        if not os.path.samestat(backup, os.fstat(existing.fileno())) or existing.read(len(original) + 1) != original:
+            raise ValueError(f"Conflicting quarantine file: {path}")
+    return backup
+
+
+def _recover_jsonl_tail(path: Path, offset: int, anchor: bytes, damaged: bytes, inflight: bytes) -> Path:
+    digest = hashlib.sha256(damaged).hexdigest()
+    quarantine = path.with_name(f"{path.name}.tail-{offset}-{digest}.bin")
+    expected = damaged + inflight
+    identity = _regular_file(path)
+    with path.open("r+b") as log:
+        def checked_size() -> int:
+            size = log.seek(0, os.SEEK_END)
+            if (size not in (offset, offset + len(expected)) or not os.path.samestat(identity, os.fstat(log.fileno()))
+                    or not os.path.samestat(identity, _regular_file(path))):
+                raise ValueError(f"Log changed before recovery at byte {offset}: {path}")
+            log.seek(offset - len(anchor))
+            if log.read(len(anchor)) != anchor or (size > offset and log.read(len(expected)) != expected):
+                raise ValueError(f"Log content changed before recovery at byte {offset}: {path}")
+            return size
+
+        if checked_size() == offset and not quarantine.exists():
+            raise ValueError(f"Missing quarantine for a truncated log: {quarantine}")
+        backup = _preserve_tail(quarantine, damaged)
+        if os.path.samestat(identity, backup) or not os.path.samestat(backup, _regular_file(quarantine)):
+            raise ValueError(f"Quarantine must remain a separate regular file: {quarantine}")
+        if checked_size() > offset:
+            log.truncate(offset)
+        log.flush()
+        os.fsync(log.fileno())
+    return quarantine
+
+
+def _append_jsonl_at(path: Path, offset: int, line: bytes) -> None:
+    """Complete a partially written line or acknowledge an already complete one."""
+    with path.open("a+b") as fh:
+        if fh.seek(0, os.SEEK_END) < offset:
+            raise ValueError("pages.jsonl ends before the recorded page offset")
+        fh.seek(offset)
+        existing = fh.read(len(line))
+        if not line.startswith(existing):
+            raise ValueError("pages.jsonl contains different bytes at the recorded page offset")
+        if len(existing) < len(line):
+            fh.write(line[len(existing):])
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+class LeaseLost(Exception):
+    """The URL was released or claimed again before this worker finished."""
+
+
 class Frontier:
     def __init__(self, path: Path, *, lease_sec: float = 300.0):
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self.db = sqlite3.connect(
-            str(path),
-            timeout=30.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=30000")
-        self.db.execute("PRAGMA synchronous=NORMAL")
+        self._legacy_owner = "legacy:" + uuid.uuid4().hex + ":"
+        self._legacy_pending: set[str] = set()
+        self._publishing = None
+        self._bandit_ready = False
+        self.db = open_wal(path, busy_timeout_ms=30000)
+        try:
+            with self._transaction():
+                self._init_schema()
+            self.reclaim_stale(lease_sec=lease_sec)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _init_schema(self) -> None:
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS urls(
                    url TEXT PRIMARY KEY, depth INT, status TEXT, engine TEXT,
                    title TEXT, sha TEXT, err TEXT, ts REAL,
-                   started_at REAL, attempts INT DEFAULT 0,
+                   started_at REAL, attempts INT DEFAULT 0, lease_token TEXT,
                    host TEXT DEFAULT '', priority REAL DEFAULT 0.0,
                    simhash TEXT DEFAULT '', next_allowed_at REAL DEFAULT 0.0)"""
         )
         # Upgrade existing DB schemas seamlessly.
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(urls)").fetchall()}
-        migrations = (
-            ("started_at", "ALTER TABLE urls ADD COLUMN started_at REAL"),
-            ("attempts", "ALTER TABLE urls ADD COLUMN attempts INT DEFAULT 0"),
-            ("host", "ALTER TABLE urls ADD COLUMN host TEXT DEFAULT ''"),
-            ("priority", "ALTER TABLE urls ADD COLUMN priority REAL DEFAULT 0.0"),
-            ("simhash", "ALTER TABLE urls ADD COLUMN simhash TEXT DEFAULT ''"),
-            ("next_allowed_at", "ALTER TABLE urls ADD COLUMN next_allowed_at REAL DEFAULT 0.0"),
-        )
-        for col, stmt in migrations:
+        for col, declaration in (
+            ("started_at", "REAL"),
+            ("lease_token", "TEXT"),
+            ("attempts", "INT DEFAULT 0"),
+            ("host", "TEXT DEFAULT ''"),
+            ("priority", "REAL DEFAULT 0.0"),
+            ("simhash", "TEXT DEFAULT ''"),
+            ("next_allowed_at", "REAL DEFAULT 0.0"),
+        ):
             if col not in cols:
-                self.db.execute(stmt)
+                self.db.execute(f"ALTER TABLE urls ADD COLUMN {col} {declaration}")
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS host_politeness(
                    host TEXT PRIMARY KEY,
@@ -179,39 +342,88 @@ class Frontier:
             """CREATE TABLE IF NOT EXISTS meta(
                    key TEXT PRIMARY KEY, val INT)"""
         )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS page_publications(
+                   id INTEGER PRIMARY KEY, filename TEXT, markdown TEXT NOT NULL,
+                   line BLOB NOT NULL, log_offset INTEGER NOT NULL)"""
+        )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS jsonl_tail_repair(
+                   id INTEGER PRIMARY KEY CHECK(id=1), log_offset INTEGER NOT NULL,
+                   anchor BLOB NOT NULL, damaged BLOB NOT NULL, inflight BLOB NOT NULL DEFAULT x'')"""
+        )
+        # v1 archives, including ones upgraded by older releases, may still lack host keys.
+        if not self.db.execute("SELECT 1 FROM meta WHERE key='hosts_backfilled'").fetchone():
+            self.db.create_function("frontier_host", 1, domain_of)
+            try:
+                self.db.execute("UPDATE urls SET host=frontier_host(url) WHERE host='' OR host IS NULL")
+            finally:
+                self.db.create_function("frontier_host", 1, None)
+            self.db.execute("INSERT INTO meta(key,val) VALUES('hosts_backfilled', 1)")
+        self._bandit()
+
+    def _bandit(self):
         bf = _bandit_mod()
-        if bf is not None:
-            bf.init_pigeonhole_schema(self.db)
-        self.reclaim_stale(lease_sec=lease_sec)
+        with self._lock:
+            if bf is not None and not self._bandit_ready:
+                bf.init_frontier_schema(self.db)
+                self._bandit_ready = True
+        return bf
+
+    @contextlib.contextmanager
+    def _transaction(self):
+        """Keep multi-statement updates atomic across threads and other SQLite connections."""
+        with self._lock:
+            if self.db.in_transaction:
+                yield
+                return
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                yield
+
+    def require_claim(self, url: str, token: str) -> None:
+        with self._lock:
+            current = self.db.execute(
+                "SELECT 1 FROM urls WHERE url=? AND status='running' AND lease_token=?", (url, token),
+            ).fetchone()
+            if not current:
+                raise LeaseLost(url)
+
+    @contextlib.contextmanager
+    def publish_claim(self, url: str, token: str):
+        """Fence SQLite and local output publication against reclamation by another writer."""
+        with self._transaction():
+            self.require_claim(url, token)
+            previous = self._publishing
+            self._publishing = (url, token)
+            try:
+                yield
+            finally:
+                self._publishing = previous
+
+    def _require_mutation_claim(self, url: str, token: str | None) -> None:
+        if token is None and url not in self._legacy_pending:
+            return
+        if token is not None and (token.startswith(self._legacy_owner) or self._publishing == (url, token)):
+            return
+        raise LeaseLost("The claim is no longer owned here; batch writes require publish_claim(url, token)")
 
     def reclaim_stale(self, *, lease_sec: float = 300.0) -> int:
         cutoff = time.time() - max(1.0, float(lease_sec))
         with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                cur = self.db.execute(
-                    "UPDATE urls SET status='pending', err='reclaimed_stale_lease' "
-                    "WHERE status='running' AND (started_at IS NULL OR started_at < ?)",
-                    (cutoff,),
-                )
-                self.db.execute("COMMIT")
-                return int(cur.rowcount or 0)
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+            return self.db.execute(
+                "UPDATE urls SET status='pending', started_at=NULL, lease_token='expired', err='reclaimed_stale_lease' "
+                "WHERE status='running' AND (started_at IS NULL OR started_at < ?)",
+                (cutoff,),
+            ).rowcount
 
     def next_index(self) -> int:
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.db.execute("SELECT val FROM meta WHERE key='counter'").fetchone()
-                cur = int(row[0]) + 1 if row else 1
-                self.db.execute("INSERT OR REPLACE INTO meta(key, val) VALUES('counter', ?)", (cur,))
-                self.db.execute("COMMIT")
-                return cur
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            self.db.execute(
+                """INSERT INTO meta(key, val) VALUES('counter', 1)
+                   ON CONFLICT(key) DO UPDATE SET val=val + 1"""
+            )
+            return int(self.db.execute("SELECT val FROM meta WHERE key='counter'").fetchone()[0])
 
     def add(
         self,
@@ -230,26 +442,21 @@ class Frontier:
         host = (urllib.parse.urlsplit(url).netloc or "").lower()
         base_prio = float(priority) if priority is not None else score_url(url, anchor_text=anchor_text, query=query, depth=depth)
         with self._lock:
-            bf = _bandit_mod()
+            bf = self._bandit()
             if bf is not None and priority is None:
-                bf.init_pigeonhole_schema(self.db)
                 bonus = bf.sample_template_bonus(self.db, url)
             else:
                 bonus = 0.0
             prio = base_prio + bonus
             try:
-                self.db.execute("BEGIN IMMEDIATE")
                 self.db.execute(
                     """INSERT OR IGNORE INTO urls(
                            url, depth, status, ts, attempts, host, priority, next_allowed_at
                        ) VALUES(?, ?, 'pending', ?, 0, ?, ?, 0.0)""",
                     (url, depth, time.time(), host, prio),
                 )
-                self.db.execute("COMMIT")
                 return True
-            except Exception:
-                with contextlib.suppress(Exception):
-                    self.db.execute("ROLLBACK")
+            except sqlite3.Error:
                 return False
 
     def done_urls(self) -> set[str]:
@@ -260,6 +467,8 @@ class Frontier:
             }
 
     def pending(self, limit: int) -> list[tuple[str, int]]:
+        if limit <= 0:
+            return []
         now = time.time()
         with self._lock:
             return list(
@@ -278,33 +487,46 @@ class Frontier:
 
     def claim_pending(self, limit: int) -> list[tuple[str, int]]:
         """Atomically select and mark up to `limit` pending URLs as running respecting Best-First & host politeness."""
-        now = time.time()
         with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                rows = list(
-                    self.db.execute(
-                        """SELECT u.url, u.depth
-                           FROM urls u
-                           LEFT JOIN host_politeness hp ON hp.host = u.host
-                           WHERE u.status='pending'
-                             AND COALESCE(hp.next_allowed_at, 0.0) <= ?
-                             AND COALESCE(u.next_allowed_at, 0.0) <= ?
-                           ORDER BY u.priority DESC, u.depth ASC, u.ts ASC
-                           LIMIT ?""",
-                        (now, now, limit),
-                    )
+            token = self._legacy_owner + uuid.uuid4().hex
+            rows = self._claim_pending(limit, token, legacy=True)
+            self._legacy_pending.update(url for url, _ in rows)
+            return rows
+
+    def claim_pending_batch(self, limit: int) -> tuple[str, list[tuple[str, int]]]:
+        token = uuid.uuid4().hex
+        return token, self._claim_pending(limit, token)
+
+    def _claim_pending(self, limit: int, token: str, *, legacy: bool = False) -> list[tuple[str, int]]:
+        if limit <= 0:
+            return []
+        with self._transaction():
+            rows = self.pending(limit)
+            if legacy and any(url in self._legacy_pending for url, _ in rows):
+                raise LeaseLost("An earlier worker on this connection still owns a legacy handle; use claim_pending_batch")
+            now = time.time()
+            self.db.executemany(
+                "UPDATE urls SET status='running', started_at=?, lease_token=?, attempts=COALESCE(attempts,0)+1 WHERE url=?",
+                ((now, token, url) for url, _ in rows),
+            )
+            return rows
+
+    def claim_explicit_batch(self, rows: list[tuple[str, int]], *, resume: bool) -> tuple[str, list[tuple[str, int]]]:
+        """Claim requested batch inputs in order, preserving explicit reruns of completed URLs."""
+        token = uuid.uuid4().hex
+        claimed = []
+        now = time.time()
+        with self._transaction():
+            for url, depth in rows:
+                self.add(url, depth, filter_traps=False)
+                cur = self.db.execute(
+                    """UPDATE urls SET status='running', started_at=?, lease_token=?, attempts=COALESCE(attempts,0)+1
+                       WHERE url=? AND status!='running' AND (?=0 OR status NOT IN ('done','skip'))""",
+                    (now, token, url, resume),
                 )
-                for u, _ in rows:
-                    self.db.execute(
-                        "UPDATE urls SET status='running', started_at=?, attempts=COALESCE(attempts,0)+1 WHERE url=?",
-                        (now, u),
-                    )
-                self.db.execute("COMMIT")
-                return rows
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+                if cur.rowcount:
+                    claimed.append((url, depth))
+        return token, claimed
 
     def record_host_throttle(
         self,
@@ -320,34 +542,28 @@ class Frontier:
         if not host:
             return 0.0
         cur_now = float(time.time() if now is None else now)
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.db.execute(
-                    "SELECT delay_sec, consecutive_429 FROM host_politeness WHERE host=?",
-                    (host,),
-                ).fetchone()
-                consec = (int(row[1]) + 1) if row else 1
-                exp_delay = float(base_delay) * (2.0 ** min(6, consec - 1)) + random.uniform(0.05, 0.35)
-                delay = max(float(retry_after_sec), exp_delay) if retry_after_sec is not None else exp_delay
-                if status not in (429, 503):
-                    delay = float(base_delay)
-                    consec = 0
-                next_at = cur_now + delay
-                self.db.execute(
-                    """INSERT INTO host_politeness(host, next_allowed_at, delay_sec, consecutive_429)
-                       VALUES(?, ?, ?, ?)
-                       ON CONFLICT(host) DO UPDATE SET
-                           next_allowed_at=excluded.next_allowed_at,
-                           delay_sec=excluded.delay_sec,
-                           consecutive_429=excluded.consecutive_429""",
-                    (host, next_at, delay, consec),
-                )
-                self.db.execute("COMMIT")
-                return round(delay, 3)
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            row = self.db.execute(
+                "SELECT next_allowed_at, consecutive_429 FROM host_politeness WHERE host=?", (host,),
+            ).fetchone()
+            if status in (429, 503):
+                consec = int(row[1] or 0) + 1 if row else 1
+                backoff = float(base_delay) * 2 ** min(6, consec - 1) + random.uniform(0.05, 0.35)
+                remaining = max(0.0, float(row[0] or 0.0) - cur_now) if row else 0.0
+                delay = max(backoff, float(retry_after_sec or 0.0), remaining)
+            else:
+                delay = float(base_delay)
+                consec = 0
+            self.db.execute(
+                """INSERT INTO host_politeness(host, next_allowed_at, delay_sec, consecutive_429)
+                   VALUES(?, ?, ?, ?)
+                   ON CONFLICT(host) DO UPDATE SET
+                       next_allowed_at=excluded.next_allowed_at,
+                       delay_sec=excluded.delay_sec,
+                       consecutive_429=excluded.consecutive_429""",
+                (host, cur_now + delay, delay, consec),
+            )
+            return round(delay, 3)
 
     def next_ready_wait(self) -> float | None:
         """Return seconds until next throttled pending URL becomes ready, 0.0 if ready now, or None if queue empty."""
@@ -365,97 +581,174 @@ class Frontier:
 
     def requeue_if_retriable(self, url: str, *, max_attempts: int = 3, err: str = "") -> bool:
         """Return throttled URL back to 'pending' when attempts < max_attempts, else mark 'dead'."""
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.db.execute("SELECT attempts FROM urls WHERE url=?", (url,)).fetchone()
-                attempts = int(row[0]) if (row and row[0] is not None) else 0
-                if attempts < max(1, int(max_attempts)):
-                    self.db.execute(
-                        "UPDATE urls SET status='pending', err=?, ts=? WHERE url=?",
-                        (err[:500], time.time(), url),
-                    )
-                    requeued = True
-                else:
-                    self.db.execute(
-                        "UPDATE urls SET status='dead', err=?, ts=? WHERE url=?",
-                        (err[:500], time.time(), url),
-                    )
-                    requeued = False
-                self.db.execute("COMMIT")
-                return requeued
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            row = self.db.execute(
+                "SELECT attempts, lease_token, status FROM urls WHERE url=?", (url,),
+            ).fetchone()
+            if row is None:
+                return False
+            self._require_mutation_claim(url, row[1])
+            if row[2] not in ("pending", "running"):
+                return False
+            retry = int(row[0] or 0) < max(1, int(max_attempts))
+            self.db.execute(
+                "UPDATE urls SET status=?, started_at=NULL, err=?, ts=? WHERE url=?",
+                ("pending" if retry else "dead", err[:500], time.time(), url),
+            )
+            if row[1] and row[1].startswith(self._legacy_owner):
+                self._legacy_pending.discard(url)
+            return retry
 
     def has_similar_content(self, text_or_simhash: str, *, max_hamming: int = 3) -> bool:
-        """Return True if an already-done URL has SimHash distance <= `max_hamming` (O(1) 4-band Pigeonhole B-tree)."""
+        """Check all completed pages. Use the four-band index for Hamming radii up to three."""
+        if max_hamming < 0:
+            return False
         target = (
             text_or_simhash
             if len(text_or_simhash) == 16 and all(c in "0123456789abcdefABCDEF" for c in text_or_simhash)
             else simhash64(text_or_simhash)
         )
         with self._lock:
-            bf = _bandit_mod()
+            bf = self._bandit()
             if bf is not None and max_hamming <= 3:
-                bf.init_pigeonhole_schema(self.db)
-                if bf.query_pigeonhole_near_dup(self.db, target, max_hamming=max_hamming):
-                    return True
-            rows = self.db.execute(
-                "SELECT simhash FROM urls WHERE status='done' AND simhash != '' ORDER BY ts DESC LIMIT 64"
-            ).fetchall()
-        return any(simhash_distance(target, str(r[0])) <= max_hamming for r in rows)
+                rows = bf.frontier_candidates(self.db, target)
+            else:
+                rows = self.db.execute("SELECT simhash FROM urls WHERE status='done' AND simhash != ''")
+            return any(simhash_distance(target, digest) <= max_hamming for (digest,) in rows)
 
     def mark(self, url: str, status: str, engine="", title="", digest="", err="", simhash: str = "") -> None:
-        with self._lock:
-            bf = _bandit_mod()
-            if bf is not None:
-                bf.init_pigeonhole_schema(self.db)
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                self.db.execute(
-                    "UPDATE urls SET status=?,engine=?,title=?,sha=?,err=?,ts=?,simhash=COALESCE(NULLIF(?, ''), simhash) WHERE url=?",
-                    (status, engine, title[:300], digest, err[:500], time.time(), simhash, url),
-                )
-                if bf is not None and status == "done" and simhash:
-                    bf.index_simhash_pigeonhole(self.db, url, simhash)
-                if bf is not None and status in ("done", "skip", "dead"):
-                    is_dup = err == "simhash_near_dup"
-                    rew = 1.0 if status == "done" else (0.05 if is_dup else 0.0)
-                    bf.update_template_bandit(self.db, url, reward=rew, is_near_dup=is_dup)
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        bf = self._bandit()
+        with self._transaction():
+            row = self.db.execute("SELECT lease_token FROM urls WHERE url=?", (url,)).fetchone()
+            if row is None:
+                return
+            self._require_mutation_claim(url, row[0])
+            self.db.execute(
+                "UPDATE urls SET status=?,engine=?,title=?,sha=?,err=?,ts=?,simhash=COALESCE(NULLIF(?, ''), simhash) WHERE url=?",
+                (status, engine, title[:300], digest, err[:500], time.time(), simhash, url),
+            )
+            if bf is not None and status in ("done", "skip", "dead"):
+                is_dup = err == "simhash_near_dup"
+                rew = 1.0 if status == "done" else (0.05 if is_dup else 0.0)
+                bf.update_template_bandit(self.db, url, reward=rew, is_near_dup=is_dup)
+            if status != "running" and row[0] and row[0].startswith(self._legacy_owner):
+                self._legacy_pending.discard(url)
 
-    def reset_for_fresh(self) -> None:
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                self.db.execute("DELETE FROM urls")
-                self.db.execute("DELETE FROM pages")
-                self.db.execute("DELETE FROM host_politeness")
-                with contextlib.suppress(sqlite3.OperationalError):
-                    self.db.execute("DELETE FROM simhash_bands")
-                    self.db.execute("DELETE FROM template_bandits")
-                self.db.execute("DELETE FROM meta WHERE key='counter'")
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+    def reset_for_fresh(self, *, clear_page_log: bool = False) -> None:
+        with self._transaction():
+            self.db.execute("DELETE FROM urls")
+            self.db.execute("DELETE FROM pages")
+            self.db.execute("DELETE FROM page_publications")
+            if clear_page_log:
+                # A null filename journals the existing --fresh operation that clears only pages.jsonl.
+                self.db.execute(
+                    "INSERT INTO page_publications(filename,markdown,line,log_offset) VALUES(NULL,'',x'',0)"
+                )
+            self.db.execute("DELETE FROM host_politeness")
+            tables = self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('simhash_bands','template_bandits')"
+            ).fetchall()
+            for (table,) in tables:
+                self.db.execute(f"DELETE FROM {table}")
+            self.db.execute("DELETE FROM meta WHERE key='counter'")
 
     def save_page(self, url: str, md_path: str, digest: str, nbytes: int) -> None:
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                self.db.execute(
-                    "INSERT OR REPLACE INTO pages(url,md_path,sha,bytes,ts) VALUES(?,?,?,?,?)",
-                    (url, md_path, digest, nbytes, time.time()),
-                )
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            row = self.db.execute("SELECT lease_token FROM urls WHERE url=?", (url,)).fetchone()
+            if row:
+                self._require_mutation_claim(url, row[0])
+            self.db.execute(
+                "INSERT OR REPLACE INTO pages(url,md_path,sha,bytes,ts) VALUES(?,?,?,?,?)",
+                (url, md_path, digest, nbytes, time.time()),
+            )
+
+    def _inspect_or_plan_repair(self, log: Path) -> _LogTail:
+        """Record the exact bytes and a prefix anchor before changing either file."""
+        tail = _inspect_jsonl_tail(log)
+        if tail.damaged:
+            self.db.execute(
+                "INSERT INTO jsonl_tail_repair(id,log_offset,anchor,damaged) VALUES(1,?,?,?)",
+                (tail.offset, tail.anchor, tail.damaged),
+            )
+        return tail
+
+    def _repair_legacy_separator(self, log: Path, ident: int, offset: int, line: bytes) -> bool:
+        """Older journals prepended LF even to damaged records. Relocate only a proven pending prefix."""
+        tail = _inspect_jsonl_tail(log, end=offset)
+        if not tail.damaged:
+            return False
+        with log.open("rb") as source:
+            extra = source.seek(0, os.SEEK_END) - offset
+            if not 0 <= extra <= min(len(line), _MAX_UNTERMINATED_RECORD - len(tail.damaged)):
+                raise ValueError(f"Unexpected data after recorded JSONL offset {offset}")
+            source.seek(offset)
+            inflight = source.read(extra)
+            if not line.startswith(inflight):
+                raise ValueError(f"Conflicting data after recorded JSONL offset {offset}")
+        self.db.execute(
+            "INSERT INTO jsonl_tail_repair(id,log_offset,anchor,damaged,inflight) VALUES(1,?,?,?,?)",
+            (tail.offset, tail.anchor, tail.damaged, inflight),
+        )
+        self.db.execute("UPDATE page_publications SET log_offset=?,line=? WHERE id=?", (tail.offset, line[1:], ident))
+        self.db.execute("UPDATE page_publications SET log_offset=log_offset-? WHERE id>?", (len(tail.damaged) + 1, ident))
+        return True
+
+    def stage_page_file(self, outdir: Path, filename: str, markdown: str, line: bytes) -> None:
+        """Queue filesystem publication inside the transaction accepting this result."""
+        with self._transaction():
+            if self._publishing is None:
+                raise LeaseLost("Page publication requires publish_claim(url, token)")
+            tail = self.db.execute(
+                "SELECT log_offset + length(line) FROM page_publications ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if tail:
+                offset = tail[0]
+            else:
+                repair = self.db.execute("SELECT log_offset FROM jsonl_tail_repair WHERE id=1").fetchone()
+                if repair:
+                    offset = repair[0]
+                else:
+                    existing = self._inspect_or_plan_repair(outdir.parent / "pages.jsonl")
+                    offset = existing.offset
+                    line = existing.separator + line
+            self.db.execute(
+                "INSERT INTO page_publications(filename,markdown,line,log_offset) VALUES(?,?,?,?)",
+                (filename, markdown, line, offset),
+            )
+
+    def flush_page_files(self, outdir: Path) -> None:
+        """Replay only pending publications, serializing acknowledgements and JSONL writes."""
+        log = outdir.parent / "pages.jsonl"
+        try:
+            while True:
+                with self._transaction():
+                    repair = self.db.execute("SELECT log_offset,anchor,damaged,inflight FROM jsonl_tail_repair WHERE id=1").fetchone()
+                    if repair:
+                        saved = _recover_jsonl_tail(log, *repair)
+                        self.db.execute("DELETE FROM jsonl_tail_repair WHERE id=1")
+                        logging.getLogger(__name__).warning("Recovered %s from byte %d; preserved tail in %s", log, repair[0], saved)
+                        continue
+                    row = self.db.execute(
+                        "SELECT id,filename,markdown,line,log_offset FROM page_publications ORDER BY id LIMIT 1"
+                    ).fetchone()
+                    if row is None or row[1] is None:
+                        if self._inspect_or_plan_repair(log).damaged:
+                            continue  # Commit the repair intent before touching the log.
+                        if row is None:
+                            return
+                    ident, filename, markdown, line, offset = row
+                    if filename is None:
+                        log.unlink(missing_ok=True)
+                    else:
+                        if line.startswith(b"\n") and self._repair_legacy_separator(log, ident, offset, line):
+                            continue
+                        if not re.fullmatch(r"[0-9]{4,}_[A-Za-z0-9._-]+_[a-f0-9]{8}\.md", filename):
+                            raise ValueError("invalid page filename in publication journal")
+                        atomic_write_text(outdir / filename, markdown)
+                        _append_jsonl_at(log, offset, line)
+                    self.db.execute("DELETE FROM page_publications WHERE id=?", (ident,))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise PagePublicationError(f"Page publication pending in {outdir}: {exc}") from exc
 
     def stats(self) -> dict[str, int]:
         with self._lock:
