@@ -110,16 +110,16 @@
 
 The primary crawl and the modular pipeline share extraction and persistence components. The registry chooses the active distiller. The JSON daemon and MCP transport both call `daemon.operations.dispatch_op`. Their transport-specific input validation stays at their respective entry points.
 
-| Measurement from `0378bc8` to `bc8cc90` | Baseline | Revised |
+| Measurement from `0378bc8` to `a3ff28c` | Baseline | Revised |
 | --- | ---: | ---: |
-| Completed-page SimHash lookup, miss among 50,000 indexed rows | 19.14 ms | 0.0275 ms |
-| Same dataset, hit on the first inserted digest | 0.0270 ms | 0.0168 ms |
-| One cached-page event through publish, flush, and SQLite telemetry | 156.63 ms | 0.308 ms |
-| Re-ingest identical 30,000-character mixed-language page | 3.42 ms | 0.055 ms |
-| Fresh CLI process crawling a 17-page loopback site at the default per-host interval | 8.62 s | 8.43 s |
-| Same loopback crawl with no configured delay between requests | 1.428 s | 1.175 s |
+| Completed-page SimHash lookup, miss among 50,000 indexed rows | 14.223 ms | 0.0153 ms |
+| Same dataset, hit on the first inserted digest | 0.0184 ms | 0.0101 ms |
+| One cached-page event through publish, flush, and SQLite telemetry | 158.63 ms | 0.250 ms |
+| Re-ingest identical 30,000-character mixed-language page | 3.072 ms | 0.050 ms |
+| Fresh CLI process crawling a 17-page loopback site at the default per-host interval | 8.432 s | 8.213 s |
+| Same loopback crawl with no configured delay between requests | 0.987 s | 1.019 s |
 
-The frontier comparison used a copy of the same populated WAL database on each side, using the median of nine samples with eight calls each. On this fixture, first open including the index build took 376 ms and grew the database by 2.38 MiB. Detached operation and thresholds above three use an exhaustive scan. The flush comparison used 30 samples after five warmups and checked the contents of all 35 telemetry records. The page ingest measurement used 21 warm samples with sqlite-vec. The site measurement used four runs per version in alternating order, a fresh output directory each time, and identical path, status, and Markdown digest tuples for every page.
+The frontier comparison used a copy of the same populated WAL database on each side, using the median of nine samples with eight calls each. On this fixture, first open including the index build took 287 ms and grew the database by 2.38 MiB. Detached operation and thresholds above three use an exhaustive scan. The flush comparison used 30 samples after five warmups and checked the contents of all 35 telemetry records. The page ingest measurement used 21 warm samples with sqlite-vec. The site measurement used four runs per version in alternating order, a fresh output directory each time, and identical path, status, and Markdown digest tuples for every page.
 
 SQLite owns the frontier state, full-text index, and WARC record offsets. The archive writer obtains a database write transaction before appending a gzip member. On a legacy memory database, the first open rebuilds the full-text index once. The write-behind worker retains the configured batching window during normal operation. An explicit flush wakes it immediately and includes work running on a publisher thread.
 

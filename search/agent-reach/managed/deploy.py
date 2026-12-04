@@ -48,6 +48,28 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def same_center(recorded, center):
+    if not isinstance(recorded, (str, Path)):
+        return False
+    recorded, center = Path(recorded), Path(center).absolute()
+    if recorded == center:
+        return True
+    if not recorded.is_absolute() or recorded.anchor.casefold() != center.anchor.casefold() or '..' in recorded.parts:
+        return False
+    try:
+        return recorded.samefile(center)
+    except (OSError, ValueError):
+        return False
+
+
+def center_relative_artifact(path, center):
+    # Wheel and backup names each have three managed components below the center.
+    # Compare only the root by identity. safe_path checks every managed component.
+    if len(path.parents) < 3 or not same_center(path.parents[2], center):
+        raise DeployError('Artifact must belong to selected center')
+    return PurePosixPath(*path.parts[-3:]).as_posix()
+
+
 def read(path):
     path = Path(path)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE:
@@ -158,10 +180,7 @@ def locked_wheel(center):
     wheel = Path(url2pathname(url.path))
     if url.netloc or url.query or url.fragment:
         raise DeployError('Invalid local wheel URI')
-    try:
-        relative = wheel.relative_to(Path(center)).as_posix()
-    except ValueError:
-        raise DeployError('Locked wheel must belong to selected center') from None
+    relative = center_relative_artifact(wheel, center)
     if not allowed(relative) or not relative.startswith('web-tools/dist/'):
         raise DeployError('Locked wheel has unexpected path')
     wheel = safe_path(center, relative)
@@ -280,7 +299,7 @@ def plan(center, source=SOURCE, native=False):
     center = Path(center).resolve()
     desired = managed_files(source)
     old = previous_manifest(center)
-    if old and (old.get('version') != 1 or old.get('center') != str(center)):
+    if old and (old.get('version') != 1 or not same_center(old.get('center'), center)):
         raise DeployError('Invalid prior deployment manifest')
     for relative in old.get('files', {}):
         if not allowed(relative):
@@ -442,15 +461,12 @@ def rollback(center, backup, *, execute=True, installer=install):
 
 def _rollback(center, backup, *, execute=True, installer=install):
     center, backup = Path(center).resolve(), Path(backup).absolute()
-    try:
-        backup_relative = backup.relative_to(center).as_posix()
-    except ValueError:
-        raise DeployError('Backup is outside selected center') from None
+    backup_relative = center_relative_artifact(backup, center)
     if not backup_relative.startswith(BACKUPS + '/') or len(PurePosixPath(backup_relative).parts) != 3:
         raise DeployError('Unexpected backup directory')
     backup = safe_path(center, backup_relative)
     meta = json.loads(read(safe_path(backup, 'metadata.json')))
-    if meta.get('version') != 1 or meta.get('center') != str(center):
+    if meta.get('version') != 1 or not same_center(meta.get('center'), center):
         raise DeployError('Invalid backup metadata center/version')
     entries = meta.get('files')
     if not isinstance(entries, list) or not entries:

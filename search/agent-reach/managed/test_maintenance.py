@@ -111,9 +111,21 @@ class MaintenanceTests(unittest.TestCase):
         wheel, text, _ = deploy.locked_wheel(self.center)
         replacement = wheel.with_name('agent_reach-1.6.0-py3-none-any.whl')
         payload = b'candidate'
-        expected = original.replace(wheel.as_uri(), replacement.as_uri()).replace(
+        expected = original.replace(self.wheel.as_uri(), replacement.as_uri()).replace(
             deploy.sha(wheel.read_bytes()), deploy.sha(payload))
         self.assertEqual(deploy.update_lock(text, replacement, payload), expected.encode())
+
+    def test_center_alias_in_wheel_pin_manifest_and_backup_path(self):
+        alias = self.center.parent / 'deployment-alias'
+        self.directory_link(alias, self.center)
+        pin = (alias / self.wheel.relative_to(self.center)).as_uri()
+        self.write(self.center / deploy.LOCK, self.lock_text.replace(self.wheel.as_uri(), pin))
+        self.write(self.center / deploy.STATE, json.dumps({'version': 1, 'center': str(alias), 'files': {}}))
+        applied = deploy.apply(self.center, self.source, installer=self.fake_install)
+        backup = Path(applied['backup'])
+        backup_alias = alias / backup.relative_to(self.center.resolve())
+        self.assertEqual('rolled_back', deploy.rollback(self.center, backup_alias, installer=self.fake_install)['state'])
+        self.assertIn(pin, (self.center / deploy.LOCK).read_text())
 
     def test_native_skill_is_the_only_packaged_and_distributed_source(self):
         self.write(self.source / 'agent_reach/skill/references/commands.md', 'native commands\n')
