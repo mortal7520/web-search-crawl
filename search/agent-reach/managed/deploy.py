@@ -29,11 +29,6 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
-if __package__:
-    from .wsc_filelock import file_lock
-else:
-    from wsc_filelock import file_lock
-
 SOURCE = Path(__file__).resolve().parent.parent
 DEFAULT_CENTER = SOURCE.parent.parent
 STATE = 'state/agent-reach-deployment.json'
@@ -373,6 +368,11 @@ def install(center, wheel, runner=subprocess.run):
 
 @contextmanager
 def deployment_lock(center):
+    if __package__:
+        from .wsc_filelock import file_lock
+    else:
+        from wsc_filelock import file_lock
+
     lock_path = safe_path(center, 'state/agent-reach-deploy.lock')
     with ExitStack() as scope:
         try:

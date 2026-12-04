@@ -25,8 +25,8 @@ def add_read_options(parser):
 
 def search_platform_choices():
     """Registry-derived choice list.  A second literal tuple here would drift."""
-    from . import search_registry
-    return ('all',) + search_registry.PROTOCOL_PLATFORMS + search_registry.SITE_PLATFORMS
+    from .platform_catalog import PROTOCOL_PLATFORMS, SITE_PLATFORMS
+    return ('all',) + PROTOCOL_PLATFORMS + SITE_PLATFORMS
 
 
 def add_commands(sub, *, include_doctor=True):
@@ -124,7 +124,7 @@ def run(args):
             if args.domain:
                 result = coverage.coverage_for(args.domain)
             else:
-                from . import search_registry as sr
+                from . import platform_catalog as sr
                 domains = {p.id: p.domain for p in sr.PLATFORMS.values() if p.domain} if args.all else \
                           {p.id: p.domain for p in sr.PLATFORMS.values()
                            if p.domain and p.tier in {'protocol', 'site'}}
@@ -153,7 +153,7 @@ def run(args):
             from . import coverage
             result = coverage.crawl_plan(args.url)
         elif args.command == 'search-platforms':
-            from . import search_registry as sr
+            from . import platform_catalog as sr
             def row(p):
                 return {'id': p.id, 'label': p.label, 'tier': p.tier, 'provider': p.provider,
                         'channel': p.channel, 'domain': p.domain, 'scope': p.scope,

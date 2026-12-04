@@ -499,6 +499,47 @@ def _invoke_read(read_fn: Callable[..., Any], url: str, max_chars: int, remainin
     return read_fn(url, **kwargs)
 
 
+def _document_slice(read_result, raw_text, doc_text):
+    """Describe the returned Unicode slice and when it represents a whole document."""
+    offset = read_result.get("offset", 0)
+    truncated = read_result.get("truncated", False) or len(raw_text) > len(doc_text)
+    partial = read_result.get("partial", False) or truncated
+    slice_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
+    complete = not truncated and not partial and offset == 0
+    return {
+        "length": len(doc_text),
+        "offset": offset,
+        "offset_unit": "unicode_codepoints",
+        "total_chars": read_result.get("total_chars", len(raw_text)),
+        "truncated": truncated,
+        "partial": partial,
+        "slice_hash": slice_hash,
+        "full_hash": read_result.get("content_hash") or (slice_hash if complete else None),
+    }
+
+
+def _exhausted_budget(budget, now, deadline, requests, pages, chars):
+    """Check total limits before a read, in the API's documented precedence order."""
+    if now >= deadline:
+        return "budget_exhausted_time"
+    for name, used in (("requests", requests), ("pages", pages), ("chars", chars)):
+        if used >= budget[name]:
+            return f"budget_exhausted_{name}"
+    return None
+
+
+def _budget_report(budget, elapsed, seconds_left, requests, pages, chars):
+    counts = {"requests": requests, "pages": pages, "chars": chars}
+    return {
+        "limits": budget,
+        "consumed": {"seconds": elapsed, **counts},
+        "remaining": {
+            "seconds": max(0.0, round(seconds_left, 3)),
+            **{name: max(0, budget[name] - used) for name, used in counts.items()},
+        },
+    }
+
+
 def _bind_claims(
     claims: List[Dict[str, Any]], documents: List[Dict[str, Any]], *, version: int,
 ) -> List[Dict[str, Any]]:
@@ -853,17 +894,8 @@ def run(
 
         for target in round_robin_targets:
             now = clock()
-            if now >= deadline:
-                stop_reason = "budget_exhausted_time"
-                break
-            if consumed_requests >= budget["requests"]:
-                stop_reason = "budget_exhausted_requests"
-                break
-            if consumed_pages >= budget["pages"]:
-                stop_reason = "budget_exhausted_pages"
-                break
-            if consumed_chars >= budget["chars"]:
-                stop_reason = "budget_exhausted_chars"
+            if exhausted := _exhausted_budget(budget, now, deadline, consumed_requests, consumed_pages, consumed_chars):
+                stop_reason = exhausted
                 break
 
             consumed_requests += 1
@@ -933,20 +965,14 @@ def run(
             url_hash = hashlib.sha256(actual_url.encode("utf-8")).hexdigest()[:12]
             doc_id = f"doc_{url_hash}"
 
-            offset = read_res.get("offset", 0)
-            total_chars = read_res.get("total_chars", len(raw_text))
-            truncated = read_res.get("truncated", False) or (len(raw_text) > len(doc_text))
-            partial = read_res.get("partial", False) or truncated
-
-            slice_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
-            full_hash = read_res.get("content_hash") or (slice_hash if not truncated and not partial and offset == 0 else None)
+            slice_info = _document_slice(read_res, raw_text, doc_text)
 
             # Partial or truncated reads do NOT count as question coverage
-            if not partial and not truncated:
+            if not slice_info["partial"] and not slice_info["truncated"]:
                 for qid in target["question_ids"]:
                     questions_covered.add(qid)
 
-            passages = _build_passages(doc_text, base_offset=offset, blocks=read_res.get("blocks"))
+            passages = _build_passages(doc_text, base_offset=slice_info["offset"], blocks=read_res.get("blocks"))
 
             doc_entry = {
                 "doc_id": doc_id,
@@ -954,14 +980,7 @@ def run(
                 "resolved_url": actual_url,
                 "canonical_url": read_res.get("canonical_url"),
                 "title": target.get("title") or read_res.get("title", ""),
-                "length": len(doc_text),
-                "offset": offset,
-                "offset_unit": "unicode_codepoints",
-                "total_chars": total_chars,
-                "truncated": truncated,
-                "partial": partial,
-                "slice_hash": slice_hash,
-                "full_hash": full_hash,
+                **slice_info,
                 "question_ids": sorted(target["question_ids"]),
                 "passages": passages,
                 "text": doc_text,
@@ -1049,21 +1068,7 @@ def run(
         "coverage_semantics": 'Complete nonempty retrieval for question ID; not semantic relevance or answer verification',
         "status": "completed" if not stop_reason.startswith("budget_") else "partial",
         "stop_reason": stop_reason,
-        "budget": {
-            "limits": budget,
-            "consumed": {
-                "seconds": elapsed,
-                "requests": consumed_requests,
-                "pages": consumed_pages,
-                "chars": consumed_chars,
-            },
-            "remaining": {
-                "seconds": max(0.0, round(deadline - clock(), 3)),
-                "requests": max(0, budget["requests"] - consumed_requests),
-                "pages": max(0, budget["pages"] - consumed_pages),
-                "chars": max(0, budget["chars"] - consumed_chars),
-            },
-        },
+        "budget": _budget_report(budget, elapsed, deadline - clock(), consumed_requests, consumed_pages, consumed_chars),
         "questions": questions_status,
         "uncovered_questions": uncovered_questions,
         "providers_status": providers_status,

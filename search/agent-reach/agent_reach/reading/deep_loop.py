@@ -25,6 +25,9 @@ from .research import (
     _validate_plan_fields,
     ResearchError,
     _bind_claims,
+    _budget_report,
+    _exhausted_budget,
+    _document_slice,
     _build_passages,
     _invoke_read,
     compute_cormack_rrf,
@@ -430,17 +433,8 @@ def run_iterative(
     zero_gain_streak = 0
 
     for iteration in range(1, max_iterations + 1):
-        if clock() >= deadline:
-            stop_reason = "budget_exhausted_time"
-            break
-        if consumed_requests >= budget["requests"]:
-            stop_reason = "budget_exhausted_requests"
-            break
-        if consumed_pages >= budget["pages"]:
-            stop_reason = "budget_exhausted_pages"
-            break
-        if consumed_chars >= budget["chars"]:
-            stop_reason = "budget_exhausted_chars"
+        if exhausted := _exhausted_budget(budget, clock(), deadline, consumed_requests, consumed_pages, consumed_chars):
+            stop_reason = exhausted
             break
 
         # 1. Decide search queries for this round
@@ -628,17 +622,8 @@ def run_iterative(
             if not read or not callable(read):
                 raise ResearchError("rejected", "read callback is required to fetch content")
             for target in ordered_targets:
-                if clock() >= deadline:
-                    stop_reason = "budget_exhausted_time"
-                    break
-                if consumed_requests >= budget["requests"]:
-                    stop_reason = "budget_exhausted_requests"
-                    break
-                if consumed_pages >= budget["pages"]:
-                    stop_reason = "budget_exhausted_pages"
-                    break
-                if consumed_chars >= budget["chars"]:
-                    stop_reason = "budget_exhausted_chars"
+                if exhausted := _exhausted_budget(budget, clock(), deadline, consumed_requests, consumed_pages, consumed_chars):
+                    stop_reason = exhausted
                     break
                 consumed_requests += 1
                 consumed_pages += 1
@@ -668,13 +653,8 @@ def run_iterative(
                         actual_url = public_url(actual_url)
                 url_hash = hashlib.sha256(actual_url.encode("utf-8")).hexdigest()[:12]
                 doc_id = f"doc_{url_hash}"
-                offset = rres.get("offset", 0)
-                total_chars = rres.get("total_chars", len(raw_text))
-                truncated = rres.get("truncated", False) or (len(raw_text) > len(doc_text))
-                partial = rres.get("partial", False) or truncated
-                slice_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
-                full_hash = rres.get("content_hash") or (slice_hash if not truncated and not partial and offset == 0 else None)
-                if not partial and not truncated:
+                slice_info = _document_slice(rres, raw_text, doc_text)
+                if not slice_info["partial"] and not slice_info["truncated"]:
                     questions_covered.update(target["question_ids"])
 
                 offload_path_str: Optional[str] = None
@@ -683,7 +663,7 @@ def run_iterative(
                     off_p.write_text(doc_text, encoding="utf-8")
                     offload_path_str = str(off_p)
 
-                passages = _build_passages(doc_text, base_offset=offset, blocks=rres.get("blocks"))
+                passages = _build_passages(doc_text, base_offset=slice_info["offset"], blocks=rres.get("blocks"))
                 doc_entry: Dict[str, Any] = {
                     "doc_id": doc_id,
                     "iteration": iteration,
@@ -691,14 +671,7 @@ def run_iterative(
                     "resolved_url": actual_url,
                     "canonical_url": rres.get("canonical_url"),
                     "title": target.get("title") or rres.get("title", ""),
-                    "length": len(doc_text),
-                    "offset": offset,
-                    "offset_unit": "unicode_codepoints",
-                    "total_chars": total_chars,
-                    "truncated": truncated,
-                    "partial": partial,
-                    "slice_hash": slice_hash,
-                    "full_hash": full_hash,
+                    **slice_info,
                     "question_ids": sorted(target["question_ids"]),
                     "passages": passages,
                     "text": doc_text,
@@ -832,21 +805,7 @@ def run_iterative(
         "coverage_semantics": "Iterative gap-driven multi-round retrieval with Usefulness Gate and contradiction audit",
         "status": "completed" if not stop_reason.startswith("budget_") else "partial",
         "stop_reason": stop_reason,
-        "budget": {
-            "limits": budget,
-            "consumed": {
-                "seconds": elapsed,
-                "requests": consumed_requests,
-                "pages": consumed_pages,
-                "chars": consumed_chars,
-            },
-            "remaining": {
-                "seconds": max(0.0, round(deadline - clock(), 3)),
-                "requests": max(0, budget["requests"] - consumed_requests),
-                "pages": max(0, budget["pages"] - consumed_pages),
-                "chars": max(0, budget["chars"] - consumed_chars),
-            },
-        },
+        "budget": _budget_report(budget, elapsed, deadline - clock(), consumed_requests, consumed_pages, consumed_chars),
         "iterations": iterations_log,
         "questions": questions_status,
         "uncovered_questions": uncovered_questions,

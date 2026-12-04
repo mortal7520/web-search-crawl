@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -69,17 +70,17 @@ def _base_env() -> dict[str, str]:
 def _run_cmd(cmd: list[str], *, timeout: float = 180.0, use_cmd: bool = False) -> tuple[int, str, str, int]:
     t0 = time.time()
     actual = ["cmd.exe", "/c", *cmd] if use_cmd else cmd
-    proc = subprocess.run(
-        actual,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        cwd=str(SRC_ROOT),
-        env=_base_env(),
-    )
-    return proc.returncode, proc.stdout, proc.stderr, int((time.time() - t0) * 1000)
+    try:
+        proc = subprocess.run(
+            actual, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, cwd=str(SRC_ROOT), env=_base_env(),
+        )
+        rc, out, err = proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        rc, out, err = 124, "", f"Timed out after {timeout:g} seconds"
+    except OSError as exc:
+        rc, out, err = 127 if isinstance(exc, FileNotFoundError) else 126, "", str(exc)
+    return rc, out, err, int((time.time() - t0) * 1000)
 
 
 class _McpStdioClient:
@@ -159,7 +160,10 @@ def _mcp_handshake(
     call_args: dict[str, Any],
 ) -> tuple[bool, dict[str, Any]]:
     t0 = time.time()
-    client = _McpStdioClient(cmd)
+    try:
+        client = _McpStdioClient(cmd)
+    except OSError as exc:
+        return False, {"stage": "launch", "error": str(exc), "ms": int((time.time() - t0) * 1000)}
     try:
         client.send({
             "jsonrpc": "2.0",
@@ -223,15 +227,18 @@ def _parse_last_json(stdout: str) -> Any:
         raise
 
 
-def main() -> int:
-    results: list[dict[str, Any]] = []
+Record = Callable[[str, bool, float, Any], None]
 
-    def record(name: str, ok: bool, ms: int, detail: Any) -> None:
-        results.append({"name": name, "ok": bool(ok), "ms": ms, "detail": detail})
-        mark = "PASS" if ok else "FAIL"
-        print(f"[{mark}] {name} ({ms} ms)", flush=True)
 
-    # 1. Core / Crawl / Browser unit tests
+def _batch_summary(stdout: str) -> dict:
+    try:
+        summary = _parse_last_json(stdout)
+    except ValueError:
+        return {"error": "Invalid batch summary JSON"}
+    return summary if isinstance(summary, dict) else {"error": "Expected a batch summary object"}
+
+
+def _check_installation(record: Record) -> None:
     rc, out, err, ms = _run_cmd([PY_EXE, "-m", "pytest", str(SRC_ROOT / "tests"), "-v"])
     record("pytest_unit", rc == 0, ms, {"exit": rc, "tail": out.splitlines()[-4:]})
 
@@ -247,12 +254,14 @@ def main() -> int:
     rc, out, err, ms = _run_cmd([PY_EXE, str(SRC_ROOT / "scripts" / "doctor.py")], timeout=60.0)
     try:
         doc_json = _parse_last_json(out)
+        platforms = (doc_json.get("layer1_agent_reach") or {}).get("platforms")
         doc_ok = rc == 0 and bool(doc_json.get("ok"))
     except Exception:
-        doc_json, doc_ok = {"raw": out[-300:]}, False
-    record("unified_doctor", doc_ok, ms, {"exit": rc, "platforms": (doc_json.get("layer1_agent_reach") or {}).get("platforms")})
+        platforms, doc_ok = None, False
+    record("unified_doctor", doc_ok, ms, {"exit": rc, "platforms": platforms})
 
-    # 5. Live crawl.cmd test (6 cases)
+
+def _check_crawl_commands(record: Record) -> None:
     rc, out, err, ms = _run_cmd(["crawl.cmd", "test"], use_cmd=True, timeout=240.0)
     try:
         cases = _parse_last_json(out)
@@ -287,7 +296,7 @@ def main() -> int:
         ], use_cmd=True)
         jsonl_path = batch_dir / "pages.jsonl"
         rows1 = jsonl_path.read_text(encoding="utf-8").splitlines() if jsonl_path.is_file() else []
-        d1 = _parse_last_json(out1) if out1.strip() else {}
+        d1 = _batch_summary(out1)
 
         rc2, out2, err2, ms2 = _run_cmd([
             "crawl.cmd", "batch",
@@ -298,62 +307,61 @@ def main() -> int:
             "--resume",
         ], use_cmd=True)
         rows2 = jsonl_path.read_text(encoding="utf-8").splitlines() if jsonl_path.is_file() else []
-        d2 = _parse_last_json(out2) if out2.strip() else {}
+        d2 = _batch_summary(out2)
         batch_ok = rc1 == 0 and rc2 == 0 and d1.get("ok") == 2 and len(rows1) == 2 and d2.get("queued") == 0 and len(rows2) == 2
         record("crawl_batch_resume", batch_ok, ms1 + ms2, {"run1": d1, "run2": d2, "rows1": len(rows1), "rows2": len(rows2)})
 
-    # 8. Live agent-reach CLI checks
-    ar_cases = [
-        ("agent_reach_read", ["agent-reach.cmd", "read", "https://example.com", "--format", "markdown"],
-         lambda d: d.get("state") in ("read_ok", "fetched_unverified") and ("Example Domain" in str(d.get("title", "")) or "documentation examples" in str(d.get("markdown", "")))),
-        ("agent_reach_platforms", ["agent-reach.cmd", "search-platforms"],
-         lambda d: d.get("total") == 59),
-        ("agent_reach_github", ["agent-reach.cmd", "search", "github", "Agent-Reach", "--limit", "3"],
-         lambda d: d.get("state") == "read_ok" and len(d.get("data") or []) >= 1),
-        ("agent_reach_hackernews", ["agent-reach.cmd", "search", "hackernews", "python", "--limit", "3"],
-         lambda d: d.get("state") == "read_ok" and len(d.get("data") or []) >= 1),
-        ("agent_reach_huggingface", ["agent-reach.cmd", "search", "huggingface", "qwen", "--limit", "3"],
-         lambda d: d.get("state") == "read_ok" and len(d.get("data") or []) >= 1),
-        ("agent_reach_bing_cn", ["agent-reach.cmd", "search", "bing-cn", "Python", "--limit", "3"],
-         lambda d: d.get("state") == "read_ok" and len(d.get("data") or []) >= 1),
-        ("agent_reach_pubmed", ["agent-reach.cmd", "search", "pubmed", "crispr", "--limit", "3"],
-         lambda d: d.get("state") == "read_ok" and len(d.get("data") or []) >= 1),
-        ("agent_reach_wikidata", ["agent-reach.cmd", "search", "wikidata", "Python", "--limit", "3"],
-         lambda d: d.get("state") == "read_ok" and len(d.get("data") or []) >= 1),
-        ("agent_reach_search_all", ["agent-reach.cmd", "search", "all", "python async", "--rerank", "--limit", "5"],
-         lambda d: d.get("state") in ("read_ok", "partial") and len(d.get("data") or []) >= 1),
-    ]
-    for cname, cmd, validator in ar_cases:
-        attempts = 0
-        ok_c = False
-        detail: dict[str, Any] = {}
-        total_ms = 0
-        while attempts < 2:
-            attempts += 1
-            rc, out, err, ms = _run_cmd(cmd, use_cmd=True, timeout=60.0)
-            total_ms += ms
-            try:
-                payload = _parse_last_json(out)
-                ok_c = rc == 0 and bool(validator(payload))
-                detail = {
-                    "state": payload.get("state"),
-                    "count": len(payload.get("data") or []) if isinstance(payload.get("data"), list) else payload.get("total"),
-                    **({"attempt": attempts} if attempts > 1 else {}),
-                }
-                if ok_c or payload.get("state") not in ("network_error", "timeout", "rate_limited"):
-                    break
-            except Exception as exc:
-                ok_c = False
-                detail = {"error": f"{type(exc).__name__}: {exc}", "raw": out[-250:], "err": err[-250:]}
-                if rc != 0 and attempts == 1:
-                    time.sleep(1.5)
-                    continue
-                break
-            if attempts == 1:
-                time.sleep(1.5)
-        record(cname, ok_c, total_ms, detail)
 
-    # 9. Live browser-layer TLS probe & headless best audit
+def _has_search_results(payload: dict) -> bool:
+    return payload.get("state") == "read_ok" and len(payload.get("data") or []) >= 1
+
+
+def _check_search_cli(record: Record) -> None:
+    _check_search_case(
+        record, "agent_reach_read", ["agent-reach.cmd", "read", "https://example.com", "--format", "markdown"],
+        lambda d: d.get("state") in ("read_ok", "fetched_unverified") and (
+            "Example Domain" in str(d.get("title", "")) or "documentation examples" in str(d.get("markdown", ""))
+        ),
+    )
+    _check_search_case(record, "agent_reach_platforms", ["agent-reach.cmd", "search-platforms"], lambda d: d.get("total") == 59)
+    for platform, query in (
+        ("github", "Agent-Reach"), ("hackernews", "python"), ("huggingface", "qwen"),
+        ("bing-cn", "Python"), ("pubmed", "crispr"), ("wikidata", "Python"),
+    ):
+        cmd = ["agent-reach.cmd", "search", platform, query, "--limit", "3"]
+        _check_search_case(record, f"agent_reach_{platform.replace('-', '_')}", cmd, _has_search_results)
+    _check_search_case(
+        record, "agent_reach_search_all", ["agent-reach.cmd", "search", "all", "python async", "--rerank", "--limit", "5"],
+        lambda d: d.get("state") in ("read_ok", "partial") and len(d.get("data") or []) >= 1,
+    )
+
+
+def _check_search_case(record: Record, name: str, cmd: list[str], validator: Callable[[dict], bool]) -> None:
+    total_ms = 0
+    for attempt in (1, 2):
+        rc, out, err, ms = _run_cmd(cmd, use_cmd=True, timeout=60.0)
+        total_ms += ms
+        try:
+            payload = _parse_last_json(out)
+            ok_c = rc == 0 and bool(validator(payload))
+            detail = {
+                "state": payload.get("state"),
+                "count": len(payload["data"]) if isinstance(payload.get("data"), list) else payload.get("total"),
+            }
+            if attempt > 1:
+                detail["attempt"] = attempt
+            retry = payload.get("state") in ("network_error", "timeout", "rate_limited")
+        except Exception as exc:
+            ok_c = False
+            detail = {"error": f"{type(exc).__name__}: {exc}", "raw": out[-250:], "err": err[-250:]}
+            retry = rc != 0
+        if ok_c or not retry or attempt == 2:
+            break
+        time.sleep(1.5)
+    record(name, ok_c, total_ms, detail)
+
+
+def _check_browser_health(record: Record) -> None:
     rc, out, err, ms = _run_cmd(["browser-layer.cmd", "tls-probe", "--url", "https://example.com"], use_cmd=True, timeout=45.0)
     try:
         tls_d = _parse_last_json(out)
@@ -373,7 +381,8 @@ def main() -> int:
         au_detail = au_d
     record("browser_audit_best", au_ok, ms, au_detail)
 
-    # 9b. Live auto-authenticated twitter.cmd & standalone bili.exe checks
+
+def _check_channel_commands(record: Record) -> None:
     rc, out, err, ms = _run_cmd(["twitter.cmd", "status", "--json"], use_cmd=True, timeout=30.0)
     try:
         tw_d = _parse_last_json(out)
@@ -404,18 +413,24 @@ def main() -> int:
         xh_det = {"raw": out[-200:], "err": err[-200:]}
     record("xhs_cli_status", xh_ok, ms, xh_det)
 
-    # 10. Live stdio JSON-RPC MCP handshakes
-    t0 = time.time()
-    ar_mcp_ok, ar_mcp_detail = _mcp_handshake(
+
+def _record_handshake(record: Record, name: str, cmd: list[str], tools: set[str], tool: str, arguments: dict) -> None:
+    started = time.time()
+    ok, detail = _mcp_handshake(cmd, tools, tool, arguments)
+    record(name, ok, int((time.time() - started) * 1000), detail)
+
+
+def _check_local_mcp(record: Record) -> None:
+    _record_handshake(
+        record, "mcp_agent_reach_handshake",
         [PY_EXE, "-m", "agent_reach.integrations.mcp_server"],
         {"get_status", "route_url", "read_url", "search", "research", "federated_search", "list_platforms"},
         "list_platforms",
         {"tier": "protocol"},
     )
-    record("mcp_agent_reach_handshake", ar_mcp_ok, int((time.time() - t0) * 1000), ar_mcp_detail)
 
-    t0 = time.time()
-    cr_mcp_ok, cr_mcp_detail = _mcp_handshake(
+    _record_handshake(
+        record, "mcp_crawl_kit_handshake",
         [PY_EXE, str(SRC_ROOT / "crawl" / "mcp_server.py")],
         {
             "crawl_fetch", "crawl_batch", "crawl_site", "crawl_map", "crawl_extract",
@@ -424,9 +439,9 @@ def main() -> int:
         "crawl_doctor",
         {},
     )
-    record("mcp_crawl_kit_handshake", cr_mcp_ok, int((time.time() - t0) * 1000), cr_mcp_detail)
 
-    # 11. Live previously-untested Layer 2 crawl engines (c4ai, pw, browser)
+
+def _check_engine_commands(record: Record) -> None:
     for eng in ("c4ai", "pw", "browser"):
         rc, out, err, ms = _run_cmd(
             ["crawl.cmd", "fetch", "https://example.com/", "--engine", eng, "--format", "json"],
@@ -462,12 +477,14 @@ def main() -> int:
             bd, ok_b = {"error": f"{type(exc).__name__}: {exc}", "raw": out[-200:], "err": err[-200:]}, False
         record(f"browser_{beng}", ok_b, ms, bd)
 
-    # 13. mcporter Exa bridge live readiness
+
+def _check_search_bridge(record: Record) -> None:
     rc, out, err, ms = _run_cmd(["mcporter.cmd", "list", "exa"], use_cmd=True, timeout=45.0)
     exa_ok = rc == 0 and "web_search_exa" in out and "web_fetch_exa" in out
     record("mcporter_exa_list", exa_ok, ms, {"exit": rc, "preview": out.strip()[:220]})
 
-    # 14. WSL Linux POSIX full pytest parity (must achieve 0 skipped, 0 failed)
+
+def _check_wsl_tests(record: Record) -> None:
     _wsl_distro = wsl_distro()
     _wsl_user = wsl_user(_wsl_distro)
     _wsl_py = f"{wsl_home_posix(_wsl_distro, _wsl_user)}/.cache/wsc-wsl-venv/bin/python"
@@ -497,7 +514,8 @@ def main() -> int:
     wsl_ok = rc == 0 and "skipped" not in summary_line.lower() and "failed" not in summary_line.lower()
     record("wsl_posix_pytest_agent_reach", wsl_ok, ms, {"exit": rc, "summary": summary_line})
 
-    # 15. 2026 AI Search / Extractor / Agent-Browser / OpenCLI multi-site wrappers
+
+def _check_document_and_search_tools(record: Record) -> None:
     rc, out, err, ms = _run_cmd([str(BIN_DIR / "ddgs.exe"), "text", "-q", "Python", "-m", "2", "-nc"], timeout=35.0)
     record("ddgs_live_search", rc == 0 and "href" in out and "title" in out, ms, {"exit": rc, "preview": out.strip()[:200]})
 
@@ -547,6 +565,8 @@ def main() -> int:
         ow_live_ok, ow_live_det = False, {"error": f"{type(exc).__name__}: {exc}", "raw": out[-200:]}
     record("open_websearch_live_search", ow_live_ok, ms, ow_live_det)
 
+
+def _check_installed_wrappers(record: Record) -> None:
     rc, out, err, ms = _run_cmd(["agent-browser.cmd", "--version"], use_cmd=True, timeout=20.0)
     record("agent_browser_cli", rc == 0 and "0.45.0" in out, ms, {"exit": rc, "out": out.strip()})
 
@@ -566,37 +586,36 @@ def main() -> int:
         site_results[cmd_name] = c_rc == 0 and marker in c_out
     record("opencli_site_wrappers", all(site_results.values()), round((time.perf_counter() - t_site) * 1000, 1), site_results)
 
-    # 16. Fast GitHub / Context7 / DeepWiki native stdio MCP handshakes + live tool calls
-    t_gh = time.time()
-    gh_ok, gh_detail = _mcp_handshake(
+
+def _check_remote_mcp(record: Record) -> None:
+    _record_handshake(
+        record, "github_mcp_handshake",
         [PY_EXE, "-u", str(SRC_ROOT / "scripts" / "github_mcp_wrapper.py")],
         {"search_repositories", "search_code", "get_file_contents"},
         "search_repositories",
         {"query": "modelcontextprotocol/python-sdk in:name", "perPage": 1},
     )
-    record("github_mcp_handshake", gh_ok, int((time.time() - t_gh) * 1000), gh_detail)
 
     node_exe = str(find_node() or r"C:\Program Files\nodejs\node.exe")
     c7_js = str(find_context7_js() or (APP_ROOT / "node-tools" / "node_modules" / "@upstash" / "context7-mcp" / "dist" / "index.js"))
-    t_c7 = time.time()
-    c7_ok, c7_detail = _mcp_handshake(
+    _record_handshake(
+        record, "context7_mcp_handshake",
         [node_exe, c7_js],
         {"resolve-library-id", "query-docs"},
         "resolve-library-id",
         {"libraryName": "FastAPI", "query": "async router dependencies"},
     )
-    record("context7_mcp_handshake", c7_ok, int((time.time() - t_c7) * 1000), c7_detail)
 
-    t_dw = time.time()
-    dw_ok, dw_detail = _mcp_handshake(
+    _record_handshake(
+        record, "deepwiki_mcp_handshake",
         [PY_EXE, "-u", str(SRC_ROOT / "scripts" / "remote_mcp_stdio.py"), "https://mcp.deepwiki.com/mcp"],
         {"read_wiki_structure", "read_wiki_contents", "ask_wiki_question"},
         "read_wiki_structure",
         {"repoName": "modelcontextprotocol/python-sdk"},
     )
-    record("deepwiki_mcp_handshake", dw_ok, int((time.time() - t_dw) * 1000), dw_detail)
 
-    # 17. agent-reach X/Twitter automatic local CLI fallback (isolated cooldown state)
+
+def _check_local_fallback(record: Record) -> None:
     with tempfile.TemporaryDirectory(prefix="wsc-x-fallback-") as td_xf:
         xf_script = (
             "import json, os, sys; "
@@ -623,6 +642,29 @@ def main() -> int:
         except Exception as exc:
             xf_ok, xf_d = False, {"error": f"{type(exc).__name__}: {exc}", "raw": out[-250:], "err": err[-200:]}
         record("agent_reach_x_local_cli_fallback", xf_ok, ms, xf_d)
+
+
+def main() -> int:
+    results: list[dict[str, Any]] = []
+
+    def record(name: str, ok: bool, ms: float, detail: Any) -> None:
+        results.append({"name": name, "ok": bool(ok), "ms": ms, "detail": detail})
+        mark = "PASS" if ok else "FAIL"
+        print(f"[{mark}] {name} ({ms} ms)", flush=True)
+
+    _check_installation(record)
+    _check_crawl_commands(record)
+    _check_search_cli(record)
+    _check_browser_health(record)
+    _check_channel_commands(record)
+    _check_local_mcp(record)
+    _check_engine_commands(record)
+    _check_search_bridge(record)
+    _check_wsl_tests(record)
+    _check_document_and_search_tools(record)
+    _check_installed_wrappers(record)
+    _check_remote_mcp(record)
+    _check_local_fallback(record)
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     report_path = LOGS_DIR / "selftest-report.json"
