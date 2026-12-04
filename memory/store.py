@@ -339,9 +339,9 @@ class MemoryStore:
 
     def _recover_vectors(self) -> bool:
         """Finish durable work left by a failed embedder or an interrupted writer."""
-        if not self._vectors.pending():
-            return True
         limit = self.db.execute("SELECT MAX(passage_id) FROM memory_vectors WHERE embedding IS NULL").fetchone()[0]
+        if limit is None:
+            return True
         while True:
             rows = self.db.execute(
                 """SELECT v.passage_id,v.pending_text,p.heading,p.text,d.title,d.domain FROM memory_vectors v
@@ -349,7 +349,7 @@ class MemoryStore:
                    WHERE v.embedding IS NULL AND v.passage_id<=? ORDER BY v.passage_id LIMIT 64""", (limit,)
             ).fetchall()
             if not rows:
-                return True
+                return not self._vectors.pending()
             texts = [
                 context if context is not None else self._passage_context(title, domain, heading, body)
                 for _, context, heading, body, title, domain in rows

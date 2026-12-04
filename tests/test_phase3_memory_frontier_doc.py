@@ -169,7 +169,8 @@ def test_memory_reopens_legacy_fts_with_existing_rows(tmp_path: Path):
         reopened.close()
 
 
-def test_memory_superseded_embeddings_do_not_leave_orphans(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("defer_replacement", [False, True])
+def test_memory_superseded_embeddings_do_not_leave_orphans(tmp_path: Path, monkeypatch, defer_replacement):
     first = memory_store.MemoryStore(tmp_path, vector_backend="sqlite-vec")
     second = memory_store.MemoryStore(tmp_path, vector_backend="sqlite-vec")
     try:
@@ -178,13 +179,17 @@ def test_memory_superseded_embeddings_do_not_leave_orphans(tmp_path: Path, monke
         page = Page(url="https://example.org/race", status=200, markdown="Initial catalog of northern European corn varieties.")
         replacement = Page(url=page.url, status=200, markdown="Current publication covering hydraulic valve inspection.")
         embed = first._embed_batch
+        if defer_replacement:
+            monkeypatch.setattr(second, "_recover_vectors", lambda: False)
 
         def supersede(texts, *, is_query=False):
             assert second.ingest_page(replacement)["ingested"]
             return embed(texts, is_query=is_query)
 
         monkeypatch.setattr(first, "_embed_batch", supersede)
-        first.ingest_page(page)
+        assert first.ingest_page(page)["vector_ready"] is (not defer_replacement)
+        monkeypatch.setattr(first, "_embed_batch", embed)
+        assert first._recover_vectors()
         ids = first.db.execute("SELECT passage_id FROM passage_vecs").fetchall()
         assert ids == first.db.execute("SELECT id FROM passages").fetchall()
         assert len(ids) == 1
