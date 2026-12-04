@@ -237,6 +237,93 @@ def test_frontier_dedup_uses_current_rows_after_migration_and_detach(tmp_path, m
         f.close()
 
 
+def test_batch_lease_skips_active_and_refuses_stale_token_after_reset(tmp_path, monkeypatch):
+    from crawl import crawl as cli
+
+    url = "https://corpus.example/doc"
+    rows = [(url, 0)]
+    a, b = Frontier(tmp_path / "state.db"), Frontier(tmp_path / "state.db")
+    try:
+        token, claimed = a.claim_explicit_batch(rows, resume=False)
+        assert claimed == rows
+        assert b.claim_explicit_batch(rows, resume=False)[1] == []
+        b.reset_for_fresh()
+        assert b.claim_explicit_batch(rows, resume=False)[1] == rows
+        monkeypatch.setattr(cli, "fetch", lambda *a, **kw: pytest.fail("stale network attempt"))
+        results = asyncio.run(cli._run_pool(
+            rows, frontier=a, lease_token=token, robots=None, engine="fixture", conc=1, rate=0,
+            outdir=tmp_path / "pages", quiet=True,
+        ))
+        assert results == [{"url": url, "lease_lost": True}]
+        b.mark(url, "done")
+        assert b.claim_explicit_batch(rows, resume=True)[1] == []
+        assert b.claim_explicit_batch(rows, resume=False)[1] == rows
+    finally:
+        a.close()
+        b.close()
+
+
+@pytest.mark.parametrize("result_kind", ["page", "retry", "dead", "exception", "robots"])
+def test_reclaimed_worker_cannot_publish(tmp_path, monkeypatch, result_kind):
+    from crawl import crawl as cli
+
+    url = "https://corpus.example/document"
+    child = "https://corpus.example/from-stale-worker"
+    old, new = Frontier(tmp_path / "queue.db"), Frontier(tmp_path / "queue.db")
+    output = tmp_path / "pages"
+    try:
+        old.add(url, 1)
+        stale_token, rows = old.claim_pending_batch(1)
+        replacement = []
+
+        def take_over():
+            new.db.execute("UPDATE urls SET started_at=0 WHERE url=?", (url,))
+            assert new.reclaim_stale() == 1
+            token, claimed = new.claim_pending_batch(1)
+            assert claimed == rows
+            replacement.append(token)
+
+        def fetch(*args, **kwargs):
+            take_over()
+            if result_kind == "exception":
+                raise ValueError("failed locally")
+            status = {"page": 200, "retry": 429, "dead": 404}[result_kind]
+            return cli.Page(url, status=status, engine="fixture", markdown="stale text", links=[child])
+
+        class Deny:
+            def allowed(self, _):
+                take_over()
+                return False
+
+        monkeypatch.setattr(cli, "fetch", fetch)
+        opts = dict(engine="fixture", conc=1, rate=0, outdir=output, quiet=True)
+        rejected = asyncio.run(cli._run_pool(
+            rows, frontier=old, lease_token=stale_token, robots=Deny() if result_kind == "robots" else None, **opts,
+        ))
+        assert rejected == [{"url": url, "lease_lost": True}]
+        old.mark(url, "dead")
+        assert not old.requeue_if_retriable(url)
+        old.save_page(url, "stale.md", "stale", 123)
+        assert new.stats() == {"running": 1}
+        for table in ("pages", "host_politeness"):
+            assert not new.db.execute(f"SELECT 1 FROM {table}").fetchone()
+        assert not new.db.execute("SELECT val FROM meta WHERE key='counter'").fetchone()
+        assert not output.exists() and not (tmp_path / "pages.jsonl").exists()
+
+        monkeypatch.setattr(cli, "fetch", lambda *a, **k: cli.Page(url, status=200, markdown="accepted text"))
+        accepted = asyncio.run(cli._run_pool(
+            rows, frontier=new, lease_token=replacement[0], robots=None, **opts,
+        ))
+        assert len(accepted) == 1
+        assert "accepted text" in Path(accepted[0]["path"]).read_text(encoding="utf8")
+        index = (tmp_path / "pages.jsonl").read_text(encoding="utf8").splitlines()
+        assert len(index) == 1 and json.loads(index[0])["url"] == url
+        assert new.stats() == {"done": 1}
+    finally:
+        old.close()
+        new.close()
+
+
 def test_crawl_mcp_server_registers_10_tools_and_blocks_ssrf() -> None:
     tools = crawl_mcp.mcp._tool_manager._tools  # type: ignore[attr-defined]
     expected = {

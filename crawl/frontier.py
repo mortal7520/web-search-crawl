@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 
 from core.net_guard import NetGuardError
@@ -126,10 +127,16 @@ def score_url(
     return round(score, 4)
 
 
+class LeaseLost(Exception):
+    """The URL was released or claimed again before this worker finished."""
+
+
 class Frontier:
     def __init__(self, path: Path, *, lease_sec: float = 300.0):
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._owner = uuid.uuid4().hex
+        self._publishing = None
         self._bandit_ready = False
         self.db = sqlite3.connect(
             str(path),
@@ -153,7 +160,7 @@ class Frontier:
             """CREATE TABLE IF NOT EXISTS urls(
                    url TEXT PRIMARY KEY, depth INT, status TEXT, engine TEXT,
                    title TEXT, sha TEXT, err TEXT, ts REAL,
-                   started_at REAL, attempts INT DEFAULT 0,
+                   started_at REAL, attempts INT DEFAULT 0, lease_token TEXT,
                    host TEXT DEFAULT '', priority REAL DEFAULT 0.0,
                    simhash TEXT DEFAULT '', next_allowed_at REAL DEFAULT 0.0)"""
         )
@@ -161,6 +168,7 @@ class Frontier:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(urls)").fetchall()}
         for col, declaration in (
             ("started_at", "REAL"),
+            ("lease_token", "TEXT"),
             ("attempts", "INT DEFAULT 0"),
             ("host", "TEXT DEFAULT ''"),
             ("priority", "REAL DEFAULT 0.0"),
@@ -209,15 +217,42 @@ class Frontier:
     @contextlib.contextmanager
     def _transaction(self):
         """Keep multi-statement updates atomic across threads and other SQLite connections."""
-        with self._lock, self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            yield
+        with self._lock:
+            if self.db.in_transaction:
+                yield
+                return
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                yield
+
+    def require_claim(self, url: str, token: str) -> None:
+        with self._lock:
+            current = self.db.execute(
+                "SELECT 1 FROM urls WHERE url=? AND status='running' AND lease_token=?", (url, token),
+            ).fetchone()
+            if not current:
+                raise LeaseLost(url)
+
+    @contextlib.contextmanager
+    def publish_claim(self, url: str, token: str):
+        """Fence SQLite and local output publication against reclamation by another writer."""
+        with self._transaction():
+            self.require_claim(url, token)
+            self._publishing = token
+            try:
+                yield
+            finally:
+                self._publishing = None
+
+    def _owns_token(self, token: str | None) -> bool:
+        # Unclaimed rows support administrative/legacy writes. Claimed rows belong to their owner.
+        return token is None or token == self._publishing or token.startswith(self._owner + ":")
 
     def reclaim_stale(self, *, lease_sec: float = 300.0) -> int:
         cutoff = time.time() - max(1.0, float(lease_sec))
         with self._lock:
             return self.db.execute(
-                "UPDATE urls SET status='pending', started_at=NULL, err='reclaimed_stale_lease' "
+                "UPDATE urls SET status='pending', started_at=NULL, lease_token='expired', err='reclaimed_stale_lease' "
                 "WHERE status='running' AND (started_at IS NULL OR started_at < ?)",
                 (cutoff,),
             ).rowcount
@@ -292,16 +327,37 @@ class Frontier:
 
     def claim_pending(self, limit: int) -> list[tuple[str, int]]:
         """Atomically select and mark up to `limit` pending URLs as running respecting Best-First & host politeness."""
+        return self.claim_pending_batch(limit)[1]
+
+    def claim_pending_batch(self, limit: int) -> tuple[str, list[tuple[str, int]]]:
+        token = self._owner + ":" + uuid.uuid4().hex
         if limit <= 0:
-            return []
+            return token, []
         with self._transaction():
             rows = self.pending(limit)
             now = time.time()
             self.db.executemany(
-                "UPDATE urls SET status='running', started_at=?, attempts=COALESCE(attempts,0)+1 WHERE url=?",
-                ((now, url) for url, _ in rows),
+                "UPDATE urls SET status='running', started_at=?, lease_token=?, attempts=COALESCE(attempts,0)+1 WHERE url=?",
+                ((now, token, url) for url, _ in rows),
             )
-            return rows
+            return token, rows
+
+    def claim_explicit_batch(self, rows: list[tuple[str, int]], *, resume: bool) -> tuple[str, list[tuple[str, int]]]:
+        """Claim requested batch inputs in order, preserving explicit reruns of completed URLs."""
+        token = self._owner + ":" + uuid.uuid4().hex
+        claimed = []
+        now = time.time()
+        with self._transaction():
+            for url, depth in rows:
+                self.add(url, depth, filter_traps=False)
+                cur = self.db.execute(
+                    """UPDATE urls SET status='running', started_at=?, lease_token=?, attempts=COALESCE(attempts,0)+1
+                       WHERE url=? AND status!='running' AND (?=0 OR status NOT IN ('done','skip'))""",
+                    (now, token, url, resume),
+                )
+                if cur.rowcount:
+                    claimed.append((url, depth))
+        return token, claimed
 
     def record_host_throttle(
         self,
@@ -358,9 +414,9 @@ class Frontier:
         """Return throttled URL back to 'pending' when attempts < max_attempts, else mark 'dead'."""
         with self._transaction():
             row = self.db.execute(
-                "SELECT attempts FROM urls WHERE url=? AND status IN ('pending','running')", (url,),
+                "SELECT attempts, lease_token FROM urls WHERE url=? AND status IN ('pending','running')", (url,),
             ).fetchone()
-            if row is None:
+            if row is None or not self._owns_token(row[1]):
                 return False
             retry = int(row[0] or 0) < max(1, int(max_attempts))
             self.db.execute(
@@ -389,12 +445,13 @@ class Frontier:
     def mark(self, url: str, status: str, engine="", title="", digest="", err="", simhash: str = "") -> None:
         bf = self._bandit()
         with self._transaction():
-            changed = self.db.execute(
+            row = self.db.execute("SELECT lease_token FROM urls WHERE url=?", (url,)).fetchone()
+            if row is None or not self._owns_token(row[0]):
+                return
+            self.db.execute(
                 "UPDATE urls SET status=?,engine=?,title=?,sha=?,err=?,ts=?,simhash=COALESCE(NULLIF(?, ''), simhash) WHERE url=?",
                 (status, engine, title[:300], digest, err[:500], time.time(), simhash, url),
             )
-            if not changed.rowcount:
-                return
             if bf is not None and status in ("done", "skip", "dead"):
                 is_dup = err == "simhash_near_dup"
                 rew = 1.0 if status == "done" else (0.05 if is_dup else 0.0)
@@ -413,7 +470,10 @@ class Frontier:
             self.db.execute("DELETE FROM meta WHERE key='counter'")
 
     def save_page(self, url: str, md_path: str, digest: str, nbytes: int) -> None:
-        with self._lock:
+        with self._transaction():
+            row = self.db.execute("SELECT lease_token FROM urls WHERE url=?", (url,)).fetchone()
+            if row and not self._owns_token(row[0]):
+                return
             self.db.execute(
                 "INSERT OR REPLACE INTO pages(url,md_path,sha,bytes,ts) VALUES(?,?,?,?,?)",
                 (url, md_path, digest, nbytes, time.time()),
