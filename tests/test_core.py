@@ -93,6 +93,24 @@ def test_subproc_timeout_and_output_cap():
     assert err == b""
 
 
+def test_file_lock_allows_nested_owner_and_bounds_contending_thread(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "nested.lock"
+
+    def contend():
+        with locking.file_lock(path, timeout=0.05):
+            return True
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with locking.file_lock(path):
+            with locking.file_lock(path, timeout=0):
+                future = pool.submit(contend)
+                with pytest.raises(TimeoutError, match="acquiring lock"):
+                    future.result(timeout=2)
+        assert pool.submit(contend).result(timeout=2)
+
+
 def test_locking_multiprocess_no_lost_updates(tmp_path):
     lock_p = tmp_path / ".lock"
     data_p = tmp_path / "counter.json"

@@ -11,65 +11,56 @@ import threading
 import time
 from typing import Any, Iterator
 
-_THREAD_LOCKS: dict[str, threading.RLock] = {}
-_REGISTRY_LOCK = threading.Lock()
-
-
-def _thread_lock_for(path: Path) -> threading.RLock:
-    key = str(path.resolve())
-    with _REGISTRY_LOCK:
-        lk = _THREAD_LOCKS.get(key)
-        if lk is None:
-            lk = threading.RLock()
-            _THREAD_LOCKS[key] = lk
-        return lk
+_HELD = threading.local()
 
 
 @contextlib.contextmanager
 def file_lock(lock_path: str | Path, *, timeout: float = 15.0) -> Iterator[None]:
-    """Cross-process + intra-process advisory lock using msvcrt on Windows, fcntl on POSIX."""
-    p = Path(lock_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tlock = _thread_lock_for(p)
-    with tlock:
+    """Hold a reentrant advisory lock until context exit, with a bounded wait."""
+    path = Path(lock_path).resolve()
+    if not hasattr(_HELD, "paths"):
+        _HELD.paths = set()
+    key = (os.getpid(), path)
+    if key in _HELD.paths:
+        yield
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, timeout)
+    # Separate opens contend in the OS even when the callers are in the same process.
+    # Closing the handle releases its lock on both platforms, including on exceptions.
+    with path.open("a+b") as handle:
         if os.name == "nt":
             import msvcrt
+            handle.seek(0)
 
-            with open(p, "a+b") as handle:
-                handle.seek(0, os.SEEK_END)
-                if handle.tell() == 0:
-                    handle.write(b"\0")
-                    handle.flush()
-                handle.seek(0)
-                deadline = time.monotonic() + max(0.5, timeout)
-                locked = False
-                while True:
-                    try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                        locked = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError(f"Timed out acquiring lock {p}")
-                        time.sleep(0.015)
-                try:
-                    yield
-                finally:
-                    if locked:
-                        with contextlib.suppress(OSError):
-                            handle.seek(0)
-                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            def acquire():
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
+            with contextlib.suppress(OSError):
+                os.fchmod(handle.fileno(), 0o600)
 
-            with open(p, "a+", encoding="utf-8") as handle:
-                with contextlib.suppress(OSError):
-                    os.chmod(handle.name, 0o600)
-                fcntl.flock(handle, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle, fcntl.LOCK_UN)
+            def acquire():
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        while True:
+            try:
+                acquire()
+                break
+            except (PermissionError, BlockingIOError):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out acquiring lock {path}") from None
+                time.sleep(min(0.015, remaining))
+        _HELD.paths.add(key)
+        try:
+            yield
+        finally:
+            _HELD.paths.remove(key)
+            # POSIX children may still have an inherited descriptor after fork.
+            if os.name != "nt":
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8") -> Path:
