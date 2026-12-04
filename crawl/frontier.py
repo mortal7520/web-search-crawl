@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
+import logging
 import os
 import random
 import re
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from core.locking import atomic_write_text
@@ -131,7 +137,132 @@ def score_url(
 
 
 class PagePublicationError(RuntimeError):
-    """A committed page is waiting for its local files to be published."""
+    """Local page files require recovery before publication can proceed."""
+
+
+@dataclass(frozen=True)
+class _LogTail:
+    offset: int
+    separator: bytes = b""
+    damaged: bytes = b""
+    anchor: bytes = b""
+
+
+_MAX_UNTERMINATED_RECORD = 1024 * 1024  # pages.jsonl contains page metadata, not the page body.
+
+
+def _regular_file(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Expected a regular file, not a link or reparse point: {path}")
+    return info
+
+
+def _inspect_jsonl_tail(path: Path, end: int | None = None) -> _LogTail:
+    """Only read the last record when the ordinary final newline is missing."""
+    try:
+        identity = _regular_file(path)
+        stream = path.open("rb")
+    except FileNotFoundError:
+        if end:
+            raise
+        return _LogTail(0)
+    with stream:
+        if not os.path.samestat(identity, os.fstat(stream.fileno())):
+            raise ValueError(f"JSONL file changed during inspection: {path}")
+        size = stream.seek(0, os.SEEK_END)
+        if end is None:
+            end = size
+        elif not 0 <= end <= size:
+            raise ValueError(f"Missing recorded JSONL offset {end} in {path}")
+        if not end:
+            return _LogTail(0)
+        stream.seek(end - 1)
+        if stream.read(1) == b"\n":
+            return _LogTail(end)
+
+        start = end
+        floor = max(0, end - _MAX_UNTERMINATED_RECORD - 1)
+        while start > floor:
+            count = min(start - floor, 8192)
+            start -= count
+            stream.seek(start)
+            sep = stream.read(count).rfind(b"\n")
+            if sep >= 0:
+                start += sep + 1
+                break
+        if end - start > _MAX_UNTERMINATED_RECORD:
+            raise PagePublicationError(f"Unterminated JSONL record exceeds 1 MiB; preserved in {path} (end byte {end})")
+        stream.seek(start)
+        record = stream.read(end - start)
+
+        def reject_constant(value: str):
+            raise ValueError(f"Invalid JSON constant {value}")
+
+        try:
+            json.loads(record.decode("utf-8"), parse_int=str, parse_float=str, parse_constant=reject_constant)
+        except ValueError:
+            anchor_len = min(start, 128)
+            stream.seek(start - anchor_len)
+            return _LogTail(start, damaged=record, anchor=stream.read(anchor_len))
+        except RecursionError as exc:
+            raise PagePublicationError(f"Cannot verify deeply nested JSON at byte {start} of {path}") from exc
+        return _LogTail(end, separator=b"\n")
+
+
+def _preserve_tail(path: Path, original: bytes) -> os.stat_result:
+    """Publish a complete binary copy without replacing an existing quarantine file."""
+    try:
+        _regular_file(path)
+    except FileNotFoundError:
+        fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".jsonl-tail-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(original)
+                output.flush()
+                os.fsync(output.fileno())
+            try:
+                if os.name == "nt":
+                    os.rename(temp, path)  # Windows rename refuses an existing destination.
+                else:
+                    os.link(temp, path)
+            except FileExistsError:
+                pass  # Verify the competing copy below.
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    backup = _regular_file(path)
+    with path.open("rb") as existing:
+        if not os.path.samestat(backup, os.fstat(existing.fileno())) or existing.read(len(original) + 1) != original:
+            raise ValueError(f"Conflicting quarantine file: {path}")
+    return backup
+
+
+def _recover_jsonl_tail(path: Path, offset: int, anchor: bytes, damaged: bytes, inflight: bytes) -> Path:
+    digest = hashlib.sha256(damaged).hexdigest()
+    quarantine = path.with_name(f"{path.name}.tail-{offset}-{digest}.bin")
+    expected = damaged + inflight
+    identity = _regular_file(path)
+    with path.open("r+b") as log:
+        def checked_size() -> int:
+            size = log.seek(0, os.SEEK_END)
+            if (size not in (offset, offset + len(expected)) or not os.path.samestat(identity, os.fstat(log.fileno()))
+                    or not os.path.samestat(identity, _regular_file(path))):
+                raise ValueError(f"Log changed before recovery at byte {offset}: {path}")
+            log.seek(offset - len(anchor))
+            if log.read(len(anchor)) != anchor or (size > offset and log.read(len(expected)) != expected):
+                raise ValueError(f"Log content changed before recovery at byte {offset}: {path}")
+            return size
+
+        if checked_size() == offset and not quarantine.exists():
+            raise ValueError(f"Missing quarantine for a truncated log: {quarantine}")
+        backup = _preserve_tail(quarantine, damaged)
+        if os.path.samestat(identity, backup) or not os.path.samestat(backup, _regular_file(quarantine)):
+            raise ValueError(f"Quarantine must remain a separate regular file: {quarantine}")
+        if checked_size() > offset:
+            log.truncate(offset)
+        log.flush()
+        os.fsync(log.fileno())
+    return quarantine
 
 
 def _append_jsonl_at(path: Path, offset: int, line: bytes) -> None:
@@ -216,6 +347,11 @@ class Frontier:
                    id INTEGER PRIMARY KEY, filename TEXT, markdown TEXT NOT NULL,
                    line BLOB NOT NULL, log_offset INTEGER NOT NULL)"""
         )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS jsonl_tail_repair(
+                   id INTEGER PRIMARY KEY CHECK(id=1), log_offset INTEGER NOT NULL,
+                   anchor BLOB NOT NULL, damaged BLOB NOT NULL, inflight BLOB NOT NULL DEFAULT x'')"""
+        )
         # v1 archives, including ones upgraded by older releases, may still lack host keys.
         if not self.db.execute("SELECT 1 FROM meta WHERE key='hosts_backfilled'").fetchone():
             self.db.create_function("frontier_host", 1, domain_of)
@@ -258,16 +394,19 @@ class Frontier:
         """Fence SQLite and local output publication against reclamation by another writer."""
         with self._transaction():
             self.require_claim(url, token)
-            self._publishing = token
+            previous = self._publishing
+            self._publishing = (url, token)
             try:
                 yield
             finally:
-                self._publishing = None
+                self._publishing = previous
 
-    def _owns_token(self, url: str, token: str | None) -> bool:
-        if token is None:
-            return url not in self._legacy_pending
-        return token == self._publishing or token.startswith(self._legacy_owner)
+    def _require_mutation_claim(self, url: str, token: str | None) -> None:
+        if token is None and url not in self._legacy_pending:
+            return
+        if token is not None and (token.startswith(self._legacy_owner) or self._publishing == (url, token)):
+            return
+        raise LeaseLost("The claim is no longer owned here; batch writes require publish_claim(url, token)")
 
     def reclaim_stale(self, *, lease_sec: float = 300.0) -> int:
         cutoff = time.time() - max(1.0, float(lease_sec))
@@ -444,9 +583,12 @@ class Frontier:
         """Return throttled URL back to 'pending' when attempts < max_attempts, else mark 'dead'."""
         with self._transaction():
             row = self.db.execute(
-                "SELECT attempts, lease_token FROM urls WHERE url=? AND status IN ('pending','running')", (url,),
+                "SELECT attempts, lease_token, status FROM urls WHERE url=?", (url,),
             ).fetchone()
-            if row is None or not self._owns_token(url, row[1]):
+            if row is None:
+                return False
+            self._require_mutation_claim(url, row[1])
+            if row[2] not in ("pending", "running"):
                 return False
             retry = int(row[0] or 0) < max(1, int(max_attempts))
             self.db.execute(
@@ -478,8 +620,9 @@ class Frontier:
         bf = self._bandit()
         with self._transaction():
             row = self.db.execute("SELECT lease_token FROM urls WHERE url=?", (url,)).fetchone()
-            if row is None or not self._owns_token(url, row[0]):
+            if row is None:
                 return
+            self._require_mutation_claim(url, row[0])
             self.db.execute(
                 "UPDATE urls SET status=?,engine=?,title=?,sha=?,err=?,ts=?,simhash=COALESCE(NULLIF(?, ''), simhash) WHERE url=?",
                 (status, engine, title[:300], digest, err[:500], time.time(), simhash, url),
@@ -512,32 +655,62 @@ class Frontier:
     def save_page(self, url: str, md_path: str, digest: str, nbytes: int) -> None:
         with self._transaction():
             row = self.db.execute("SELECT lease_token FROM urls WHERE url=?", (url,)).fetchone()
-            if row and not self._owns_token(url, row[0]):
-                return
+            if row:
+                self._require_mutation_claim(url, row[0])
             self.db.execute(
                 "INSERT OR REPLACE INTO pages(url,md_path,sha,bytes,ts) VALUES(?,?,?,?,?)",
                 (url, md_path, digest, nbytes, time.time()),
             )
 
+    def _inspect_or_plan_repair(self, log: Path) -> _LogTail:
+        """Record the exact bytes and a prefix anchor before changing either file."""
+        tail = _inspect_jsonl_tail(log)
+        if tail.damaged:
+            self.db.execute(
+                "INSERT INTO jsonl_tail_repair(id,log_offset,anchor,damaged) VALUES(1,?,?,?)",
+                (tail.offset, tail.anchor, tail.damaged),
+            )
+        return tail
+
+    def _repair_legacy_separator(self, log: Path, ident: int, offset: int, line: bytes) -> bool:
+        """Older journals prepended LF even to damaged records. Relocate only a proven pending prefix."""
+        tail = _inspect_jsonl_tail(log, end=offset)
+        if not tail.damaged:
+            return False
+        with log.open("rb") as source:
+            extra = source.seek(0, os.SEEK_END) - offset
+            if not 0 <= extra <= min(len(line), _MAX_UNTERMINATED_RECORD - len(tail.damaged)):
+                raise ValueError(f"Unexpected data after recorded JSONL offset {offset}")
+            source.seek(offset)
+            inflight = source.read(extra)
+            if not line.startswith(inflight):
+                raise ValueError(f"Conflicting data after recorded JSONL offset {offset}")
+        self.db.execute(
+            "INSERT INTO jsonl_tail_repair(id,log_offset,anchor,damaged,inflight) VALUES(1,?,?,?,?)",
+            (tail.offset, tail.anchor, tail.damaged, inflight),
+        )
+        self.db.execute("UPDATE page_publications SET log_offset=?,line=? WHERE id=?", (tail.offset, line[1:], ident))
+        self.db.execute("UPDATE page_publications SET log_offset=log_offset-? WHERE id>?", (len(tail.damaged) + 1, ident))
+        return True
+
     def stage_page_file(self, outdir: Path, filename: str, markdown: str, line: bytes) -> None:
         """Queue filesystem publication inside the transaction accepting this result."""
         with self._transaction():
+            if self._publishing is None:
+                raise LeaseLost("Page publication requires publish_claim(url, token)")
             tail = self.db.execute(
                 "SELECT log_offset + length(line) FROM page_publications ORDER BY id DESC LIMIT 1"
             ).fetchone()
             if tail:
                 offset = tail[0]
             else:
-                log_path = outdir.parent / "pages.jsonl"
-                try:
-                    with log_path.open("rb") as log:
-                        offset = log.seek(0, os.SEEK_END)
-                        if offset:
-                            log.seek(-1, os.SEEK_END)
-                            if log.read(1) != b"\n":
-                                line = b"\n" + line
-                except FileNotFoundError:
-                    offset = 0
+                repair = self.db.execute("SELECT log_offset FROM jsonl_tail_repair WHERE id=1").fetchone()
+                if repair:
+                    offset = repair[0]
+                else:
+                    existing = self._inspect_or_plan_repair(outdir.parent / "pages.jsonl")
+                    offset = existing.offset
+                    line = existing.separator + line
             self.db.execute(
                 "INSERT INTO page_publications(filename,markdown,line,log_offset) VALUES(?,?,?,?)",
                 (filename, markdown, line, offset),
@@ -545,19 +718,30 @@ class Frontier:
 
     def flush_page_files(self, outdir: Path) -> None:
         """Replay only pending publications, serializing acknowledgements and JSONL writes."""
+        log = outdir.parent / "pages.jsonl"
         try:
             while True:
                 with self._transaction():
+                    repair = self.db.execute("SELECT log_offset,anchor,damaged,inflight FROM jsonl_tail_repair WHERE id=1").fetchone()
+                    if repair:
+                        saved = _recover_jsonl_tail(log, *repair)
+                        self.db.execute("DELETE FROM jsonl_tail_repair WHERE id=1")
+                        logging.getLogger(__name__).warning("Recovered %s from byte %d; preserved tail in %s", log, repair[0], saved)
+                        continue
                     row = self.db.execute(
                         "SELECT id,filename,markdown,line,log_offset FROM page_publications ORDER BY id LIMIT 1"
                     ).fetchone()
-                    if row is None:
-                        return
+                    if row is None or row[1] is None:
+                        if self._inspect_or_plan_repair(log).damaged:
+                            continue  # Commit the repair intent before touching the log.
+                        if row is None:
+                            return
                     ident, filename, markdown, line, offset = row
-                    log = outdir.parent / "pages.jsonl"
                     if filename is None:
                         log.unlink(missing_ok=True)
                     else:
+                        if line.startswith(b"\n") and self._repair_legacy_separator(log, ident, offset, line):
+                            continue
                         if not re.fullmatch(r"[0-9]{4,}_[A-Za-z0-9._-]+_[a-f0-9]{8}\.md", filename):
                             raise ValueError("invalid page filename in publication journal")
                         atomic_write_text(outdir / filename, markdown)
