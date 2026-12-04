@@ -499,6 +499,140 @@ def _invoke_read(read_fn: Callable[..., Any], url: str, max_chars: int, remainin
     return read_fn(url, **kwargs)
 
 
+def _bind_claims(
+    claims: List[Dict[str, Any]], documents: List[Dict[str, Any]], *, version: int,
+) -> List[Dict[str, Any]]:
+    """Bind declared or implicit quotes to document offsets in the versioned result schema."""
+    missing_suffix = " in this plan" if version == 1 else ""
+    warning = (
+        "quote_matched indicates exact verbatim string presence in source text only; semantic truth, factual correctness, or user-declared relations cannot be verified without an LLM/human judge."
+        if version == 1 else
+        "quote_matched verifies verbatim string presence only; cross-source semantic truth requires synthesis review."
+    )
+    claims_results: List[Dict[str, Any]] = []
+    for claim in claims:
+        cid = claim["id"]
+        ctext = claim["text"]
+        target_qid = claim["question_id"]
+        declared_evidences = claim.get("evidence", [])
+        verified_evidences: List[Dict[str, Any]] = []
+        unbound_reasons: List[str] = []
+
+        if declared_evidences:
+            for ev in declared_evidences:
+                src_url = ev["source_url"]
+                quote = ev["quote"]
+                cstart = ev.get("char_start")
+                cend = ev.get("char_end")
+                rel = ev.get("relation")
+                matched_doc = next(
+                    (d for d in documents if d["source_url"] == src_url or d.get("resolved_url") == src_url),
+                    None,
+                )
+                if matched_doc is None:
+                    unbound_reasons.append(f"Evidence source_url '{src_url}' was not successfully read{missing_suffix}")
+                    verified_evidences.append({
+                        "source_url": src_url,
+                        "quote": quote,
+                        "status": "unbound",
+                        "user_declared_relation": rel,
+                        "unbound_reason": f"Source URL '{src_url}' was not read",
+                    })
+                    continue
+
+                doc_body = matched_doc["text"]
+                doc_offset = matched_doc.get("offset", 0)
+                matched_range = None
+                if cstart is not None and cend is not None:
+                    rel_s, rel_e = cstart - doc_offset, cend - doc_offset
+                    if 0 <= rel_s <= rel_e <= len(doc_body) and doc_body[rel_s:rel_e] == quote:
+                        matched_range = [cstart, cend]
+                    else:
+                        unbound_reasons.append(f"Character range [{cstart}:{cend}] did not match quote in '{src_url}'")
+                        verified_evidences.append({
+                            "source_url": src_url,
+                            "quote": quote,
+                            "status": "unbound",
+                            "user_declared_relation": rel,
+                            "unbound_reason": f"Character range [{cstart}:{cend}] did not match quote",
+                        })
+                        continue
+                else:
+                    pos = doc_body.find(quote)
+                    if pos != -1:
+                        matched_range = [doc_offset + pos, doc_offset + pos + len(quote)]
+                    else:
+                        unbound_reasons.append(f"Quote not found verbatim in read body of '{src_url}'")
+                        verified_evidences.append({
+                            "source_url": src_url,
+                            "quote": quote,
+                            "status": "unbound",
+                            "user_declared_relation": rel,
+                            "unbound_reason": f"Quote not found verbatim in '{src_url}'",
+                        })
+                        continue
+
+                matched_block_id = None
+                if matched_range:
+                    abs_s, abs_e = matched_range
+                    for p in matched_doc.get("passages", []):
+                        if (p.get("char_start", 0) <= abs_s and abs_e <= p.get("char_end", 0)) or quote in p.get("text", ""):
+                            matched_block_id = p.get("block_id")
+                            break
+                ev_entry: Dict[str, Any] = {
+                    "doc_id": matched_doc["doc_id"],
+                    "source_url": src_url,
+                    "quote": quote,
+                    "char_range": matched_range,
+                    "offset_unit": "unicode_codepoints",
+                    "status": "quote_matched",
+                    "user_declared_relation": rel,
+                }
+                if matched_block_id:
+                    ev_entry["block_id"] = matched_block_id
+                verified_evidences.append(ev_entry)
+        else:
+            relevant_docs = [d for d in documents if target_qid in d["question_ids"]]
+            found = False
+            for doc in relevant_docs:
+                pos = doc["text"].find(ctext)
+                if pos != -1:
+                    doc_off = doc.get("offset", 0)
+                    abs_s = doc_off + pos
+                    abs_e = abs_s + len(ctext)
+                    mp = next((p for p in doc["passages"] if p["char_start"] <= abs_s <= p["char_end"]), None)
+                    ev_entry = {
+                        "doc_id": doc["doc_id"],
+                        "source_url": doc["source_url"],
+                        "quote": doc["text"][pos:pos + len(ctext)],
+                        "char_range": [abs_s, abs_e],
+                        "offset_unit": "unicode_codepoints",
+                        "passage_index": mp["index"] if mp else 1,
+                        "status": "quote_matched",
+                        "user_declared_relation": None,
+                    }
+                    if mp and mp.get("block_id"):
+                        ev_entry["block_id"] = mp["block_id"]
+                    verified_evidences.append(ev_entry)
+                    found = True
+                    break
+            if not found:
+                unbound_reasons.append("Claim text was not found verbatim in any read document body")
+
+        has_match = any(e.get("status") == "quote_matched" for e in verified_evidences)
+        cstatus = "quote_matched" if has_match else "unverified"
+        claims_results.append({
+            "claim_id": cid,
+            "text": ctext,
+            "question_id": target_qid,
+            "status": cstatus,
+            "verified_evidence": verified_evidences,
+            "unverified_reason": "; ".join(unbound_reasons) if cstatus == "unverified" else None,
+            "epistemic_warning": warning,
+        })
+    return claims_results
+
+
 def run(
     plan: Dict[str, Any],
     *,
@@ -883,136 +1017,7 @@ def run(
             exc_idx += 1
 
     # 5. Claims verification & evidence binding (default literal match is strictly quote_matched)
-    claims_results: List[Dict[str, Any]] = []
-    for claim in claims:
-        cid = claim["id"]
-        ctext = claim["text"]
-        target_qid = claim["question_id"]
-        declared_evidences = claim.get("evidence", [])
-
-        verified_evidences = []
-        unbound_reasons = []
-
-        if declared_evidences:
-            for ev in declared_evidences:
-                src_url = ev["source_url"]
-                quote = ev["quote"]
-                cstart = ev.get("char_start")
-                cend = ev.get("char_end")
-                rel = ev.get("relation")
-
-                matched_doc = next(
-                    (d for d in documents if d["source_url"] == src_url or d.get("resolved_url") == src_url),
-                    None,
-                )
-
-                if matched_doc is None:
-                    unbound_reasons.append(f"Evidence source_url '{src_url}' was not successfully read in this plan")
-                    verified_evidences.append({
-                        "source_url": src_url,
-                        "quote": quote,
-                        "status": "unbound",
-                        "user_declared_relation": rel,
-                        "unbound_reason": f"Source URL '{src_url}' was not read",
-                    })
-                    continue
-
-                doc_body = matched_doc["text"]
-                doc_offset = matched_doc.get("offset", 0)
-                matched_range = None
-                matched_block_id = None
-
-                if cstart is not None and cend is not None:
-                    rel_s, rel_e = cstart - doc_offset, cend - doc_offset
-                    if 0 <= rel_s <= rel_e <= len(doc_body) and doc_body[rel_s:rel_e] == quote:
-                        matched_range = [cstart, cend]
-
-                    if matched_range is None:
-                        unbound_reasons.append(f"Character range [{cstart}:{cend}] did not match quote in '{src_url}'")
-                        verified_evidences.append({
-                            "source_url": src_url,
-                            "quote": quote,
-                            "status": "unbound",
-                            "user_declared_relation": rel,
-                            "unbound_reason": f"Character range [{cstart}:{cend}] did not match quote",
-                        })
-                        continue
-                else:
-                    pos = doc_body.find(quote)
-                    if pos != -1:
-                        matched_range = [doc_offset + pos, doc_offset + pos + len(quote)]
-                    else:
-                        unbound_reasons.append(f"Quote not found verbatim in read body of '{src_url}'")
-                        verified_evidences.append({
-                            "source_url": src_url,
-                            "quote": quote,
-                            "status": "unbound",
-                            "user_declared_relation": rel,
-                            "unbound_reason": f"Quote not found verbatim in '{src_url}'",
-                        })
-                        continue
-
-                if matched_range:
-                    abs_start, abs_end = matched_range
-                    for p in matched_doc.get("passages", []):
-                        if (p.get("char_start", 0) <= abs_start and abs_end <= p.get("char_end", 0)) or quote in p.get("text", ""):
-                            matched_block_id = p.get("block_id")
-                            break
-
-                ev_entry = {
-                    "doc_id": matched_doc["doc_id"],
-                    "source_url": src_url,
-                    "quote": quote,
-                    "char_range": matched_range,
-                    "offset_unit": "unicode_codepoints",
-                    "status": "quote_matched",
-                    "user_declared_relation": rel,
-                }
-                if matched_block_id:
-                    ev_entry["block_id"] = matched_block_id
-
-                verified_evidences.append(ev_entry)
-        else:
-            # Substring matching against read documents for this question
-            relevant_docs = [d for d in documents if target_qid in d["question_ids"]]
-            found_quote = False
-            for doc in relevant_docs:
-                pos = doc["text"].find(ctext)
-                if pos != -1:
-                    doc_offset = doc.get("offset", 0)
-                    abs_start = doc_offset + pos
-                    abs_end = abs_start + len(ctext)
-                    matched_passage = next((p for p in doc["passages"] if p["char_start"] <= abs_start <= p["char_end"]), None)
-                    ev_entry = {
-                        "doc_id": doc["doc_id"],
-                        "source_url": doc["source_url"],
-                        "quote": doc["text"][pos:pos + len(ctext)],
-                        "char_range": [abs_start, abs_end],
-                        "offset_unit": "unicode_codepoints",
-                        "passage_index": matched_passage["index"] if matched_passage else 1,
-                        "status": "quote_matched",
-                        "user_declared_relation": None,
-                    }
-                    if matched_passage and matched_passage.get("block_id"):
-                        ev_entry["block_id"] = matched_passage["block_id"]
-                    verified_evidences.append(ev_entry)
-                    found_quote = True
-                    break
-            if not found_quote:
-                unbound_reasons.append("Claim text was not found verbatim in any read document body")
-
-        has_quote_match = any(e.get("status") == "quote_matched" for e in verified_evidences)
-        claim_status = "quote_matched" if has_quote_match else "unverified"
-
-        claims_results.append({
-            "claim_id": cid,
-            "text": ctext,
-            "question_id": target_qid,
-            "status": claim_status,
-            "verified_evidence": verified_evidences,
-            "unverified_reason": "; ".join(unbound_reasons) if claim_status == "unverified" else None,
-            "epistemic_warning": "quote_matched indicates exact verbatim string presence in source text only; semantic truth, factual correctness, or user-declared relations cannot be verified without an LLM/human judge.",
-        })
+    claims_results = _bind_claims(claims, documents, version=1)
 
     # 6. Questions coverage tracking
     questions_status = []
