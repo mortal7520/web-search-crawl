@@ -125,6 +125,8 @@ SQLite owns the frontier state, full-text index, and WARC record offsets. The ar
 
 ### Recovery after an interrupted crawl
 
+The crawler and managed deployment scripts use the same lock implementation. Windows locks a byte in the lock file. On a Windows drive mounted by WSL, a Windows PowerShell helper holds that same byte until its Linux owner closes the pipe or exits. The operation reports an error if Windows interop is unavailable. Linux-native filesystems use `flock`.
+
 Each crawl or batch claim has a token. SQLite checks that token inside the writer transaction that accepts the result, updates the counter and queues child URLs. A reclaimed worker can finish an in-flight request, but only the current claim can publish its result. The same transaction records the pending Markdown and JSONL output. On restart the publisher uses the recorded byte offset to finish interrupted output without duplicating a completed line. Recovery applies to writes made with this journal. Repairs to pre-existing damaged output require the original data.
 
 Passage text and its pending embedding input commit together. SQLite stores each completed float32 vector with its passage, adding 512 bytes of vector data at 128 dimensions plus database overhead. The sqlite-vec and USearch search indexes can be reconstructed from those bytes. A USearch writer checkpoints under the SQLite writer lock and records the revision and file hash. A reader that falls behind the retained change log rebuilds its index. First migration or a full rebuild can delay other writers.

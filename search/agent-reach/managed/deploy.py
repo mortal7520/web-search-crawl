@@ -22,12 +22,17 @@ import sys
 import tempfile
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
+
+if __package__:
+    from .wsc_filelock import file_lock
+else:
+    from wsc_filelock import file_lock
 
 SOURCE = Path(__file__).resolve().parent.parent
 DEFAULT_CENTER = SOURCE.parent.parent
@@ -369,17 +374,10 @@ def install(center, wheel, runner=subprocess.run):
 @contextmanager
 def deployment_lock(center):
     lock_path = safe_path(center, 'state/agent-reach-deploy.lock')
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open('a+b') as lock:
+    with ExitStack() as scope:
         try:
-            if os.name == 'nt':
-                import msvcrt
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (BlockingIOError, PermissionError):
+            scope.enter_context(file_lock(lock_path, timeout=0, reentrant=False))
+        except TimeoutError:
             raise DeployError('Another managed deployment is active') from None
         yield
 
