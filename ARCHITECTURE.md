@@ -110,7 +110,7 @@
 
 The primary crawl and the modular pipeline share extraction and persistence components. The registry chooses the active distiller. The JSON daemon and MCP transport both call `daemon.operations.dispatch_op`. Their transport-specific input validation stays at their respective entry points.
 
-| Measurement against commit `0378bc8` | Baseline | Revised |
+| Measurement from `0378bc8` to `bc8cc90` | Baseline | Revised |
 | --- | ---: | ---: |
 | Completed-page SimHash lookup, miss among 50,000 indexed rows | 19.14 ms | 0.0275 ms |
 | Same dataset, hit on the first inserted digest | 0.0270 ms | 0.0168 ms |
@@ -123,4 +123,10 @@ The frontier comparison used a copy of the same populated WAL database on each s
 
 SQLite owns the frontier state, full-text index, and WARC record offsets. The archive writer obtains a database write transaction before appending a gzip member. On a legacy memory database, the first open rebuilds the full-text index once. The write-behind worker retains the configured batching window during normal operation. An explicit flush wakes it immediately and includes work running on a publisher thread.
 
-Two recovery boundaries merit separate changes. A reclaimed frontier lease has no generation token for rejecting late completions from an older worker. Document and vector writes have separate commits, and the USearch snapshot has no cross-process writer coordination. A durable embedding work queue keyed by passage version would allow interrupted updates to resume. Separate process-termination and multiwriter tests are needed before making a recovery guarantee.
+### Recovery after an interrupted crawl
+
+Each crawl or batch claim has a token. SQLite checks that token inside the writer transaction that accepts the result, updates the counter and queues child URLs. A reclaimed worker can finish an in-flight request, but only the current claim can publish its result. The same transaction records the pending Markdown and JSONL output. On restart the publisher uses the recorded byte offset to finish interrupted output without duplicating a completed line. Recovery applies to writes made with this journal. Repairs to pre-existing damaged output require the original data.
+
+Passage text and its pending embedding input commit together. SQLite stores each completed float32 vector with its passage, adding 512 bytes of vector data at 128 dimensions plus database overhead. The sqlite-vec and USearch search indexes can be reconstructed from those bytes. A USearch writer checkpoints under the SQLite writer lock and records the revision and file hash. A reader that falls behind the retained change log rebuilds its index. First migration or a full rebuild can delay other writers.
+
+The recovery tests terminate real processes during file publication and embedding, reopen legacy stores, and exercise concurrent USearch writers and a reader opened before either writer. Sudden loss of power to the host or storage device remains outside the tested conditions.
