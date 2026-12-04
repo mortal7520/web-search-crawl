@@ -424,7 +424,7 @@ def apply(center, source=SOURCE, native=True, installer=install):
                 installer(center, seed)
         except Exception as error:
             try:
-                _rollback(center, backup, installer=installer, force=True)
+                _rollback(center, backup, installer=installer)
             except Exception as restore_error:
                 raise DeployError(f'Deployment failed; recovery required from {backup}; {type(restore_error).__name__}') from error
             raise DeployError('Deployment failed; previous files and native wheel restored') from error
@@ -440,7 +440,7 @@ def rollback(center, backup, *, execute=True, installer=install):
         return _rollback(center, backup, installer=installer)
 
 
-def _rollback(center, backup, *, execute=True, installer=install, force=False):
+def _rollback(center, backup, *, execute=True, installer=install):
     center, backup = Path(center).resolve(), Path(backup).absolute()
     try:
         backup_relative = backup.relative_to(center).as_posix()
@@ -471,7 +471,8 @@ def _rollback(center, backup, *, execute=True, installer=install, force=False):
         if (sha(data) if data is not None else None) != entry.get('sha256'):
             raise DeployError('Backup content hash mismatch')
         current = sha(read(path)) if path.exists() else None
-        if not force and current != entry.get('after_sha256'):
+        # An interrupted apply or rollback can leave either recorded version at each path.
+        if current not in (entry.get('after_sha256'), entry.get('sha256')):
             raise DeployError('Installed target changed after deployment; rollback stopped')
         validated.append((entry, path, data))
     native = meta.get('native')

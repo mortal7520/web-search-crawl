@@ -314,6 +314,28 @@ class MaintenanceTests(unittest.TestCase):
             deploy.rollback(self.center, backup)
         self.assertEqual(before, self.snapshot())
 
+    def test_retry_interrupted_rollback_accepts_restored_files(self):
+        original = self.snapshot()
+        backup = Path(deploy.apply(self.center, self.source, native=False)['backup'])
+        restored = self.center / 'web-tools/platforms/platforms.py'
+        restored.write_bytes(original['web-tools/platforms/platforms.py'])
+        deploy.rollback(self.center, backup)
+        deploy.rollback(self.center, backup)
+        for name, data in original.items():
+            self.assertEqual((self.center / name).read_bytes(), data)
+        self.assertFalse((self.center / deploy.STATE).exists())
+
+    def test_failed_native_install_preserves_intervening_user_edit(self):
+        target = self.center / 'web-tools/platforms/platforms.py'
+
+        def failed_install(center, wheel):
+            target.write_bytes(b'user edit during install')
+            raise RuntimeError('install interrupted')
+
+        with self.assertRaisesRegex(deploy.DeployError, 'recovery required'):
+            deploy.apply(self.center, self.source, installer=failed_install)
+        self.assertEqual(target.read_bytes(), b'user edit during install')
+
     def test_symlink_target_and_outside_backup_are_refused(self):
         target = self.source / 'agent_reach/skill/references'
         self.write(target / 'usage.md', 'fixture')
