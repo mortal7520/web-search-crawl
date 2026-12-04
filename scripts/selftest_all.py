@@ -70,17 +70,17 @@ def _base_env() -> dict[str, str]:
 def _run_cmd(cmd: list[str], *, timeout: float = 180.0, use_cmd: bool = False) -> tuple[int, str, str, int]:
     t0 = time.time()
     actual = ["cmd.exe", "/c", *cmd] if use_cmd else cmd
-    proc = subprocess.run(
-        actual,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        cwd=str(SRC_ROOT),
-        env=_base_env(),
-    )
-    return proc.returncode, proc.stdout, proc.stderr, int((time.time() - t0) * 1000)
+    try:
+        proc = subprocess.run(
+            actual, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, cwd=str(SRC_ROOT), env=_base_env(),
+        )
+        rc, out, err = proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        rc, out, err = 124, "", f"Timed out after {timeout:g} seconds"
+    except OSError as exc:
+        rc, out, err = 127 if isinstance(exc, FileNotFoundError) else 126, "", str(exc)
+    return rc, out, err, int((time.time() - t0) * 1000)
 
 
 class _McpStdioClient:
@@ -160,7 +160,10 @@ def _mcp_handshake(
     call_args: dict[str, Any],
 ) -> tuple[bool, dict[str, Any]]:
     t0 = time.time()
-    client = _McpStdioClient(cmd)
+    try:
+        client = _McpStdioClient(cmd)
+    except OSError as exc:
+        return False, {"stage": "launch", "error": str(exc), "ms": int((time.time() - t0) * 1000)}
     try:
         client.send({
             "jsonrpc": "2.0",
@@ -227,6 +230,14 @@ def _parse_last_json(stdout: str) -> Any:
 Record = Callable[[str, bool, float, Any], None]
 
 
+def _batch_summary(stdout: str) -> dict:
+    try:
+        summary = _parse_last_json(stdout)
+    except ValueError:
+        return {"error": "Invalid batch summary JSON"}
+    return summary if isinstance(summary, dict) else {"error": "Expected a batch summary object"}
+
+
 def _check_installation(record: Record) -> None:
     rc, out, err, ms = _run_cmd([PY_EXE, "-m", "pytest", str(SRC_ROOT / "tests"), "-v"])
     record("pytest_unit", rc == 0, ms, {"exit": rc, "tail": out.splitlines()[-4:]})
@@ -243,10 +254,11 @@ def _check_installation(record: Record) -> None:
     rc, out, err, ms = _run_cmd([PY_EXE, str(SRC_ROOT / "scripts" / "doctor.py")], timeout=60.0)
     try:
         doc_json = _parse_last_json(out)
+        platforms = (doc_json.get("layer1_agent_reach") or {}).get("platforms")
         doc_ok = rc == 0 and bool(doc_json.get("ok"))
     except Exception:
-        doc_json, doc_ok = {"raw": out[-300:]}, False
-    record("unified_doctor", doc_ok, ms, {"exit": rc, "platforms": (doc_json.get("layer1_agent_reach") or {}).get("platforms")})
+        platforms, doc_ok = None, False
+    record("unified_doctor", doc_ok, ms, {"exit": rc, "platforms": platforms})
 
 
 def _check_crawl_commands(record: Record) -> None:
@@ -284,7 +296,7 @@ def _check_crawl_commands(record: Record) -> None:
         ], use_cmd=True)
         jsonl_path = batch_dir / "pages.jsonl"
         rows1 = jsonl_path.read_text(encoding="utf-8").splitlines() if jsonl_path.is_file() else []
-        d1 = _parse_last_json(out1) if out1.strip() else {}
+        d1 = _batch_summary(out1)
 
         rc2, out2, err2, ms2 = _run_cmd([
             "crawl.cmd", "batch",
@@ -295,7 +307,7 @@ def _check_crawl_commands(record: Record) -> None:
             "--resume",
         ], use_cmd=True)
         rows2 = jsonl_path.read_text(encoding="utf-8").splitlines() if jsonl_path.is_file() else []
-        d2 = _parse_last_json(out2) if out2.strip() else {}
+        d2 = _batch_summary(out2)
         batch_ok = rc1 == 0 and rc2 == 0 and d1.get("ok") == 2 and len(rows1) == 2 and d2.get("queued") == 0 and len(rows2) == 2
         record("crawl_batch_resume", batch_ok, ms1 + ms2, {"run1": d1, "run2": d2, "rows1": len(rows1), "rows2": len(rows2)})
 
