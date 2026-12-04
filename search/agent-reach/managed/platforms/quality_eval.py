@@ -171,11 +171,12 @@ def local_git_baseline(ref, repo=None):
     # New snapshots package the implementation natively; older trusted local
     # snapshots retain the pre-merge location. Never execute a compatibility shim
     # as the baseline, since that would import the current extractor instead.
+    prefix = git("rev-parse", "--show-prefix").decode().strip()
     native_path = "agent_reach/reading/content.py"
     legacy_path = "managed/platforms/content.py"
     paths = git("ls-tree", "-r", "--name-only", commit, "--", native_path, legacy_path).decode().splitlines()
     baseline_path = native_path if native_path in paths else legacy_path
-    source = git("show", commit + ":" + baseline_path)
+    source = git("show", commit + ":" + prefix + baseline_path)
     if len(source) > content.MAX_HTML_BYTES:
         raise ValueError("Baseline module size rejected")
     module = types.ModuleType("local_content_baseline")
@@ -244,6 +245,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split", choices=("dev", "holdout", "all"), default="all")
     parser.add_argument("--baseline-ref", help="Explicit local Git snapshot, e.g. d316efa; no fetch")
+    parser.add_argument("--baseline-repo", type=Path, help="Local checkout containing the requested historical ref")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--gate", action="store_true")
     args = parser.parse_args(argv)
@@ -257,7 +259,7 @@ def main(argv=None):
               "limitations": ["synthetic corpus, not web-wide quality", "F1 ignores structure/order/whitespace", "holdout is synthetic, not an independently audited blind set", "no network or browser performance measured"]}
     baseline = None
     if args.baseline_ref:
-        extractor, identity = local_git_baseline(args.baseline_ref)
+        extractor, identity = local_git_baseline(args.baseline_ref, args.baseline_repo)
         baseline = evaluate(extractor, selected, args.repeat)
         result["baseline"] = dict(baseline, **identity)
     if args.gate:

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -254,12 +255,21 @@ class QualityTests(unittest.TestCase):
         self.assertFalse(quality.gate(report, self.manifest)['passed'])
 
     def test_local_baseline_same_inputs_and_exact_commit_identity(self):
-        extractor, identity = quality.local_git_baseline('d316efa')
+        ref = self.manifest['baseline_ref']
+        repo = os.environ.get('WSC_QUALITY_BASELINE_REPO') or Path(__file__).resolve().parents[2]
+        present = quality.subprocess.run(
+            ['git', 'cat-file', '--batch-check=%(objecttype)'], cwd=repo,
+            input=ref + '\n', text=True, check=True, capture_output=True)
+        if present.stdout.strip() == ref + ' missing' and not os.environ.get('WSC_QUALITY_BASELINE_REPO'):
+            self.skipTest('Historical upstream object unavailable; set WSC_QUALITY_BASELINE_REPO to its local checkout')
+        extractor, identity = quality.local_git_baseline(ref, repo)
         self.assertEqual(identity['commit'], 'd316efa2d344fad54e4cbf8d172ea864b132669c')
         fixture = next(f for f in self.fixtures if f['id'] == 'dev-code')
         metrics = quality.score(extractor(fixture['html'], fixture['url']), fixture['gold'])
         self.assertEqual(metrics['f1'], 1.0)
         self.assertFalse(metrics['checks']['code_whitespace'])
+
+    def test_baseline_rejects_symbolic_refs(self):
         for invalid in ('main', '--help', 'HEAD;echo hello'):
             with self.assertRaises(ValueError):
                 quality.local_git_baseline(invalid)
@@ -271,7 +281,7 @@ class QualityTests(unittest.TestCase):
             legacy = root / 'managed/platforms/content.py'
             native.parent.mkdir(parents=True)
             legacy.parent.mkdir(parents=True)
-            native.write_text('def extract_html(html, url=""):\n    return {"text": "snapshot-only"}\n')
+            native.write_bytes(b'def extract_html(html, url=""):\n    return {"text": "snapshot-only"}\n')
             legacy.write_text('raise RuntimeError("legacy shim must not be executed")\n')
             def git(*args):
                 return quality.subprocess.run(

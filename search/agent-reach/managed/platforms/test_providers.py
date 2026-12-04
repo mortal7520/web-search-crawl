@@ -18,7 +18,9 @@ class ProvidersContractTests(unittest.TestCase):
         self.assertEqual(desc["readiness"], "registered")
         providers = desc["providers"]
         expected = {"exa", "github", "crossref", "bilibili", "yt-dlp", "direct", "jina"}
-        self.assertEqual(set(providers.keys()), expected)
+        from agent_reach.reading import search_registry
+        expected.update(search_registry.PLATFORMS[name].provider for name in search_registry.PROTOCOL_PLATFORMS)
+        self.assertEqual(set(providers), expected)
         self.assertIn("readiness_note", desc)
         self.assertIn("registration only", desc["readiness_note"])
         self.assertIn("does not guarantee extraction success", desc["readiness_note"])

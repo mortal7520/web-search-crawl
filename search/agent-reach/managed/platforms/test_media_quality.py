@@ -156,7 +156,7 @@ class TestMediaQuality(unittest.TestCase):
             caption_file.write_text(vtt_content, encoding="utf-8")
             return 0, b"", b""
 
-        with patch.object(media, "_run", side_effect=fake_run):
+        with patch.object(media, "_command", return_value=["fixture-yt-dlp"]), patch.object(media, "_run", side_effect=fake_run):
             res = media.video(
                 "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 validate_url=lambda u: (u, "127.0.0.1"),
@@ -176,7 +176,7 @@ class TestMediaQuality(unittest.TestCase):
         def fake_run(cmd, directory, deadline):
             return 1, b"", b"ERROR: [youtube] dQw4w9WgXcQ: HTTP Error 429: Too Many Requests"
 
-        with patch.object(media, "_run", side_effect=fake_run):
+        with patch.object(media, "_command", return_value=["fixture-yt-dlp"]), patch.object(media, "_run", side_effect=fake_run):
             with self.assertRaises(MediaError) as ctx:
                 media.video(
                     "https://www.youtube.com/watch?v=dQw4w9WgXcQ",

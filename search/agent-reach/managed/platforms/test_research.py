@@ -15,8 +15,10 @@ from managed.platforms.research import (
 
 class ResearchPlanValidationTests(unittest.TestCase):
     def test_schema_version_enforcement(self):
+        plan = validate_plan({"schema_version": 2, "questions": [{"id": "q1", "text": "test"}]})
+        self.assertEqual(plan["schema_version"], 2)
         with self.assertRaises(ResearchError) as ctx:
-            validate_plan({"schema_version": 2, "questions": [{"id": "q1", "text": "test"}]})
+            validate_plan({"schema_version": 3, "questions": [{"id": "q1", "text": "test"}]})
         self.assertEqual(ctx.exception.state, "rejected")
         self.assertIn("schema_version must be 1", ctx.exception.reason)
 
