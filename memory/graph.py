@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from core.env import APP_ROOT
+from core.sqlite_util import open_wal
 
 DEFAULT_GRAPH_DB = APP_ROOT / "memory" / "graph.db"
 
@@ -52,11 +53,12 @@ class LocalKnowledgeGraph:
         self.db_path = Path(db_path) if db_path is not None else Path(os.environ.get("WSC_GRAPH_DB") or DEFAULT_GRAPH_DB)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self.db = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None, check_same_thread=False)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=15000")
-        self.db.execute("PRAGMA synchronous=NORMAL")
-        self._init_schema()
+        self.db = open_wal(self.db_path)
+        try:
+            self._init_schema()
+        except BaseException:
+            self.db.close()
+            raise
 
     def _init_schema(self) -> None:
         self.db.execute(

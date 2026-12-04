@@ -6,12 +6,34 @@ import atexit
 import contextlib
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 _LOCK = threading.RLock()
 _CONNS: dict[str, sqlite3.Connection] = {}
 _OWNERS: dict[str, set[str]] = {}
 _INIT_HASHES: dict[str, set[int]] = {}
+
+
+def open_wal(path: str | Path, *, busy_timeout_ms: int = 15000) -> sqlite3.Connection:
+    """Open an independently owned connection, including a concurrent first WAL upgrade."""
+    timeout = max(0, busy_timeout_ms) / 1000
+    db = sqlite3.connect(path, timeout=timeout, isolation_level=None, check_same_thread=False)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                db.execute("PRAGMA journal_mode=WAL").fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                if (exc.sqlite_errorcode & 255) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+        db.execute("PRAGMA synchronous=NORMAL")
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
 def connect_wal(
@@ -36,15 +58,7 @@ def connect_wal(
                 conn = None
         if conn is None:
             p.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(
-                str(p),
-                timeout=max(1.0, busy_timeout_ms / 1000.0),
-                isolation_level=None,
-                check_same_thread=False,
-            )
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            conn = open_wal(p, busy_timeout_ms=busy_timeout_ms)
             conn.execute("PRAGMA foreign_keys=ON")
             _CONNS[key] = conn
             _INIT_HASHES[key] = set()

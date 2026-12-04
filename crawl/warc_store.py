@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from core.env import APP_ROOT
+from core.sqlite_util import open_wal
 from crawl.models import normalize_url
 
 _LOCK = threading.RLock()
@@ -66,10 +67,14 @@ class WarcArchiveStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "warc_index.db"
         self._lock = threading.RLock()
-        self.db = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None, check_same_thread=False)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=15000")
-        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db = open_wal(self.db_path)
+        try:
+            self._init_schema()
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _init_schema(self) -> None:
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS warc_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

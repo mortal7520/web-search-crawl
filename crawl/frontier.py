@@ -15,6 +15,7 @@ from pathlib import Path
 
 from core.locking import atomic_write_text
 from core.net_guard import NetGuardError
+from core.sqlite_util import open_wal
 from .cond_cache import simhash64, simhash_distance
 from .models import UA_DEFAULT, domain_of
 
@@ -160,24 +161,8 @@ class Frontier:
         self._legacy_pending: set[str] = set()
         self._publishing = None
         self._bandit_ready = False
-        self.db = sqlite3.connect(
-            str(path),
-            timeout=30.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
+        self.db = open_wal(path, busy_timeout_ms=30000)
         try:
-            # Concurrent openers may receive SQLITE_BUSY while upgrading a rollback-mode DB to WAL.
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    self.db.execute("PRAGMA journal_mode=WAL").fetchone()
-                    break
-                except sqlite3.OperationalError as exc:
-                    if (exc.sqlite_errorcode & 255) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.025)
-            self.db.execute("PRAGMA synchronous=NORMAL")
             with self._transaction():
                 self._init_schema()
             self.reclaim_stale(lease_sec=lease_sec)

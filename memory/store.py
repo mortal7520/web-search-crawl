@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from core.env import APP_ROOT
+from core.sqlite_util import open_wal
 from crawl.cond_cache import simhash64, simhash_distance
 from crawl.models import Page, domain_of, normalize_url
 from memory.vectors import PassageVectors
@@ -184,19 +185,11 @@ class MemoryStore:
         self._vec_dim = int(vec_dim)
         self._requested_backend = (vector_backend or "auto").strip().lower()
         requested_model = embedding_model_id or os.environ.get("WSC_EMBEDDING_MODEL_ID")
-        self.db = sqlite3.connect(
-            str(self.db_path),
-            timeout=15.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=15000")
-        self.db.execute("PRAGMA synchronous=NORMAL")
-        self._sqlite_vec_loaded = self._try_load_sqlite_vec()
-        self._vectors = PassageVectors(self.db, self.usearch_path, self._vec_dim, self._sqlite_vec_loaded)
-        self._active_vector_backend = self._resolve_vector_backend()
+        self.db = open_wal(self.db_path)
         try:
+            self._sqlite_vec_loaded = self._try_load_sqlite_vec()
+            self._vectors = PassageVectors(self.db, self.usearch_path, self._vec_dim, self._sqlite_vec_loaded)
+            self._active_vector_backend = self._resolve_vector_backend()
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 self._init_schema(requested_model)
