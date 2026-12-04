@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -65,7 +66,16 @@ class MaintenanceTests(unittest.TestCase):
     @staticmethod
     def write(path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(value, encoding='utf-8')
+        path.write_bytes(value.encode('utf-8'))
+
+    @staticmethod
+    def directory_link(link, target):
+        if os.name == 'nt':
+            # Directory junctions exercise real reparse points without Developer Mode.
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
 
     def fake_install(self, center, wheel):
         self.install_calls.append(str(wheel))
@@ -86,6 +96,24 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn(deploy.LOCK, desired)
         self.assertEqual(before, self.snapshot())
         self.assertEqual([], self.install_calls)
+
+    def test_concurrent_deployment_refused_and_lock_released(self):
+        with deploy.deployment_lock(self.center):
+            with self.assertRaisesRegex(deploy.DeployError, 'deployment is active'):
+                with deploy.deployment_lock(self.center):
+                    self.fail('same center acquired twice')
+        with deploy.deployment_lock(self.center):
+            self.assertTrue((self.center / 'state/agent-reach-deploy.lock').is_file())
+
+    def test_crlf_lock_preserves_unrelated_bytes(self):
+        original = self.lock_text.replace('\n', '\r\n')
+        self.write(self.center / deploy.LOCK, original)
+        wheel, text, _ = deploy.locked_wheel(self.center)
+        replacement = wheel.with_name('agent_reach-1.6.0-py3-none-any.whl')
+        payload = b'candidate'
+        expected = original.replace(wheel.as_uri(), replacement.as_uri()).replace(
+            deploy.sha(wheel.read_bytes()), deploy.sha(payload))
+        self.assertEqual(deploy.update_lock(text, replacement, payload), expected.encode())
 
     def test_native_skill_is_the_only_packaged_and_distributed_source(self):
         self.write(self.source / 'agent_reach/skill/references/commands.md', 'native commands\n')
@@ -203,13 +231,14 @@ class MaintenanceTests(unittest.TestCase):
         original = self.snapshot()
         path = self.center / 'skills/agent-reach/SKILL.md'
         path.chmod(0o640)
+        original_mode = path.stat().st_mode & 0o777
         result = deploy.apply(self.center, self.source, installer=self.fake_install)
         self.assertEqual(result['state'], 'applied')
         self.assertEqual('same', deploy.check(self.center, self.source)['state'])
         self.assertEqual(1, len(self.install_calls))
         for relative in ('bin/agent-reach', 'bin/cap-platform', 'config/mcp.yaml', 'web-tools/package-lock.json'):
             self.assertEqual(original[relative], (self.center / relative).read_bytes())
-        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(path.stat().st_mode & 0o777, original_mode)
         self.write(self.source / 'agent_reach/doctor.py', 'READY = "changed_source"\n')
         self.assertEqual('drift', deploy.check(self.center, self.source)['state'])
         preview = deploy.rollback(self.center, result['backup'], execute=False, installer=self.fake_install)
@@ -219,7 +248,7 @@ class MaintenanceTests(unittest.TestCase):
         for relative, data in original.items():
             self.assertEqual(data, (self.center / relative).read_bytes(), relative)
         self.assertEqual(2, len(self.install_calls))
-        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(path.stat().st_mode & 0o777, original_mode)
         self.assertFalse((self.center / deploy.STATE).exists())
 
     def test_native_reapply_repairs_installed_package_drift(self):
@@ -278,7 +307,7 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(deploy.DeployError, 'hash mismatch'):
             deploy.rollback(self.center, backup)
         self.assertEqual(before, self.snapshot())
-        saved.write_text('print("old")\n')
+        self.write(saved, 'print("old")\n')
         self.write(self.center / 'web-tools/platforms/platforms.py', 'user edit')
         before = self.snapshot()
         with self.assertRaisesRegex(deploy.DeployError, 'changed after deployment'):
@@ -286,9 +315,9 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
 
     def test_symlink_target_and_outside_backup_are_refused(self):
-        link = self.center / 'skills/agent-reach/SKILL.md'
-        link.unlink()
-        link.symlink_to(self.source / 'agent_reach/skill/SKILL.md')
+        target = self.source / 'agent_reach/skill/references'
+        self.write(target / 'usage.md', 'fixture')
+        self.directory_link(self.center / 'skills/agent-reach/references', target)
         with self.assertRaisesRegex(deploy.DeployError, 'Symlink'):
             deploy.plan(self.center, self.source)
         with self.assertRaises(deploy.DeployError):
@@ -316,13 +345,13 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual('0.14.1', report['pinned_versions']['mcporter'])
         self.assertEqual('not_tested', report['commands']['agent-reach']['retrieval'])
         self.assertTrue(report['commands']['mcporter']['present'])
-        self.assertTrue(report['commands']['mcporter']['path'].endswith('bin/mcporter'))
+        self.assertEqual(Path(report['commands']['mcporter']['path']), self.center / 'bin/mcporter')
         self.assertNotIn('cap-mcporter', report['commands'])
 
     def test_client_inventory_flags_copies_endpoint_drift_and_disabled_without_secrets(self):
         skill = self.home / '.agents/skills/agent-reach'
         skill.parent.mkdir(parents=True)
-        skill.symlink_to(self.center / 'skills/agent-reach', target_is_directory=True)
+        self.directory_link(skill, self.center / 'skills/agent-reach')
         self.write(self.home / '.claude/skills/agent-reach/SKILL.md', 'stale client copy')
         # Cursor standalone replica (mode: copy, not symlink)
         cursor_skill = self.home / '.cursor/skills/agent-reach'

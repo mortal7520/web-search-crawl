@@ -25,8 +25,9 @@ import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.parser import BytesParser
-from pathlib import Path, PurePosixPath
-from urllib.parse import unquote, urlsplit
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 SOURCE = Path(__file__).resolve().parent.parent
 DEFAULT_CENTER = SOURCE.parent.parent
@@ -59,13 +60,18 @@ def safe_path(center, relative):
     if not isinstance(relative, str):
         raise DeployError('Invalid metadata path')
     parts = PurePosixPath(relative)
-    if parts.is_absolute() or not parts.parts or any(p in ('', '.', '..') for p in relative.split('/')) or '\\' in relative:
+    if parts.is_absolute() or PureWindowsPath(relative).drive or not parts.parts or any(p in ('', '.', '..') for p in relative.split('/')) or '\\' in relative:
         raise DeployError('Unsafe metadata path')
     target = Path(center).joinpath(*parts.parts)
     current = Path(center)
     for part in parts.parts:
         current = current / part
-        if current.is_symlink():
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(metadata.st_mode)
+                or getattr(metadata, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise DeployError('Symlink target refused')
     return target
 
@@ -137,15 +143,19 @@ def native_files(source=SOURCE):
     return files
 
 
+_WHEEL_PIN = re.compile(
+    r'^agent-reach[^\S\r\n]*@[^\S\r\n]*(file://[^\s]+)[^\S\r\n]*\\\r?\n'
+    r'[ \t]*--hash=sha256:([0-9a-f]{64})(?=\r?$)', re.M)
+
+
 def locked_wheel(center):
     text = read(safe_path(center, LOCK)).decode('utf-8')
-    matches = list(re.finditer(
-        r'^agent-reach\s*@\s*(file://[^\s]+)\s*\\\n\s*--hash=sha256:([0-9a-f]{64})(?:\n|$)', text, re.M))
+    matches = list(_WHEEL_PIN.finditer(text))
     if len(matches) != 1:
         raise DeployError('Expected one hashed local Agent Reach wheel in requirements.lock')
     match = matches[0]
     url = urlsplit(match.group(1))
-    wheel = Path(unquote(url.path))
+    wheel = Path(url2pathname(url.path))
     if url.netloc or url.query or url.fragment:
         raise DeployError('Invalid local wheel URI')
     try:
@@ -161,9 +171,12 @@ def locked_wheel(center):
 
 
 def update_lock(text, wheel, payload):
-    pattern = r'^agent-reach\s*@\s*file://[^\s]+\s*\\\n\s*--hash=sha256:[0-9a-f]{64}(?:\n|$)'
-    replacement = 'agent-reach @ ' + Path(wheel).as_uri() + ' \\\n    --hash=sha256:' + sha(payload) + '\n'
-    updated, count = re.subn(pattern, lambda _: replacement, text, flags=re.M)
+    def replacement(match):
+        start = match.start()
+        return (text[start:match.start(1)] + Path(wheel).as_uri()
+                + text[match.end(1):match.start(2)] + sha(payload))
+
+    updated, count = _WHEEL_PIN.subn(replacement, text)
     if count != 1:
         raise DeployError('Expected exactly one local wheel lock entry')
     return updated.encode('utf-8')
@@ -210,7 +223,10 @@ def patch_wheel(seed, source=SOURCE):
         raise DeployError('Native patch requires a pure Python wheel')
     entries.update(files)
     for name in files:
-        mode = 0o100755 if (Path(source) / name).stat().st_mode & 0o111 else 0o100644
+        executable = (Path(source) / name).stat().st_mode & 0o111
+        if os.name == 'nt':
+            executable = (modes.get(name, 0) >> 16) & 0o111 or name.endswith('.sh') and files[name].startswith(b'#!')
+        mode = 0o100755 if executable else 0o100644
         modes[name] = mode << 16
     record_path = metadata_path.replace('/METADATA', '/RECORD')
     record = io.StringIO(newline='')
@@ -317,6 +333,8 @@ def install(center, wheel, runner=subprocess.run):
     """Use existing uv; no index, resolver, upstream installer, or new deps."""
     uv = shutil.which('uv')
     python = Path(center) / 'web-tools/python/bin/python'
+    if not python.is_file():
+        python = Path(center) / 'web-tools/python/Scripts/python.exe'
     if not uv or not python.is_file():
         raise DeployError('Existing uv and shared Python runtime are required')
     command = [uv, 'pip', 'install', '--python', str(python), '--no-deps', '--no-index',
@@ -331,13 +349,18 @@ def install(center, wheel, runner=subprocess.run):
 
 @contextmanager
 def deployment_lock(center):
-    import fcntl
     lock_path = safe_path(center, 'state/agent-reach-deploy.lock')
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open('a') as lock:
+    with lock_path.open('a+b') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if os.name == 'nt':
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
             raise DeployError('Another managed deployment is active') from None
         yield
 
