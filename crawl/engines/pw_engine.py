@@ -77,6 +77,7 @@ def run(
                 final_url = str(pg.url or url)
                 validate_public_url(final_url, allow_private=private)
                 p.status = int(resp.status) if resp is not None else 200
+                p.record_content_signals(getattr(resp, "headers", None))
                 p.html = pg.content()
                 p.title = pg.title()
                 p.markdown, p.text = to_markdown(p.html, final_url)

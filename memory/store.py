@@ -84,8 +84,10 @@ def _cjk_bigrams(text: str) -> str:
         if len(run) == 1:
             grams.append(run)
         else:
-            grams.extend(run[i : i + 2] for i in range(len(run) - 1))
-    return " ".join(grams[:2500])
+            grams.extend(run[i : i + 2] for i in range(min(len(run) - 1, 2500 - len(grams))))
+        if len(grams) >= 2500:
+            break
+    return " ".join(grams)
 
 
 def _convex_fuse_rows(
@@ -128,54 +130,38 @@ def _convex_fuse_rows(
 
 
 def _chunk_markdown_passages(md: str, *, max_chars: int = 1200, min_chars: int = 20) -> list[dict[str, Any]]:
-    """Split markdown into heading-aware passages with exact unicode char offsets."""
+    """Split normalized Markdown into passages with offsets into the trimmed source."""
     text = str(md or "").strip()
-    if not text:
-        return []
-    blocks = re.split(r"(\n{2,})", text)
-    passages: list[dict[str, Any]] = []
-    cur_heading = ""
-    buf = ""
-    buf_start = 0
-    cursor = 0
+    passages = []
+    heading, buffer = "", ""
+    group_start = part_start = part_end = 0
 
-    for part in blocks:
-        if not part:
-            continue
-        if part.startswith("\n"):
-            cursor += len(part)
-            continue
-        stripped = part.strip()
-        is_heading = bool(re.match(r"^#{1,4}\s+", stripped))
-        if is_heading and not buf:
-            cur_heading = re.sub(r"^#+\s+", "", stripped)[:180]
-        if buf and len(buf) + len(part) + 2 > max_chars:
-            if len(buf.strip()) >= min_chars:
-                passages.append({
-                    "heading": cur_heading,
-                    "char_start": buf_start,
-                    "char_end": buf_start + len(buf),
-                    "text": buf.strip(),
-                })
-            buf = part
-            buf_start = cursor
-            if is_heading:
-                cur_heading = re.sub(r"^#+\s+", "", stripped)[:180]
+    def emit(last: bool = False) -> None:
+        stripped = buffer.strip()
+        if stripped and (len(stripped) >= min_chars or (last and not passages)):
+            source = text[group_start:part_end]
+            passages.append({
+                "heading": heading,
+                "char_start": group_start + len(source) - len(source.lstrip()),
+                "char_end": part_end - (len(source) - len(source.rstrip())),
+                "text": stripped,
+            })
+
+    for separator in re.finditer(r"\n{2,}|\Z", text):
+        part = text[part_start:separator.start()]
+        if buffer and len(buffer) + len(part) + 2 > max_chars:
+            emit()
+            buffer = ""
+        if buffer:
+            buffer += "\n\n" + part
         else:
-            if not buf:
-                buf_start = cursor
-                buf = part
-            else:
-                buf = f"{buf}\n\n{part}"
-        cursor += len(part)
-
-    if buf.strip() and (len(buf.strip()) >= min_chars or not passages):
-        passages.append({
-            "heading": cur_heading,
-            "char_start": buf_start,
-            "char_end": buf_start + len(buf),
-            "text": buf.strip(),
-        })
+            group_start = part_start
+            buffer = part
+            title = re.match(r"^#{1,4}\s+", part.strip())
+            if title:
+                heading = part.strip()[title.end():][:180]
+        part_end, part_start = separator.start(), separator.end()
+    emit(last=True)
     return passages
 
 
@@ -216,7 +202,9 @@ class MemoryStore:
         self._usearch_dirty = 0
         _LIVE_INSTANCES.add(self)
         self._active_vector_backend = self._resolve_vector_backend()
-        self._init_schema()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._init_schema()
         if self._active_vector_backend == "usearch":
             self._ensure_usearch_index()
 
@@ -317,6 +305,19 @@ class MemoryStore:
                 text, heading, url_norm, cjk_grams, content='passages', content_rowid='id'
             )"""
         )
+        # Older releases recreated the FTS table without indexing pre-existing passages.
+        fts_version = self.db.execute("SELECT value FROM memory_meta WHERE key='passages_fts_version'").fetchone()
+        if fts_version is None or "cjk_grams" not in ftscols:
+            self.db.create_function("wsc_cjk_bigrams", 1, _cjk_bigrams)
+            try:
+                self.db.execute(
+                    "UPDATE passages SET cjk_grams=wsc_cjk_bigrams(text) "
+                    "WHERE cjk_grams='' AND text GLOB '*[一-鿿]*'"
+                )
+            finally:
+                self.db.create_function("wsc_cjk_bigrams", 1, None)
+            self.db.execute("INSERT INTO passages_fts(passages_fts) VALUES ('rebuild')")
+            self.db.execute("INSERT OR REPLACE INTO memory_meta VALUES ('passages_fts_version', '1')")
         self.db.execute(
             """CREATE TRIGGER IF NOT EXISTS passages_ai AFTER INSERT ON passages BEGIN
                 INSERT INTO passages_fts(rowid, text, heading, url_norm, cjk_grams)
@@ -400,14 +401,16 @@ class MemoryStore:
     def _upsert_vectors(self, old_ids: list[int], new_items: list[tuple[int, list[float]]]) -> bool:
         if self._active_vector_backend == "sqlite-vec" and self._sqlite_vec_loaded:
             try:
-                for oid in old_ids:
-                    self.db.execute("DELETE FROM passage_vecs WHERE passage_id = ?", (int(oid),))
-                for pid, vec in new_items:
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO passage_vecs(passage_id, embedding) VALUES (?, ?)",
-                        (int(pid), _pack_f32(vec)),
+                with self.db:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    self.db.executemany("DELETE FROM passage_vecs WHERE passage_id = ?", ((pid,) for pid in old_ids))
+                    # A concurrent store can supersede these passages while embeddings are computed.
+                    inserted = self.db.executemany(
+                        """INSERT OR REPLACE INTO passage_vecs(passage_id, embedding)
+                           SELECT id, ? FROM passages WHERE id = ?""",
+                        ((_pack_f32(vec), pid) for pid, vec in new_items),
                     )
-                return True
+                return inserted.rowcount == len(new_items)
             except Exception:
                 return False
 
@@ -492,32 +495,36 @@ class MemoryStore:
 
     def ingest_page(self, page: Page, *, now: float | None = None) -> dict[str, Any]:
         """Ingest a clean public `Page`, skipping unchanged SHA-256 / near-identical SimHash updates."""
+        if not page.content_signals.allow_persistent_storage:
+            return {"ingested": False, "reason": "retention_disallowed"}
         body = (page.markdown or page.text or "").strip()
         if not page.ok() or len(body) < 20:
             return {"ingested": False, "reason": "empty_or_failed"}
         norm = normalize_url(page.url) or page.url
         dom = domain_of(norm)
         digest = hashlib.sha256(body.encode("utf-8", "ignore")).hexdigest()
-        sh64 = simhash64(body)
         cur_now = float(time.time() if now is None else now)
 
         with self._lock:
-            prev = self.db.execute(
-                "SELECT sha256, simhash64 FROM documents WHERE url_norm = ?",
-                (norm,),
-            ).fetchone()
-            if prev and (prev[0] == digest or simhash_distance(str(prev[1] or ""), sh64) <= 1):
-                self.db.execute(
-                    "UPDATE documents SET updated_at = ? WHERE url_norm = ?",
-                    (cur_now, norm),
-                )
-                return {"ingested": False, "dedup_unchanged": True, "url_norm": norm, "sha256": digest}
+            same_page = {"ingested": False, "dedup_unchanged": True, "url_norm": norm, "sha256": digest}
+            # One conditional write both checks the digest and refreshes the exact version seen.
+            if self.db.execute(
+                "UPDATE documents SET updated_at = ? WHERE url_norm = ? AND sha256 = ?",
+                (cur_now, norm, digest),
+            ).rowcount:
+                return same_page
 
-            passages = _chunk_markdown_passages(body)
-            old_ids = [int(r[0]) for r in self.db.execute("SELECT id FROM passages WHERE url_norm = ?", (norm,)).fetchall()]
-            new_vec_items: list[tuple[int, list[float]]] = []
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
+            sh64 = simhash64(body)
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                prev = self.db.execute(
+                    "SELECT sha256, simhash64 FROM documents WHERE url_norm = ?", (norm,)
+                ).fetchone()
+                if prev and (prev[0] == digest or simhash_distance(prev[1] or "", sh64) <= 1):
+                    self.db.execute("UPDATE documents SET updated_at = ? WHERE url_norm = ?", (cur_now, norm))
+                    return same_page
+
+                passages = _chunk_markdown_passages(body)
                 self.db.execute(
                     """INSERT INTO documents(
                         url_norm, url, domain, title, sha256, simhash64,
@@ -554,6 +561,7 @@ class MemoryStore:
 
                     mrl_mod = get_registry().get_capsule_module("mrl_memory_graph")
 
+                old_ids = [row[0] for row in self.db.execute("SELECT id FROM passages WHERE url_norm = ?", (norm,))]
                 self.db.execute("DELETE FROM passages WHERE url_norm = ?", (norm,))
                 inserted_pids: list[int] = []
                 ctx_texts: list[str] = []
@@ -586,10 +594,6 @@ class MemoryStore:
                     )
                     inserted_pids.append(int(cur.lastrowid))
                     ctx_texts.append(ctx_body)
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
 
             batch_vecs = self._embed_batch(ctx_texts, is_query=False)
             new_vec_items = list(zip(inserted_pids, batch_vecs))

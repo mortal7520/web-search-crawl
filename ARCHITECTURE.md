@@ -47,7 +47,7 @@
   5. `async_browser_pool.py`: Multi-context async Patchright CDP multiplexer (`8` concurrent contexts on 1 Chromium), `140ms` `MutationObserver + rAF` event settle, and W3C `WebMCP` (`navigator.modelContext` / `form[toolname]`) untrusted tool discovery.
   6. `single_pass_distiller.py`: Single-pass C-speed `selectolax.lexbor` DOM parse + Hydration-first + `defuddle` KaTeX/MathML `$...$` preservation + Rust `html-to-markdown` (`9.19x` faster than v2 double-Trafilatura, `1.000` 4-gram F1).
   7. `neuro_extractor.py`: Row-AST (`baseSelector` + `+ tr` sibling merge) eliminating ragged-table column skew, WAF challenge guard, `<12ms` zero-token `Scrapling`-style structural relocation, and automatic Tier-B GBNF -> Tier-A CSS writeback.
-  8. `bandit_frontier.py`: Per-host non-blocking token buckets (`950ms -> 0ms` across 20 hosts), Manku `4x16-bit` Pigeonhole `WITHOUT ROWID` SQLite SimHash (`O(1)` exact `d <= 3` lookup across millions of pages), and Discounted Thompson Sampling over URL templates.
+  8. `bandit_frontier.py` supplies the per-host rate limiter, URL-template bandit, and four SQLite expression indexes on completed frontier rows. At Hamming distance three or less, at least one 16-bit band matches. SQLite retrieves candidates from the indexes and the frontier verifies their full distance. Candidate count depends on the corpus. The standalone digest-only API retains its own band table.
   9. `mrl_memory_graph.py`: Matryoshka (`MRL`) `1024d -> 128d` vector slicing + L2 normalization, asymmetric `Instruct:` query prefixes, `$0` AST breadcrumbs (`[Title | Host | Section]`), watermarked USearch HNSW checkpoints, and 2-hop bounded ego-subgraph PPR.
   10. `hedged_search.py`: Intent-routed platform pruning (`14 -> 3..5` sources), normalized SQLite search cache with BanditRouter telemetry writeback, and quorum-hedged cancellation.
 - **Auditability & Governance (`wsc/governance/`)**: `boundary_guard.py` (`<200ms` AST `tach.toml` boundary & `<=250 LOC` capsule gate), `supply_chain_gate.py` (SPDX allowlist across `222` installed wheels + CycloneDX 1.5 SBOM + `provenance.json` verifier), `warc_contracts.py` (`<0.5s` zero-network ISO 28500 `.warc.gz` contracts + 3-bucket canary triage), and `ab_bench.py` (`wsc bench ab` head-to-head v2-vs-v3 verifier with SHA-256 receipt).
@@ -105,3 +105,22 @@
 2. **Process & Context Bounds**: Subprocesses have hard wall-clock deadlines and byte caps; MCP tools cap returned bodies (default 20,000 chars) and wrap sync Playwright/Crawl4AI execution in `asyncio.to_thread` to prevent FastMCP loop crashes.
 3. **Credential Hygiene**: Private WSL cookies and credentials are never copied; error messages and URLs are scrubbed before returning.
 4. **Upgrade Discipline**: Upstream versions, commits/tags, licenses, and every local adaptation are tracked in `UPSTREAM-REUSE.md`.
+
+## Offline retrieval and persistence review, 2026-12-03
+
+The primary crawl and the modular pipeline share extraction and persistence components. The registry chooses the active distiller. The JSON daemon and MCP transport both call `daemon.operations.dispatch_op`. Their transport-specific input validation stays at their respective entry points.
+
+| Measurement against commit `0378bc8` | Baseline | Revised |
+| --- | ---: | ---: |
+| Completed-page SimHash lookup, miss among 50,000 indexed rows | 19.14 ms | 0.0275 ms |
+| Same dataset, hit on the first inserted digest | 0.0270 ms | 0.0168 ms |
+| One cached-page event through publish, flush, and SQLite telemetry | 156.63 ms | 0.308 ms |
+| Re-ingest identical 30,000-character mixed-language page | 3.42 ms | 0.055 ms |
+| Fresh CLI process crawling a 17-page loopback site at the default per-host interval | 8.62 s | 8.43 s |
+| Same loopback crawl with no configured delay between requests | 1.428 s | 1.175 s |
+
+The frontier comparison used a copy of the same populated WAL database on each side, using the median of nine samples with eight calls each. On this fixture, first open including the index build took 376 ms and grew the database by 2.38 MiB. Detached operation and thresholds above three use an exhaustive scan. The flush comparison used 30 samples after five warmups and checked the contents of all 35 telemetry records. The page ingest measurement used 21 warm samples with sqlite-vec. The site measurement used four runs per version in alternating order, a fresh output directory each time, and identical path, status, and Markdown digest tuples for every page.
+
+SQLite owns the frontier state, full-text index, and WARC record offsets. The archive writer obtains a database write transaction before appending a gzip member. On a legacy memory database, the first open rebuilds the full-text index once. The write-behind worker retains the configured batching window during normal operation. An explicit flush wakes it immediately and includes work running on a publisher thread.
+
+Two recovery boundaries merit separate changes. A reclaimed frontier lease has no generation token for rejecting late completions from an older worker. Document and vector writes have separate commits, and the USearch snapshot has no cross-process writer coordination. A durable embedding work queue keyed by passage version would allow interrupted updates to resume. Separate process-termination and multiwriter tests are needed before making a recovery guarantee.

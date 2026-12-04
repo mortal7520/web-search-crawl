@@ -130,6 +130,7 @@ class Frontier:
     def __init__(self, path: Path, *, lease_sec: float = 300.0):
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._bandit_ready = False
         self.db = sqlite3.connect(
             str(path),
             timeout=30.0,
@@ -139,6 +140,15 @@ class Frontier:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        try:
+            with self._transaction():
+                self._init_schema()
+            self.reclaim_stale(lease_sec=lease_sec)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _init_schema(self) -> None:
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS urls(
                    url TEXT PRIMARY KEY, depth INT, status TEXT, engine TEXT,
@@ -149,17 +159,16 @@ class Frontier:
         )
         # Upgrade existing DB schemas seamlessly.
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(urls)").fetchall()}
-        migrations = (
-            ("started_at", "ALTER TABLE urls ADD COLUMN started_at REAL"),
-            ("attempts", "ALTER TABLE urls ADD COLUMN attempts INT DEFAULT 0"),
-            ("host", "ALTER TABLE urls ADD COLUMN host TEXT DEFAULT ''"),
-            ("priority", "ALTER TABLE urls ADD COLUMN priority REAL DEFAULT 0.0"),
-            ("simhash", "ALTER TABLE urls ADD COLUMN simhash TEXT DEFAULT ''"),
-            ("next_allowed_at", "ALTER TABLE urls ADD COLUMN next_allowed_at REAL DEFAULT 0.0"),
-        )
-        for col, stmt in migrations:
+        for col, declaration in (
+            ("started_at", "REAL"),
+            ("attempts", "INT DEFAULT 0"),
+            ("host", "TEXT DEFAULT ''"),
+            ("priority", "REAL DEFAULT 0.0"),
+            ("simhash", "TEXT DEFAULT ''"),
+            ("next_allowed_at", "REAL DEFAULT 0.0"),
+        ):
             if col not in cols:
-                self.db.execute(stmt)
+                self.db.execute(f"ALTER TABLE urls ADD COLUMN {col} {declaration}")
         self.db.execute(
             """CREATE TABLE IF NOT EXISTS host_politeness(
                    host TEXT PRIMARY KEY,
@@ -179,39 +188,47 @@ class Frontier:
             """CREATE TABLE IF NOT EXISTS meta(
                    key TEXT PRIMARY KEY, val INT)"""
         )
+        # v1 archives, including ones upgraded by older releases, may still lack host keys.
+        if not self.db.execute("SELECT 1 FROM meta WHERE key='hosts_backfilled'").fetchone():
+            self.db.create_function("frontier_host", 1, domain_of)
+            try:
+                self.db.execute("UPDATE urls SET host=frontier_host(url) WHERE host='' OR host IS NULL")
+            finally:
+                self.db.create_function("frontier_host", 1, None)
+            self.db.execute("INSERT INTO meta(key,val) VALUES('hosts_backfilled', 1)")
+        self._bandit()
+
+    def _bandit(self):
         bf = _bandit_mod()
-        if bf is not None:
-            bf.init_pigeonhole_schema(self.db)
-        self.reclaim_stale(lease_sec=lease_sec)
+        with self._lock:
+            if bf is not None and not self._bandit_ready:
+                bf.init_frontier_schema(self.db)
+                self._bandit_ready = True
+        return bf
+
+    @contextlib.contextmanager
+    def _transaction(self):
+        """Keep multi-statement updates atomic across threads and other SQLite connections."""
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
 
     def reclaim_stale(self, *, lease_sec: float = 300.0) -> int:
         cutoff = time.time() - max(1.0, float(lease_sec))
         with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                cur = self.db.execute(
-                    "UPDATE urls SET status='pending', err='reclaimed_stale_lease' "
-                    "WHERE status='running' AND (started_at IS NULL OR started_at < ?)",
-                    (cutoff,),
-                )
-                self.db.execute("COMMIT")
-                return int(cur.rowcount or 0)
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+            return self.db.execute(
+                "UPDATE urls SET status='pending', started_at=NULL, err='reclaimed_stale_lease' "
+                "WHERE status='running' AND (started_at IS NULL OR started_at < ?)",
+                (cutoff,),
+            ).rowcount
 
     def next_index(self) -> int:
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.db.execute("SELECT val FROM meta WHERE key='counter'").fetchone()
-                cur = int(row[0]) + 1 if row else 1
-                self.db.execute("INSERT OR REPLACE INTO meta(key, val) VALUES('counter', ?)", (cur,))
-                self.db.execute("COMMIT")
-                return cur
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            self.db.execute(
+                """INSERT INTO meta(key, val) VALUES('counter', 1)
+                   ON CONFLICT(key) DO UPDATE SET val=val + 1"""
+            )
+            return int(self.db.execute("SELECT val FROM meta WHERE key='counter'").fetchone()[0])
 
     def add(
         self,
@@ -230,26 +247,21 @@ class Frontier:
         host = (urllib.parse.urlsplit(url).netloc or "").lower()
         base_prio = float(priority) if priority is not None else score_url(url, anchor_text=anchor_text, query=query, depth=depth)
         with self._lock:
-            bf = _bandit_mod()
+            bf = self._bandit()
             if bf is not None and priority is None:
-                bf.init_pigeonhole_schema(self.db)
                 bonus = bf.sample_template_bonus(self.db, url)
             else:
                 bonus = 0.0
             prio = base_prio + bonus
             try:
-                self.db.execute("BEGIN IMMEDIATE")
                 self.db.execute(
                     """INSERT OR IGNORE INTO urls(
                            url, depth, status, ts, attempts, host, priority, next_allowed_at
                        ) VALUES(?, ?, 'pending', ?, 0, ?, ?, 0.0)""",
                     (url, depth, time.time(), host, prio),
                 )
-                self.db.execute("COMMIT")
                 return True
-            except Exception:
-                with contextlib.suppress(Exception):
-                    self.db.execute("ROLLBACK")
+            except sqlite3.Error:
                 return False
 
     def done_urls(self) -> set[str]:
@@ -260,6 +272,8 @@ class Frontier:
             }
 
     def pending(self, limit: int) -> list[tuple[str, int]]:
+        if limit <= 0:
+            return []
         now = time.time()
         with self._lock:
             return list(
@@ -278,33 +292,16 @@ class Frontier:
 
     def claim_pending(self, limit: int) -> list[tuple[str, int]]:
         """Atomically select and mark up to `limit` pending URLs as running respecting Best-First & host politeness."""
-        now = time.time()
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                rows = list(
-                    self.db.execute(
-                        """SELECT u.url, u.depth
-                           FROM urls u
-                           LEFT JOIN host_politeness hp ON hp.host = u.host
-                           WHERE u.status='pending'
-                             AND COALESCE(hp.next_allowed_at, 0.0) <= ?
-                             AND COALESCE(u.next_allowed_at, 0.0) <= ?
-                           ORDER BY u.priority DESC, u.depth ASC, u.ts ASC
-                           LIMIT ?""",
-                        (now, now, limit),
-                    )
-                )
-                for u, _ in rows:
-                    self.db.execute(
-                        "UPDATE urls SET status='running', started_at=?, attempts=COALESCE(attempts,0)+1 WHERE url=?",
-                        (now, u),
-                    )
-                self.db.execute("COMMIT")
-                return rows
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        if limit <= 0:
+            return []
+        with self._transaction():
+            rows = self.pending(limit)
+            now = time.time()
+            self.db.executemany(
+                "UPDATE urls SET status='running', started_at=?, attempts=COALESCE(attempts,0)+1 WHERE url=?",
+                ((now, url) for url, _ in rows),
+            )
+            return rows
 
     def record_host_throttle(
         self,
@@ -320,34 +317,28 @@ class Frontier:
         if not host:
             return 0.0
         cur_now = float(time.time() if now is None else now)
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.db.execute(
-                    "SELECT delay_sec, consecutive_429 FROM host_politeness WHERE host=?",
-                    (host,),
-                ).fetchone()
-                consec = (int(row[1]) + 1) if row else 1
-                exp_delay = float(base_delay) * (2.0 ** min(6, consec - 1)) + random.uniform(0.05, 0.35)
-                delay = max(float(retry_after_sec), exp_delay) if retry_after_sec is not None else exp_delay
-                if status not in (429, 503):
-                    delay = float(base_delay)
-                    consec = 0
-                next_at = cur_now + delay
-                self.db.execute(
-                    """INSERT INTO host_politeness(host, next_allowed_at, delay_sec, consecutive_429)
-                       VALUES(?, ?, ?, ?)
-                       ON CONFLICT(host) DO UPDATE SET
-                           next_allowed_at=excluded.next_allowed_at,
-                           delay_sec=excluded.delay_sec,
-                           consecutive_429=excluded.consecutive_429""",
-                    (host, next_at, delay, consec),
-                )
-                self.db.execute("COMMIT")
-                return round(delay, 3)
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            row = self.db.execute(
+                "SELECT next_allowed_at, consecutive_429 FROM host_politeness WHERE host=?", (host,),
+            ).fetchone()
+            if status in (429, 503):
+                consec = int(row[1] or 0) + 1 if row else 1
+                backoff = float(base_delay) * 2 ** min(6, consec - 1) + random.uniform(0.05, 0.35)
+                remaining = max(0.0, float(row[0] or 0.0) - cur_now) if row else 0.0
+                delay = max(backoff, float(retry_after_sec or 0.0), remaining)
+            else:
+                delay = float(base_delay)
+                consec = 0
+            self.db.execute(
+                """INSERT INTO host_politeness(host, next_allowed_at, delay_sec, consecutive_429)
+                   VALUES(?, ?, ?, ?)
+                   ON CONFLICT(host) DO UPDATE SET
+                       next_allowed_at=excluded.next_allowed_at,
+                       delay_sec=excluded.delay_sec,
+                       consecutive_429=excluded.consecutive_429""",
+                (host, cur_now + delay, delay, consec),
+            )
+            return round(delay, 3)
 
     def next_ready_wait(self) -> float | None:
         """Return seconds until next throttled pending URL becomes ready, 0.0 if ready now, or None if queue empty."""
@@ -365,97 +356,68 @@ class Frontier:
 
     def requeue_if_retriable(self, url: str, *, max_attempts: int = 3, err: str = "") -> bool:
         """Return throttled URL back to 'pending' when attempts < max_attempts, else mark 'dead'."""
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                row = self.db.execute("SELECT attempts FROM urls WHERE url=?", (url,)).fetchone()
-                attempts = int(row[0]) if (row and row[0] is not None) else 0
-                if attempts < max(1, int(max_attempts)):
-                    self.db.execute(
-                        "UPDATE urls SET status='pending', err=?, ts=? WHERE url=?",
-                        (err[:500], time.time(), url),
-                    )
-                    requeued = True
-                else:
-                    self.db.execute(
-                        "UPDATE urls SET status='dead', err=?, ts=? WHERE url=?",
-                        (err[:500], time.time(), url),
-                    )
-                    requeued = False
-                self.db.execute("COMMIT")
-                return requeued
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            row = self.db.execute(
+                "SELECT attempts FROM urls WHERE url=? AND status IN ('pending','running')", (url,),
+            ).fetchone()
+            if row is None:
+                return False
+            retry = int(row[0] or 0) < max(1, int(max_attempts))
+            self.db.execute(
+                "UPDATE urls SET status=?, started_at=NULL, err=?, ts=? WHERE url=?",
+                ("pending" if retry else "dead", err[:500], time.time(), url),
+            )
+            return retry
 
     def has_similar_content(self, text_or_simhash: str, *, max_hamming: int = 3) -> bool:
-        """Return True if an already-done URL has SimHash distance <= `max_hamming` (O(1) 4-band Pigeonhole B-tree)."""
+        """Check all completed pages. Use the four-band index for Hamming radii up to three."""
+        if max_hamming < 0:
+            return False
         target = (
             text_or_simhash
             if len(text_or_simhash) == 16 and all(c in "0123456789abcdefABCDEF" for c in text_or_simhash)
             else simhash64(text_or_simhash)
         )
         with self._lock:
-            bf = _bandit_mod()
+            bf = self._bandit()
             if bf is not None and max_hamming <= 3:
-                bf.init_pigeonhole_schema(self.db)
-                if bf.query_pigeonhole_near_dup(self.db, target, max_hamming=max_hamming):
-                    return True
-            rows = self.db.execute(
-                "SELECT simhash FROM urls WHERE status='done' AND simhash != '' ORDER BY ts DESC LIMIT 64"
-            ).fetchall()
-        return any(simhash_distance(target, str(r[0])) <= max_hamming for r in rows)
+                rows = bf.frontier_candidates(self.db, target)
+            else:
+                rows = self.db.execute("SELECT simhash FROM urls WHERE status='done' AND simhash != ''")
+            return any(simhash_distance(target, digest) <= max_hamming for (digest,) in rows)
 
     def mark(self, url: str, status: str, engine="", title="", digest="", err="", simhash: str = "") -> None:
-        with self._lock:
-            bf = _bandit_mod()
-            if bf is not None:
-                bf.init_pigeonhole_schema(self.db)
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                self.db.execute(
-                    "UPDATE urls SET status=?,engine=?,title=?,sha=?,err=?,ts=?,simhash=COALESCE(NULLIF(?, ''), simhash) WHERE url=?",
-                    (status, engine, title[:300], digest, err[:500], time.time(), simhash, url),
-                )
-                if bf is not None and status == "done" and simhash:
-                    bf.index_simhash_pigeonhole(self.db, url, simhash)
-                if bf is not None and status in ("done", "skip", "dead"):
-                    is_dup = err == "simhash_near_dup"
-                    rew = 1.0 if status == "done" else (0.05 if is_dup else 0.0)
-                    bf.update_template_bandit(self.db, url, reward=rew, is_near_dup=is_dup)
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        bf = self._bandit()
+        with self._transaction():
+            changed = self.db.execute(
+                "UPDATE urls SET status=?,engine=?,title=?,sha=?,err=?,ts=?,simhash=COALESCE(NULLIF(?, ''), simhash) WHERE url=?",
+                (status, engine, title[:300], digest, err[:500], time.time(), simhash, url),
+            )
+            if not changed.rowcount:
+                return
+            if bf is not None and status in ("done", "skip", "dead"):
+                is_dup = err == "simhash_near_dup"
+                rew = 1.0 if status == "done" else (0.05 if is_dup else 0.0)
+                bf.update_template_bandit(self.db, url, reward=rew, is_near_dup=is_dup)
 
     def reset_for_fresh(self) -> None:
-        with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                self.db.execute("DELETE FROM urls")
-                self.db.execute("DELETE FROM pages")
-                self.db.execute("DELETE FROM host_politeness")
-                with contextlib.suppress(sqlite3.OperationalError):
-                    self.db.execute("DELETE FROM simhash_bands")
-                    self.db.execute("DELETE FROM template_bandits")
-                self.db.execute("DELETE FROM meta WHERE key='counter'")
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+        with self._transaction():
+            self.db.execute("DELETE FROM urls")
+            self.db.execute("DELETE FROM pages")
+            self.db.execute("DELETE FROM host_politeness")
+            tables = self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('simhash_bands','template_bandits')"
+            ).fetchall()
+            for (table,) in tables:
+                self.db.execute(f"DELETE FROM {table}")
+            self.db.execute("DELETE FROM meta WHERE key='counter'")
 
     def save_page(self, url: str, md_path: str, digest: str, nbytes: int) -> None:
         with self._lock:
-            self.db.execute("BEGIN IMMEDIATE")
-            try:
-                self.db.execute(
-                    "INSERT OR REPLACE INTO pages(url,md_path,sha,bytes,ts) VALUES(?,?,?,?,?)",
-                    (url, md_path, digest, nbytes, time.time()),
-                )
-                self.db.execute("COMMIT")
-            except Exception:
-                self.db.execute("ROLLBACK")
-                raise
+            self.db.execute(
+                "INSERT OR REPLACE INTO pages(url,md_path,sha,bytes,ts) VALUES(?,?,?,?,?)",
+                (url, md_path, digest, nbytes, time.time()),
+            )
 
     def stats(self) -> dict[str, int]:
         with self._lock:

@@ -14,6 +14,7 @@ import urllib.request
 
 from agent_reach.probe import probe_command
 
+from ._opencli_site import opencli_candidate
 from .base import Channel
 
 _UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
@@ -94,20 +95,7 @@ class BilibiliChannel(Channel):
         )
 
     def _check_opencli(self):
-        """OpenCLI candidate. None = not installed."""
-        from agent_reach.backends import opencli_status
-
-        st = opencli_status()
-        if not st.installed:
-            return None
-        if st.broken:
-            return "error", st.hint
-        if st.ready:
-            return "warn", (
-                "OpenCLI 桥接已连接，但 Bilibili 页面、登录态和实际命令"
-                "未实时验证；Doctor 不执行平台命令，因此当前不标记为可用。"
-            )
-        return "warn", st.hint
+        return opencli_candidate("OpenCLI 桥接已连接，但 Bilibili 页面、")
 
     def _check_search_api(self):
         """Zero-dependency search API fallback. None = unreachable."""

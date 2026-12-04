@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import contextlib
 import hashlib
 import json
@@ -11,6 +12,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+from itertools import islice, pairwise
 from pathlib import Path
 from typing import Any
 
@@ -29,9 +31,9 @@ try:
 except Exception:
     _xxhash = None  # type: ignore[assignment]
 
-_BYTE_BIT_WEIGHTS: tuple[tuple[int, ...], ...] = tuple(
-    tuple(1 if ((b >> bit) & 1) else -1 for bit in range(8)) for b in range(256)
-)
+# Store the eight one-bit votes of a byte in separate 16-bit counters.
+# A page contributes at most 4,000 votes, so the counters cannot carry into each other.
+_BYTE_VOTES = tuple(sum(((byte >> bit) & 1) << (16 * bit) for bit in range(8)) for byte in range(256))
 
 
 def xxh3_64_hex(text: str | bytes) -> str:
@@ -42,72 +44,36 @@ def xxh3_64_hex(text: str | bytes) -> str:
     return hashlib.blake2b(raw, digest_size=8).hexdigest()
 
 
-def _hash64_tokens(tokens: list[str]) -> list[int]:
-    if _xxhash is not None:
-        fn = _xxhash.xxh3_64_intdigest
-        return [fn(t.encode("utf-8")) for t in tokens]
-    return [int.from_bytes(hashlib.blake2b(t.encode("utf-8"), digest_size=8).digest(), "big") for t in tokens]
-
-
 def simhash64(text: str) -> str:
-    """Compute a deterministic 64-bit CJK-aware SimHash hex digest accelerated via XXH3 + byte lookup."""
-    s = re.sub(r"\s+", " ", (text or "").lower()).strip()
-    if not s:
-        return "0" * 16
-    tokens = re.findall(r"[a-z0-9_]{2,}", s)
-    cjk_chars = [ch for ch in s if "\u4e00" <= ch <= "\u9fff"]
-    if len(cjk_chars) >= 2:
-        tokens.extend(cjk_chars[i] + cjk_chars[i + 1] for i in range(len(cjk_chars) - 1))
-    elif cjk_chars:
-        tokens.extend(cjk_chars)
-    if not tokens:
-        tokens = [s[:64]]
+    """Fingerprint the first 4,000 word tokens and CJK bigrams, with ties rounded to one."""
+    s = (text or "").lower()
+    counts = Counter(m[0] for m in islice(re.finditer(r"[a-z0-9_]{2,}", s), 4000))
+    remaining = 4000 - counts.total()
+    if remaining and not s.isascii():
+        chars = [m[0] for m in islice(re.finditer(r"[\u4e00-\u9fff]", s), remaining + 1)]
+        counts.update((a + b for a, b in pairwise(chars)) if len(chars) > 1 else chars)
+    if not counts:
+        fallback = re.sub(r"\s+", " ", s).strip()[:64]
+        if not fallback:
+            return "0" * 16
+        counts[fallback] = 1
 
-    # Deduplicate weighted counts to cut redundant hashing on repetitive pages
-    counts: dict[str, int] = {}
-    for tok in tokens[:4000]:
-        counts[tok] = counts.get(tok, 0) + 1
+    votes = [0] * 8
+    for token, weight in counts.items():
+        raw = token.encode("utf-8")
+        digest = _xxhash.xxh3_64_digest(raw) if _xxhash else hashlib.blake2b(raw, digest_size=8).digest()
+        for i, byte in enumerate(digest):
+            votes[i] += _BYTE_VOTES[byte] * weight
 
-    byte_hist = [[0] * 256 for _ in range(8)]
-    if _xxhash is not None:
-        fn = _xxhash.xxh3_64_intdigest
-        for tok, w in counts.items():
-            h = fn(tok.encode("utf-8"))
-            byte_hist[0][h & 0xFF] += w
-            byte_hist[1][(h >> 8) & 0xFF] += w
-            byte_hist[2][(h >> 16) & 0xFF] += w
-            byte_hist[3][(h >> 24) & 0xFF] += w
-            byte_hist[4][(h >> 32) & 0xFF] += w
-            byte_hist[5][(h >> 40) & 0xFF] += w
-            byte_hist[6][(h >> 48) & 0xFF] += w
-            byte_hist[7][(h >> 56) & 0xFF] += w
-    else:
-        for tok, w in counts.items():
-            d = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
-            for bi in range(8):
-                byte_hist[bi][d[7 - bi]] += w
-
-    out = 0
-    weights_tbl = _BYTE_BIT_WEIGHTS
-    for bi in range(8):
-        hist = byte_hist[bi]
-        acc0 = acc1 = acc2 = acc3 = acc4 = acc5 = acc6 = acc7 = 0
-        for bval, cnt in enumerate(hist):
-            if cnt:
-                w = weights_tbl[bval]
-                acc0 += cnt * w[0]
-                acc1 += cnt * w[1]
-                acc2 += cnt * w[2]
-                acc3 += cnt * w[3]
-                acc4 += cnt * w[4]
-                acc5 += cnt * w[5]
-                acc6 += cnt * w[6]
-                acc7 += cnt * w[7]
-        base = bi * 8
-        for off, acc in enumerate((acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7)):
-            if acc >= 0:
-                out |= 1 << (base + off)
-    return f"{out:016x}"
+    threshold = (counts.total() + 1) // 2
+    result = bytearray()
+    for packed in votes:
+        byte = 0
+        for bit in range(8):
+            if ((packed >> (16 * bit)) & 0xffff) >= threshold:
+                byte |= 1 << bit
+        result.append(byte)
+    return result.hex()
 
 
 def simhash_distance(h1: str, h2: str) -> int:
@@ -171,6 +137,10 @@ _COND_SCHEMA_SQL = """CREATE TABLE IF NOT EXISTS cond_cache (
 )"""
 
 
+_CACHE_COLUMNS = """url_norm, etag, last_modified, sha256, simhash64, status,
+                    engine, title, markdown, text, links_json, content_type, fetched_at, ttl_sec, hits"""
+
+
 def _connect(path: Path) -> sqlite3.Connection:
     return connect_wal(path, owner="cond_cache", init_sql=(_COND_SCHEMA_SQL,))
 
@@ -200,7 +170,7 @@ def _row_to_page(row: tuple, url_fallback: str, cache_kind: str) -> Page:
             "simhash64": row[4] or "",
             "content_type": row[11] or "",
             "fetched_at": float(row[12] or 0.0),
-            "cache_hits": int(row[14] or 0) + 1,
+            "cache_hits": int(row[14] or 0) + (cache_kind == "fresh_ttl"),
         },
         elapsed=0.0,
     )
@@ -224,17 +194,14 @@ def lookup(
         conn = _connect(path)
         with _LOCK:
             row = conn.execute(
-                """SELECT url_norm, etag, last_modified, sha256, simhash64, status,
-                          engine, title, markdown, text, links_json, content_type,
-                          fetched_at, ttl_sec, hits
-                   FROM cond_cache WHERE url_norm = ?""",
+                f"SELECT {_CACHE_COLUMNS} FROM cond_cache WHERE url_norm = ?",
                 (norm,),
             ).fetchone()
             if not row:
                 return None
             fetched_at = float(row[12] or 0.0)
             ttl_sec = float(row[13] or 0.0)
-            fresh = (cur_now - fetched_at) <= ttl_sec
+            fresh = 0 <= cur_now - fetched_at < ttl_sec
             if fresh:
                 conn.execute("UPDATE cond_cache SET hits = hits + 1 WHERE url_norm = ?", (norm,))
         return {
@@ -268,28 +235,21 @@ def touch_not_modified(
     try:
         cur_now = float(time.time() if now is None else now)
         conn = _connect(path)
-        with _LOCK:
-            row = conn.execute(
-                """SELECT url_norm, etag, last_modified, sha256, simhash64, status,
-                          engine, title, markdown, text, links_json, content_type,
-                          fetched_at, ttl_sec, hits
-                   FROM cond_cache WHERE url_norm = ?""",
-                (norm,),
-            ).fetchone()
-            if not row:
-                return None
-            new_etag = etag if etag else row[1]
-            new_lm = last_modified if last_modified else row[2]
-            new_ttl = float(ttl_sec if ttl_sec is not None else (row[13] or adaptive_ttl_for_url(norm)))
-            conn.execute(
-                """UPDATE cond_cache
-                   SET etag = ?, last_modified = ?, fetched_at = ?, ttl_sec = ?, hits = hits + 1
-                   WHERE url_norm = ?""",
-                (new_etag, new_lm, cur_now, new_ttl, norm),
+        with _LOCK, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changed = conn.execute(
+                """UPDATE cond_cache SET
+                        etag = COALESCE(?, etag), last_modified = COALESCE(?, last_modified),
+                        fetched_at = ?, ttl_sec = COALESCE(?, ttl_sec), hits = hits + 1
+                    WHERE url_norm = ?""",
+                (etag or None, last_modified or None, cur_now, ttl_sec, norm),
             )
+            if not changed.rowcount:
+                return None
+            row = conn.execute(
+                f"SELECT {_CACHE_COLUMNS} FROM cond_cache WHERE url_norm = ?", (norm,),
+            ).fetchone()
         page = _row_to_page(row, norm, "304_not_modified")
-        page.meta["etag"] = new_etag
-        page.meta["last_modified"] = new_lm
         page.meta["content_changed"] = False
         return page
     except Exception:
@@ -310,7 +270,7 @@ def store(
     digest = hashlib.sha256(body_for_hash.encode("utf-8", "ignore")).hexdigest()
     sh64 = simhash64(page.text or page.markdown or "")
     res = {"stored": False, "content_changed": True, "sha256": digest, "simhash64": sh64, "prev_sha256": ""}
-    if not is_enabled(db_path) or not page.ok():
+    if not is_enabled(db_path) or not page.ok() or not page.content_signals.allow_persistent_storage:
         return res
     norm = normalize_url(page.url) or page.url
     eff_ttl = float(ttl_sec if ttl_sec is not None else adaptive_ttl_for_url(norm))

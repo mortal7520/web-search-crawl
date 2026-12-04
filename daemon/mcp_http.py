@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from core.env import APP_ROOT, SRC_ROOT, STATE_DIR
+from daemon.operations import dispatch_op
+from daemon.operations import dispatch_op
 from daemon.ipc import is_allowed_origin, verify_bearer
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
@@ -108,8 +110,6 @@ class StreamableMCPHandler:
         )
 
     def _execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        from daemon.server import _dispatch_op
-
         allowed_names = {t["name"] for t in resolve_mcp_tools()}
         if name not in allowed_names:
             raise PermissionError(f"tool_disabled_in_profile: {name} (active WSC_MCP_PROFILE={_default_mcp_profile()})")
@@ -117,16 +117,16 @@ class StreamableMCPHandler:
         if name == "wsc_ping":
             return {"ok": True, "echo": str(arguments.get("echo", "pong"))[:200], "ts": time.time()}
         if name == "wsc_capsules":
-            return _dispatch_op("capsules", {})
+            return dispatch_op("capsules", {})
         if name == "wsc_audit":
-            return _dispatch_op("audit", {"strict": bool(arguments.get("strict", True))})
+            return dispatch_op("audit", {"strict": bool(arguments.get("strict", True))})
         if name == "wsc_canary":
-            return _dispatch_op("canary", {})
+            return dispatch_op("canary", {})
         if name == "wsc_bench_ab":
-            return _dispatch_op("bench_ab", {"iterations": max(5, min(100, int(arguments.get("iterations") or 25)))})
+            return dispatch_op("bench_ab", {"iterations": max(5, min(100, int(arguments.get("iterations") or 25)))})
         if name == "crawl_fetch":
             # Enforce SSRF guard unconditionally over MCP: never allow caller `private=true` bypass!
-            return _dispatch_op(
+            return dispatch_op(
                 "fetch",
                 {
                     "url": str(arguments.get("url") or ""),
@@ -138,7 +138,7 @@ class StreamableMCPHandler:
             )
         if name == "crawl_doc":
             safe_path = _validate_mcp_doc_path(str(arguments.get("path") or ""))
-            return _dispatch_op(
+            return dispatch_op(
                 "doc",
                 {
                     "path": safe_path,
@@ -148,7 +148,7 @@ class StreamableMCPHandler:
             )
         if name == "extract_schema":
             # Strip caller `db_path` so MCP callers cannot create/modify arbitrary SQLite files
-            return _dispatch_op(
+            return dispatch_op(
                 "extract",
                 {
                     "html": str(arguments.get("html") or ""),
@@ -157,11 +157,11 @@ class StreamableMCPHandler:
                 },
             )
         if name == "watch_list":
-            return _dispatch_op("watch_list", {})
+            return dispatch_op("watch_list", {})
         if name == "warc_replay":
-            return _dispatch_op("warc_replay", {"url": str(arguments.get("url") or "")})
+            return dispatch_op("warc_replay", {"url": str(arguments.get("url") or "")})
         if name == "graph_search":
-            return _dispatch_op("graph_search", {"query": str(arguments.get("query") or ""), "limit": max(1, min(50, int(arguments.get("limit") or 8)))})
+            return dispatch_op("graph_search", {"query": str(arguments.get("query") or ""), "limit": max(1, min(50, int(arguments.get("limit") or 8)))})
         if name in ("search", "read_url"):
             import sys
             from pathlib import Path

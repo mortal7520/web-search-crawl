@@ -79,3 +79,17 @@ def test_rensa_accelerated_near_dedup():
     deduped, stats = dedup_items(items, near_threshold=0.55)
     assert len(deduped) == 2
     assert stats["collapsed_near"] >= 1
+
+
+def test_simhash_persisted_values_across_backends(monkeypatch):
+    from crawl import cond_cache
+
+    documents = ["hello world", "数据 Open AI 中文", "aa " * 3999 + "乙甲二三", " \t\n "]
+    if cond_cache._xxhash is not None:
+        assert [cond_cache.simhash64(s) for s in documents] == [
+            "d757ec755c7ffdff", "c93c8c62431bd987", "369242a646a19333", "0000000000000000",
+        ]
+    monkeypatch.setattr(cond_cache, "_xxhash", None)
+    assert [cond_cache.simhash64(s) for s in documents] == [
+        "ffb7efffa7f7b77f", "1fe559633fb00a73", "029f4c1ecb3a0972", "0000000000000000",
+    ]

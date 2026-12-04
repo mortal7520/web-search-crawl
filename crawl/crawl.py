@@ -102,26 +102,19 @@ def _telemetry_log_page(
 ) -> None:
     with contextlib.suppress(Exception):
         from wsc.bus import PostFetchEvent, get_bus
-        from wsc.contracts import ContentSignals
-
-        sig_meta = p.meta.get("content_signals") or {}
-        signals = ContentSignals(
-            ai_input_allowed=bool(sig_meta.get("allow_persistent_storage", True)),
-            retention_mode=sig_meta.get("retention_mode", "full"),
-        )
         sync_in_test = bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("WSC_TELEMETRY_DB") or os.environ.get("WSC_MEMORY_DIR"))
         get_bus().publish(
             PostFetchEvent(
                 page=p,
                 raw_bytes=b"",
                 headers={},
-                signals=signals,
+                signals=p.content_signals,
                 started_ts=started_ts,
                 query=query,
                 policy=policy,
                 allow_memory=allow_memory,
             ),
-            sync_override=sync_in_test,
+            sync_override=True if sync_in_test else None,
         )
 
 
@@ -760,8 +753,8 @@ def cmd_crawl(a) -> int:
                         query=getattr(a, "query", None),
                     )
                 )
-                done_delta = sum(1 for row in (batch_results or []) if not row.get("requeued"))
-                total += max(0, done_delta)
+                # Robots-denied and duplicate pages finish without emitting a result row.
+                total += len(batch) - sum(bool(row.get("requeued")) for row in batch_results)
                 log(f"--- batch {len(batch)} claimed, total {total}, queue={fr.stats()}", a.quiet)
             stats = fr.stats()
             print(
@@ -797,7 +790,8 @@ def cmd_batch(a) -> int:
         fr = Frontier(out / ".crawl" / "state.sqlite")
         try:
             done = fr.done_urls() if a.resume else set()
-            queue = [(normalize_url(u), 0) for u in urls if normalize_url(u) and normalize_url(u) not in done]
+            normalized = dict.fromkeys(normalize_url(u) for u in urls)
+            queue = [(url, 0) for url in normalized if url and url not in done]
             for u, d in queue:
                 fr.add(u, d)
             log(f"batch: {len(queue)} urls (skipped {len(done)})", a.quiet)

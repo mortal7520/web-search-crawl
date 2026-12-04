@@ -122,6 +122,11 @@ def _emit_bus(outcome: FetchOutcome, started_ts: float, req: FetchRequest, *, po
     has_auth = bool(req.cookies) or any(
         k.lower() in {"cookie", "authorization", "proxy-authorization"} for k in req.headers
     )
+    if not outcome.signals.allow_persistent_storage or "content_signals" not in outcome.meta:
+        outcome.meta["content_signals"] = {
+            "retention_mode": outcome.signals.retention_mode,
+            "allow_persistent_storage": outcome.signals.allow_persistent_storage,
+        }
     p = Page(
         url=outcome.url,
         status=outcome.status,

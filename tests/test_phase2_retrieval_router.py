@@ -15,6 +15,28 @@ from crawl.engines import http_engine
 from telemetry import ledger
 
 
+def test_exact_stats_follow_doi_and_keep_unidentified_rows_distinct() -> None:
+    rows = [
+        {"url": "https://one.example/a", "doi": "10.1234/p"},
+        {"html_url": "https://two.example/b", "DOI": " 10.1234/P "},
+        {}, {}, {"url": "row:2"},
+    ]
+    out, stats = dedup.dedup_items(rows)
+    assert stats == {"before": 5, "after": 4, "collapsed_exact": 1, "collapsed_near": 0}
+    assert out[0]["duplicate_count"] == 1
+    assert out[0]["merged_urls"] == ["https://two.example/b"]
+    assert all("duplicate_count" not in row for row in rows)
+
+
+def test_dedup_canonical_ports_and_ipv6() -> None:
+    canonical = dedup.canonical_url_key
+    assert canonical("http://www.example.org:80/path/") == canonical("https://example.org:443/path")
+    assert canonical("https://[2001:db8::3]:8443/path") == "https://[2001:db8::3]:8443/path"
+    assert canonical("http://example.org:8080") != canonical("https://example.org:8080")
+    assert canonical("https://example.org:8080") != canonical("https://example.org/")
+    assert canonical("https://example.org:nope") == "https://example.org:nope"
+
+
 def test_query_intel_classification_and_bounded_decomposition() -> None:
     code_q = query_intel.classify_intent("FastAPI pydantic error handling docs")
     assert code_q["intent"] == "code_docs"
@@ -62,6 +84,10 @@ def test_dedup_clusters_tracking_urls_and_near_duplicate_mirrors() -> None:
     # Primary source arxiv.org wins over random-seo-blog mirror in near-dup cluster
     assert "https://arxiv.org/abs/2210.11934" in urls
     assert "https://playwright.dev/docs/browser-contexts" in urls
+    primary = next(r for r in out if r["url"] == rows[1]["url"])
+    assert primary["duplicate_count"] == 2
+    assert set(primary["merged_urls"]) == {rows[0]["url"], rows[2]["url"]}
+    assert dedup.dedup_items(rows)[1] == {"before": 4, "after": 2, "collapsed_exact": 1, "collapsed_near": 1}
 
 
 def test_convex_fuse_and_local_rerank_flashrank_and_bm25_fallback() -> None:

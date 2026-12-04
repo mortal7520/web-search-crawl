@@ -19,6 +19,7 @@ from agent_reach.utils.paths import (
     read_small_text_no_follow,
 )
 
+from ._opencli_site import opencli_candidate
 from .base import Channel
 
 _CREDENTIAL_FILE = "~/.config/rdt-cli/credential.json"
@@ -72,20 +73,7 @@ class RedditChannel(Channel):
         )
 
     def _check_opencli(self):
-        """OpenCLI candidate. None = not installed."""
-        from agent_reach.backends import opencli_status
-
-        st = opencli_status()
-        if not st.installed:
-            return None
-        if st.broken:
-            return "error", st.hint
-        if st.ready:
-            return "warn", (
-                "OpenCLI 桥接已连接，但 Reddit 登录态和实际命令未实时验证；"
-                "Doctor 不执行平台命令，因此当前不标记为可用。"
-            )
-        return "warn", st.hint
+        return opencli_candidate("OpenCLI 桥接已连接，但 Reddit ")
 
     def _check_rdt(self):
         """Inspect rdt's saved credential without invoking its auto-refresh."""

@@ -111,6 +111,85 @@ def test_memory_store_disabled_under_pytest_and_hybrid_cjk_en(tmp_path: Path, mo
         st.close()
 
 
+def test_memory_passage_offsets_and_bounded_cjk_grams():
+    body = "# First\n\n\n  中文资料  \n\n\n\n示例\n\n# Second\n\nNext section."
+    passages = memory_store._chunk_markdown_passages(body, max_chars=25, min_chars=1)
+    assert [p["heading"] for p in passages] == ["First", "Second"]
+    assert body[passages[0]["char_start"]:passages[0]["char_end"]] == "# First\n\n\n  中文资料  \n\n\n\n示例"
+    assert passages[0]["text"] == "# First\n\n  中文资料  \n\n示例"
+    assert memory_store._cjk_bigrams("甲 " + "天地" * 1500).split() == ["甲"] + ["天地", "地天"] * 1249 + ["天地"]
+
+
+def test_memory_exact_near_and_changed_pages(tmp_path: Path, monkeypatch):
+    st = memory_store.MemoryStore(tmp_path)
+    page = Page(url="https://example.org/revision", status=200, markdown="A searchable English paragraph with several terms.")
+    try:
+        initial = st.ingest_page(page, now=1)
+        with monkeypatch.context() as patch:
+            patch.setattr(memory_store, "simhash64", lambda _: pytest.fail("hashed exact duplicate"))
+            assert st.ingest_page(page, now=2)["sha256"] == initial["sha256"]
+        page.markdown += "!"
+        near = st.ingest_page(page, now=3)
+        assert near["dedup_unchanged"] and near["sha256"] != initial["sha256"]
+        assert st.db.execute("SELECT sha256, fetched_at, updated_at FROM documents").fetchone() == (
+            initial["sha256"], 1, 3
+        )
+        page.markdown = "An entirely distinct replacement about winter squash and summer fruit."
+        assert st.ingest_page(page, now=4)["ingested"]
+        assert st.db.execute("SELECT fetched_at, updated_at FROM documents").fetchone() == (4, 4)
+    finally:
+        st.close()
+
+
+def test_memory_reopens_legacy_fts_with_existing_rows(tmp_path: Path):
+    st = memory_store.MemoryStore(tmp_path)
+    try:
+        page = Page(url="https://example.org/doc", status=200, markdown="Archived bibliography on 中文资料检索方法 and history.")
+        st.ingest_page(page)
+        st.db.executescript("""
+            DELETE FROM memory_meta WHERE key='passages_fts_version';
+            DROP TRIGGER passages_ai;
+            DROP TRIGGER passages_ad;
+            DROP TABLE passages_fts;
+            ALTER TABLE passages DROP COLUMN cjk_grams;
+            CREATE VIRTUAL TABLE passages_fts USING fts5(text, heading, url_norm, content='passages', content_rowid='id');
+        """)
+    finally:
+        st.close()
+    reopened = memory_store.MemoryStore(tmp_path)
+    try:
+        for query in ("bibliography", "资料"):
+            assert reopened.db.execute(
+                "SELECT COUNT(*) FROM passages_fts WHERE passages_fts MATCH ?", (query,)
+            ).fetchone() == (1,)
+    finally:
+        reopened.close()
+
+
+def test_memory_superseded_embeddings_do_not_leave_orphans(tmp_path: Path, monkeypatch):
+    first = memory_store.MemoryStore(tmp_path, vector_backend="sqlite-vec")
+    second = memory_store.MemoryStore(tmp_path, vector_backend="sqlite-vec")
+    try:
+        if first._active_vector_backend != "sqlite-vec":
+            pytest.skip("sqlite-vec is required")
+        page = Page(url="https://example.org/race", status=200, markdown="Initial catalog of northern European corn varieties.")
+        replacement = Page(url=page.url, status=200, markdown="Current publication covering hydraulic valve inspection.")
+        embed = first._embed_batch
+
+        def supersede(texts, *, is_query=False):
+            assert second.ingest_page(replacement)["ingested"]
+            return embed(texts, is_query=is_query)
+
+        monkeypatch.setattr(first, "_embed_batch", supersede)
+        first.ingest_page(page)
+        ids = first.db.execute("SELECT passage_id FROM passage_vecs").fetchall()
+        assert ids == first.db.execute("SELECT id FROM passages").fetchall()
+        assert len(ids) == 1
+    finally:
+        first.close()
+        second.close()
+
+
 def test_frontier_traps_best_first_politeness_simhash_and_migration(tmp_path: Path):
     # Legacy v1 schema seamlessly upgrades on Frontier init
     legacy_db = tmp_path / "legacy.sqlite"
@@ -325,3 +404,17 @@ def test_lightpanda_wsl_engine_ssrf_and_unavailable_guard(monkeypatch):
     unavail = lightpanda_wsl_engine.run("https://example.org", private=False)
     assert not unavail.ok()
     assert "unavailable" in unavail.error.lower()
+
+
+def test_memory_direct_ingest_honors_response_retention(tmp_path):
+    from crawl.models import Page
+    from memory.store import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    page = Page(url="https://fixture.example/short-lived", status=200, markdown="Ephemeral content for this request.")
+    try:
+        page.record_content_signals({"Content-Signal": "use=immediate, use=full"})
+        assert store.ingest_page(page) == {"ingested": False, "reason": "retention_disallowed"}
+        assert store.db.execute("SELECT COUNT(*) FROM documents").fetchone() == (0,)
+    finally:
+        store.close()

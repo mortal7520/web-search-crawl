@@ -6,6 +6,7 @@ import shutil
 
 from agent_reach.utils.url import host_matches
 
+from ._opencli_site import opencli_candidate
 from .base import Channel
 
 
@@ -109,20 +110,7 @@ class TwitterChannel(Channel):
         )
 
     def _check_opencli(self):
-        """OpenCLI candidate. None = not installed."""
-        from agent_reach.backends import opencli_status
-
-        st = opencli_status()
-        if not st.installed:
-            return None
-        if st.broken:
-            return "error", st.hint
-        if st.ready:
-            return "warn", (
-                "OpenCLI 桥接已连接，但 Twitter/X 登录态和实际命令未实时验证；"
-                "Doctor 不执行平台命令，因此当前不标记为可用。"
-            )
-        return "warn", st.hint
+        return opencli_candidate("OpenCLI 桥接已连接，但 Twitter/X ")
 
     def _check_bird(self):
         """Inspect legacy bird credentials without launching browser fallback."""

@@ -17,6 +17,28 @@ from crawl import cond_cache, crawl as C, domain_policy, hydration, models
 from telemetry import ledger
 
 
+def test_query_pruning_retains_heading_context_and_fills_in_document_order() -> None:
+    blocks = ["lead", "# earlier", "prefix", "# later", "一 apple 二", "apple", "padding " * 200]
+    md = "\n\n".join(blocks)
+    prune = models._query_bm25_prune_markdown
+    # CJK bigrams span punctuation and intervening non-CJK text, as in the indexer.
+    assert prune(md, "一二", min_keep_chars=0) == "\n\n".join(blocks[i] for i in (0, 3, 4))
+    assert prune(md, "apple", min_keep_chars=27) == "\n\n".join(blocks[i] for i in (0, 1, 3, 4, 5))
+    assert prune(md, "apples", min_keep_chars=6) == "\n\n".join(blocks[:2])
+    assert prune(md, "x") == md.strip()
+    assert prune(md, "apple", min_keep_chars=len(md) + 1) == md.strip()
+
+
+@pytest.mark.parametrize("url", ["http://[", "http:///empty", "https://example.org:oops/a", "http://example.org:65536"])
+def test_invalid_link_is_skipped_without_losing_following_links(url: str) -> None:
+    assert models.normalize_url(url, "https://docs.example.org/") == ""
+    html = f'<a href="{url}">broken</a><a href="#self">Top</a><a href="/next#top">Next</a>'
+    expected = ["https://docs.example.org/next"]
+    assert models.extract_links(html, "https://docs.example.org/") == expected
+    with patch.dict("sys.modules", {"selectolax.lexbor": None}):
+        assert models.extract_links(html, "https://docs.example.org/") == expected
+
+
 def test_to_markdown_rejects_bloated_markdownify_regression() -> None:
     nav = "<nav>" + " ".join(f"<a href='/n{i}'>MenuLink{i}</a>" for i in range(60)) + "</nav>"
     footer = "<footer>Privacy Terms Cookie Settings Copyright 2026</footer>"
@@ -203,3 +225,22 @@ def test_golden_eval_harness_passes() -> None:
     assert rep["phases"]["phase1_extraction_hydration"]["mean_extraction_f1"] >= 0.80
     assert rep["phases"]["phase1_extraction_hydration"]["mean_boilerplate_ratio"] <= 0.25
     assert rep["phases"]["phase1_cache_and_affinity"]["server_hits"] == {"full": 1, "304": 1}
+
+
+def test_cache_expiry_refresh_and_retention(tmp_path):
+    path = tmp_path / "cache.db"
+    page = models.Page(url="https://example.org/doc", engine="http", status=200, text="fixture")
+    try:
+        assert cond_cache.store(page, etag='"old"', db_path=path, ttl_sec=0, now=100)["stored"]
+        lookup = cond_cache.lookup(page.url, db_path=path, now=100)
+        assert not lookup["fresh"] and lookup["page"].meta["cache_hits"] == 0
+        refreshed = cond_cache.touch_not_modified(page.url, db_path=path, now=120, etag='"new"')
+        assert refreshed.meta["fetched_at"] == 120 and refreshed.meta["cache_hits"] == 1
+        assert refreshed.meta["etag"] == '"new"'
+        assert not cond_cache.lookup(page.url, db_path=path, now=121)["fresh"]
+        page.url += "/ephemeral"
+        page.meta["content_signals"] = {"allow_persistent_storage": False}
+        assert not cond_cache.store(page, db_path=path)["stored"]
+        assert cond_cache.lookup(page.url, db_path=path) is None
+    finally:
+        cond_cache.close_connections()

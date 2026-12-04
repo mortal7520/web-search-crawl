@@ -164,6 +164,7 @@ class AsyncMultiplexedBrowserPool:
                 final_url = str(pg.url or url)
                 validate_public_url(final_url, allow_private=private)
                 p.status = int(resp.status) if resp is not None else 200
+                p.record_content_signals(getattr(resp, "headers", None))
                 if p.status >= 400 and not p.error:
                     p.error = f"HTTP {p.status}"
                 p.html, p.title = await pg.content(), await pg.title()
@@ -176,7 +177,7 @@ class AsyncMultiplexedBrowserPool:
                 p.meta.update({"final_url": final_url, "browser_engine": "async_cdp_multiplex_pool", "assets_blocked": block_assets, "xhr_captured_chunks": len(captured_chunks), "settle_ms": settle_info.get("settle_ms", 0)})
                 if settle_info.get("webmcp_tools"):
                     p.meta["webmcp_tools"] = settle_info["webmcp_tools"]
-                if exchanges:
+                if exchanges and p.content_signals.allow_persistent_storage:
                     with contextlib.suppress(Exception):
                         from wsc.registry import get_registry
                         get_registry().call_hook("wsc_learn_shadow_api", page_url=final_url, exchanges=exchanges)
@@ -232,7 +233,7 @@ class AsyncBrowserPoolCapsule:
     @hookimpl
     def wsc_render_browser(self, request: FetchRequest) -> FetchOutcome:
         p = self.pool.fetch_page(request.url, timeout=int(request.timeout), proxy=request.proxy, cookies=request.cookies, headers=request.headers or None, private=request.private, query=request.query)
-        return FetchOutcome(url=p.url, final_url=p.meta.get("final_url", p.url), status=p.status, engine=p.engine, title=p.title, html=p.html, markdown=p.markdown, text=p.text, links=p.links, meta=p.meta, error=p.error, elapsed_ms=round(p.elapsed * 1000.0, 2))
+        return FetchOutcome(url=p.url, final_url=p.meta.get("final_url", p.url), status=p.status, engine=p.engine, title=p.title, html=p.html, markdown=p.markdown, text=p.text, links=p.links, meta=p.meta, signals=p.content_signals, error=p.error, elapsed_ms=round(p.elapsed * 1000.0, 2))
 
 
 def create_capsule() -> AsyncBrowserPoolCapsule:

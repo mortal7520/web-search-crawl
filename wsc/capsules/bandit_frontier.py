@@ -3,7 +3,7 @@
 Fixes three major v2 crawl scaling bottlenecks:
 1. Replaces the single global `asyncio.Lock` rate limiter (`crawl.py:485`) with lock-free per-host token buckets.
 2. Replaces `LIMIT 500` linear SimHash scan (`frontier.py:382`) with Manku et al. (WWW '07) `4x16-bit`
-   Pigeonhole `WITHOUT ROWID` SQLite index (<0.2ms exact `d <= 3` lookup across 10,000,000+ pages).
+   Pigeonhole indexes on completed frontier rows, or a compact band table for standalone use.
 3. Adds Discounted Contextual Thompson Sampling over URL path skeletons (`(host, skeleton)`) to demote traps.
 """
 
@@ -64,6 +64,10 @@ def init_pigeonhole_schema(db: sqlite3.Connection) -> None:
             PRIMARY KEY (band_key, url_hash)
         ) WITHOUT ROWID"""
     )
+    _init_template_bandits(db)
+
+
+def _init_template_bandits(db: sqlite3.Connection) -> None:
     db.execute(
         """CREATE TABLE IF NOT EXISTS template_bandits (
             tpl_key TEXT PRIMARY KEY,
@@ -74,6 +78,28 @@ def init_pigeonhole_schema(db: sqlite3.Connection) -> None:
             updated_at REAL NOT NULL
         )"""
     )
+
+
+_DONE = "status='done' AND simhash != ''"
+_CANONICAL = "(length(simhash)=16 AND simhash NOT GLOB '*[^0-9a-fA-F]*')"
+_BANDS = [f"substr(lower(simhash), {start}, 4)" for start in (1, 5, 9, 13)]
+_LEGACY = f"SELECT simhash FROM urls INDEXED BY idx_done_legacy WHERE {_DONE} AND NOT {_CANONICAL}"
+_CANDIDATES = " UNION ALL ".join(
+    [f"SELECT simhash FROM urls WHERE {_DONE} AND {_CANONICAL} AND {band}=?" for band in _BANDS] + [_LEGACY]
+)
+
+
+def init_frontier_schema(db: sqlite3.Connection) -> None:
+    """Index canonical rows so status changes and writes from detached peers stay visible."""
+    _init_template_bandits(db)
+    for i, band in enumerate(_BANDS):
+        db.execute(f"CREATE INDEX IF NOT EXISTS idx_done_band_{i} ON urls({band}) WHERE {_DONE} AND {_CANONICAL}")
+    db.execute(f"CREATE INDEX IF NOT EXISTS idx_done_legacy ON urls(simhash) WHERE {_DONE} AND NOT {_CANONICAL}")
+
+
+def frontier_candidates(db: sqlite3.Connection, target: str) -> sqlite3.Cursor:
+    """At distance <= 3 at least one of four 16-bit bands agrees. Check legacy encodings too."""
+    return db.execute(_CANDIDATES, tuple(target[i : i + 4].lower() for i in range(0, 16, 4)))
 
 
 def index_simhash_pigeonhole(db: sqlite3.Connection, url: str, simhash_hex: str) -> None:

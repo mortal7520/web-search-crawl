@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import socket
+import sqlite3
 import sys
+from threading import Barrier
 import types
 from pathlib import Path
 
@@ -142,6 +145,96 @@ def test_frontier_wal_monotonic_index_and_resume(tmp_path: Path) -> None:
         assert fr2.stats() == {"done": 1, "pending": 1}
     finally:
         fr2.close()
+
+
+def test_frontier_respects_limits_retries_and_longer_host_deadline(tmp_path: Path) -> None:
+    frontier = Frontier(tmp_path / "state.sqlite")
+    url = "https://example.org/article"
+    try:
+        frontier.add(url, 0)
+        assert frontier.pending(-1) == frontier.claim_pending(-1) == []
+        assert frontier.claim_pending(0) == []
+        assert not frontier.requeue_if_retriable("missing")
+        assert frontier.claim_pending(1) == [(url, 0)]
+        assert frontier.requeue_if_retriable(url, max_attempts=2)
+        assert frontier.claim_pending(1) == [(url, 0)]
+        assert not frontier.requeue_if_retriable(url, max_attempts=2)
+        assert not frontier.requeue_if_retriable(url, max_attempts=10)
+        assert frontier.stats() == {"dead": 1}
+        assert frontier.record_host_throttle(url, retry_after_sec=60, now=100) == 60
+        assert frontier.record_host_throttle(url, retry_after_sec=2, now=110) == 50
+    finally:
+        frontier.close()
+
+
+def test_frontier_concurrent_claims_and_rollback(tmp_path: Path) -> None:
+    path = tmp_path / "queue.db"
+    a, b = Frontier(path), Frontier(path)
+    try:
+        urls = [f"https://example.org/{i}" for i in range(20)]
+        for i, url in enumerate(urls):
+            a.add(url, 0, priority=20 - i)
+        # Abort after the first update and confirm the whole batch is available again.
+        a.db.execute(
+            """CREATE TEMP TRIGGER abort_second BEFORE UPDATE ON urls
+               WHEN NEW.url='https://example.org/1' BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="injected"):
+            a.claim_pending(2)
+        a.db.execute("DROP TRIGGER abort_second")
+        assert a.pending(2) == [(url, 0) for url in urls[:2]]
+
+        barrier = Barrier(2)
+
+        def claim(frontier):
+            barrier.wait(timeout=5)
+            return frontier.claim_pending(10), frontier.next_index()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(claim, (a, b))
+        ordered = [(url, 0) for url in urls]
+        assert sorted([first[0], second[0]]) == sorted([ordered[:10], ordered[10:]])
+        assert {first[1], second[1]} == {1, 2}
+        assert not a.pending(20)
+        assert a.db.execute("SELECT DISTINCT attempts FROM urls").fetchall() == [(1,)]
+    finally:
+        a.close()
+        b.close()
+
+
+def test_frontier_dedup_uses_current_rows_after_migration_and_detach(tmp_path, monkeypatch):
+    from crawl import frontier as frontier_module
+
+    path = tmp_path / "legacy.db"
+    legacy = sqlite3.connect(path)
+    legacy.execute("CREATE TABLE urls(url TEXT PRIMARY KEY, depth INT, status TEXT, engine TEXT,"
+                   " title TEXT, sha TEXT, err TEXT, ts REAL, simhash TEXT)")
+    old_url = "https://example.org/old"
+    legacy.execute("INSERT INTO urls(url,status,ts,simhash) VALUES(?, 'done', 0, '1')", (old_url,))
+    legacy.executemany(
+        "INSERT INTO urls(url,status,ts,simhash) VALUES(?, 'done', ?, 'ffffffffffffffff')",
+        ((f"https://example.org/{i}", i + 1) for i in range(80)),
+    )
+    legacy.commit()
+    legacy.close()
+    f = Frontier(path)
+    try:
+        target = "0000000000000001"
+        assert f.db.execute("SELECT host FROM urls WHERE url=?", (old_url,)).fetchone() == ("example.org",)
+        assert f.has_similar_content(target, max_hamming=0)
+        f.mark(old_url, "done", simhash="A000B000C000D000")
+        assert not f.has_similar_content(target)
+        assert f.has_similar_content("a000b000c000d007")
+        with monkeypatch.context() as m:
+            m.setattr(frontier_module, "_bandit_mod", lambda: None)
+            f.mark(old_url, "done", simhash=target)
+            assert f.has_similar_content(target, max_hamming=4)
+        assert not f.has_similar_content("a000b000c000d000")
+        assert f.has_similar_content(target)
+        f.mark(old_url, "skip")
+        assert not f.has_similar_content(target)
+    finally:
+        f.close()
 
 
 def test_crawl_mcp_server_registers_10_tools_and_blocks_ssrf() -> None:
@@ -851,3 +944,31 @@ def test_browser_engine_ephemeral_profile_isolation_and_cleanup(
 
 
 
+
+
+def test_cli_page_budget_and_normalized_batch(tmp_path, monkeypatch):
+    from crawl import crawl as cli
+
+    doc = "https://example.org/doc"
+    root = tmp_path / "crawl"
+    frontier = Frontier(root / ".crawl" / "state.sqlite")
+    try:
+        for i in range(4):
+            frontier.add(doc + str(i), 0)
+    finally:
+        frontier.close()
+
+    visits = []
+
+    async def process(rows, **kw):
+        for url, _ in rows:
+            visits.append(url)
+            kw["frontier"].mark(url, "skip", err="robots")
+        return []
+
+    monkeypatch.setattr(cli, "_run_pool", process)
+    assert cli.main(["crawl", doc, "--out", str(root), "--resume", "--max-pages", "2"]) == 0
+    assert len(visits) == 2
+    visits.clear()
+    cli.main(["batch", doc, doc + "#section", "--out", str(tmp_path / "batch")])
+    assert visits == [doc]

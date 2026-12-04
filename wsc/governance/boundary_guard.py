@@ -1,4 +1,4 @@
-"""Upgrade #11 — `<25ms` `tach.toml` AST Boundary Firewall, Sibling Isolation & `<250 LOC` Budget Gate.
+"""AST checks for module boundaries, sibling isolation, and file size limits in `tach.toml`.
 
 Enforces cleanly in pure Python stdlib (`ast` + `tomllib`) with zero external binary requirement:
 1. Strict `max_capsule_loc` (`250` lines) across `wsc/capsules/*.py` and `wsc/governance/*.py`.
@@ -99,7 +99,7 @@ def _find_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
 
 
 def run_boundary_audit(root: str | Path | None = None) -> dict[str, Any]:
-    """Audit repository module boundaries against `tach.toml` in <25ms."""
+    """Audit repository module boundaries against `tach.toml` and report elapsed time."""
     t0 = time.perf_counter()
     repo = Path(root).resolve() if root else SRC_ROOT.resolve()
     tach_path = repo / "tach.toml"
