@@ -32,12 +32,12 @@ PROVIDERS = {
 # neither name was listed.  So the set is derived from the search registry rather
 # than written a second time; adding a platform can no longer orphan this layer.
 try:  # pragma: no cover - import guard for unusual loaders
-    from . import search_registry as _search_registry
+    from . import platform_catalog as _platform_catalog
 except ImportError:  # pragma: no cover
-    _search_registry = None
+    _platform_catalog = None
 
-if _search_registry is not None:
-    PROVIDERS = PROVIDERS | {p.provider for p in _search_registry.PLATFORMS.values() if p.provider}
+if _platform_catalog is not None:
+    PROVIDERS = PROVIDERS | {p.provider for p in _platform_catalog.PLATFORMS.values() if p.provider}
 
 STATES = {'read_ok', 'fetched_unverified', 'captions', 'routed', 'batch_complete',
           'probe_passed', 'not_tested', 'blocked', 'rate_limited', 'cooldown', 'rejected',

@@ -214,12 +214,12 @@ PROVIDERS_SPEC: Dict[str, Dict[str, Any]] = {
 # providers exist.  Declaring them a second time here is how a provider ends up
 # registered in one place and missing from the other.
 try:
-    from . import search_registry as _search_registry
+    from . import platform_catalog as _platform_catalog
 except ImportError:  # pragma: no cover - circular-import guard for odd loaders
-    _search_registry = None
+    _platform_catalog = None
 
-if _search_registry is not None:
-    for _name, _spec in _search_registry.provider_specs(_UNIFIED_SEARCH_ARGS, _UNIFIED_SEARCH_OUTPUT).items():
+if _platform_catalog is not None:
+    for _name, _spec in _platform_catalog.provider_specs(_UNIFIED_SEARCH_ARGS, _UNIFIED_SEARCH_OUTPUT).items():
         PROVIDERS_SPEC.setdefault(_name, _spec)
 
 
