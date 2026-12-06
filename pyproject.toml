@@ -1,124 +1,42 @@
 [build-system]
-requires = ["setuptools>=69.0"]
+requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-search-crawl"
-version = "3.0.0"
-description = "Windows-native modular detachable AI web search, crawl, anti-detect browser, and local research microkernel with 12x >=1000% capsules, WARC contracts, Vulkan GPU sidecar, and Streamable HTTP MCP 2025-11-25."
+version = "4.0.0"
+description = "Ultra-thin modular orchestrator over top open-source search, crawl, browser, LanceDB, and Vulkan GPU engines"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
 requires-python = ">=3.11"
-authors = [{ name = "mortal7520" }]
-keywords = [
-    "mcp",
-    "ai-agents",
-    "web-scraping",
-    "crawler",
-    "rag",
-    "warc",
-    "windows",
-    "sqlite-vec",
-    "usearch",
-    "vulkan",
-]
-classifiers = [
-    "Development Status :: 5 - Production/Stable",
-    "Environment :: Console",
-    "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: Microsoft :: Windows",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
-    "Topic :: Software Development :: Libraries",
-]
-
-# Permissive-only core runtime dependencies (enforced by scripts/license_audit.py --strict)
 dependencies = [
-    "pluggy>=1.5.0",
-    "orjson>=3.10.0",
-    "msgspec>=0.19.0",
-    "xxhash>=3.5.0",
+    "wreq>=0.13.0",
+    "curl_cffi>=0.17.0",
     "selectolax>=1.0.0",
     "html-to-markdown>=3.0.0",
     "trafilatura>=2.0.0",
-    "curl_cffi>=0.10.0",
-    "wreq>=0.13.0",
-    "impit>=0.15.0",
-    "protego>=0.5.0",
-    "warcio>=1.7.5",
-    "sqlite-vec>=0.1.6",
-    "usearch>=2.17.0",
-    "rensa>=0.5.0",
-    "simsimd>=6.0.0",
-    "datasketch>=1.6.0",
+    "scrapling>=0.5.0",
+    "crawl4ai>=0.9.0",
+    "lancedb>=0.40.0",
+    "pyarrow>=18.0.0",
     "ddgs>=9.0.0",
+    "rensa>=0.6.0",
+    "flashrank>=0.2.0",
+    "pdf_oxide>=0.3.0",
+    "markitdown>=0.1.0",
+    "warcio>=1.8.0",
     "mcp>=2.0.0",
-    "requests>=2.28.0",
-    "feedparser>=6.0.0",
-    "python-dotenv>=1.0.0",
-    "loguru>=0.7.0",
-    "pyyaml>=6.0.0",
-    "rich>=13.0.0",
-    "yt-dlp>=2026.7.4",
 ]
 
 [project.optional-dependencies]
-docs = [
-    "pdf-oxide>=0.3.70",
-    "xberg>=1.5.0",
-    "markitdown>=0.1.0",
-]
-browser = [
-    "patchright>=1.55.0",
-    "playwright>=1.55.0",
-    "scrapling>=0.5.0",
-    "crawl4ai>=0.9.0",
-    "camoufox>=0.5.0",
-    "cloakbrowser>=0.7.0",
-    "pydoll-python>=3.0.0",
-]
-rerank = [
-    "flashrank>=0.2.10",
-]
-media = [
-    "yt-dlp[default]>=2026.7.4",
-]
-full = [
-    "web-search-crawl[docs,browser,rerank,media]",
-]
-dev = [
-    "pytest>=8.0.0",
-    "anyio>=4.0.0",
-]
+dev = ["pytest>=8.0", "tach>=0.35.0"]
 
-[project.urls]
-Homepage = "https://github.com/mortal7520/web-search-crawl"
-Repository = "https://github.com/mortal7520/web-search-crawl"
-Issues = "https://github.com/mortal7520/web-search-crawl/issues"
-Changelog = "https://github.com/mortal7520/web-search-crawl/blob/main/CHANGELOG.md"
-Security = "https://github.com/mortal7520/web-search-crawl/blob/main/SECURITY.md"
+[project.scripts]
+wsc-py = "wsc.cli:main"
 
 [tool.setuptools.packages.find]
-where = [".", "search/agent-reach/managed"]
-include = [
-    "wsc*",
-    "core*",
-    "daemon*",
-    "gpu*",
-    "crawl*",
-    "memory*",
-    "extract*",
-    "watch*",
-    "media*",
-    "browser*",
-    "recon*",
-    "telemetry*",
-    "evals*",
-]
+include = ["wsc*", "crawl*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-q"

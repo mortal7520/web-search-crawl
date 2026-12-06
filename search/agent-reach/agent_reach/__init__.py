@@ -1,9 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Agent Reach — Give your AI Agent eyes to see the entire internet."""
+"""Thin `agent-reach` v4.0 facade backed by `wsc` OSS engines."""
 
-__version__ = "1.5.0"
-__author__ = "Neo Reid"
-
-from agent_reach.core import AgentReach
-
-__all__ = ["AgentReach"]
+__version__ = "4.0.0"

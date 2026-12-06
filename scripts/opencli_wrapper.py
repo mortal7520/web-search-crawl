@@ -22,8 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.env import STATE_DIR, ensure_utf8_stdio, find_chrome, find_node, find_opencli_js  # noqa: E402
-from core.locking import file_lock  # noqa: E402
+from wsc.config import STATE_DIR, ensure_utf8_stdio, file_lock, find_chrome, find_node, find_opencli_js  # noqa: E402
 
 _DAEMON_STATUS_URL = "http://127.0.0.1:19825/status"
 _GRACEFUL_WAIT_S = 8.0

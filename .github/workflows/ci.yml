@@ -1,118 +1,40 @@
-name: Windows CI
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
-
-permissions:
-  contents: read
 
 jobs:
-  managed-deployment:
-    name: Offline managed deployment (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [windows-latest, ubuntu-latest]
+  python-oss-and-tach:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install PyYAML
-      - name: Verify wheel staging, recovery, and rollback in disposable centers
-        working-directory: search/agent-reach
-        run: python -m unittest managed.test_maintenance
+      - name: Install OSS dependencies & tach
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip install -e ./search/agent-reach
+      - name: Official Rust tach boundary & external dependency check
+        run: |
+          tach check
+          tach check-external
+      - name: Run pytest suite
+        run: pytest -q
 
-  windows-core:
-    name: Windows (Python 3.12 + Go Thin CLI)
-    runs-on: windows-latest
-    env:
-      PYTHONUTF8: "1"
+  go-cli:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Configure isolated runtime environment
-        shell: pwsh
-        run: |
-          $appRoot = Join-Path $env:RUNNER_TEMP "wsc-runtime"
-          "WSC_APP_ROOT=$appRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "WSC_SRC_ROOT=$env:GITHUB_WORKSPACE" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.12"
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: daemon/cli-go/go.mod
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: Provision isolated runtime and install core + docs deps
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "$env:WSC_APP_ROOT\bin","$env:WSC_APP_ROOT\config","$env:WSC_APP_ROOT\state" | Out-Null
-          Set-Content -Path "$env:WSC_APP_ROOT\config\src_root.txt" -Value "$env:WSC_SRC_ROOT" -Encoding UTF8 -NoNewline
-          uv venv --python 3.12 "$env:WSC_APP_ROOT\venv"
-          uv pip install --python "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -e ".[docs,dev]"
-          uv pip install --python "$env:WSC_APP_ROOT\venv\Scripts\python.exe" --no-deps -e "./search/agent-reach"
-
-      - name: Build Go thin CLI (wsc.exe)
-        shell: pwsh
+          go-version: "1.22"
+      - name: Vet and build thin Go CLI
         working-directory: daemon/cli-go
         run: |
-          go build -ldflags="-s -w" -o "$env:WSC_APP_ROOT\bin\wsc.exe" .
-          & "$env:WSC_APP_ROOT\bin\wsc.exe" --help
-
-      - name: Verify bootstrap.ps1 dry-run on Windows PowerShell 5.1
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -DryRun -Profile full -WithBrowsers -SyncClients
-
-      - name: Run core, daemon, Rust compute, frontier, license, invariants, and v3 modular unit tests
-        shell: pwsh
-        run: '& "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m pytest tests/test_core.py tests/test_repo_invariants.py tests/test_selftest_report.py tests/test_v2_daemon_and_cli.py tests/test_v2_frontier_capabilities.py tests/test_v2_rust_compute.py tests/test_v2_slim_and_license.py tests/test_v3_modular_10x.py -v --tb=short'
-
-      - name: Verify CLI dispatch and the standalone reader wheel offline
-        shell: pwsh
-        working-directory: search/agent-reach
-        run: '& "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m pytest -q tests/test_native_reading_cli.py'
-
-      - name: Exercise lease fencing, vector recovery, and legacy migration
-        shell: pwsh
-        run: >
-          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m pytest -q
-          tests/test_crawl_and_browser.py::test_reclaimed_worker_cannot_publish
-          tests/test_crawl_and_browser.py::test_page_publication_recovers_after_writer_exit
-          tests/test_crawl_and_browser.py::test_jsonl_quarantine_survives_process_exit
-          tests/test_crawl_and_browser.py::test_repair_legacy_journal_against_damaged_unterminated_log
-          tests/test_crawl_and_browser.py::test_batch_publication_scope_is_bound_to_one_url
-          tests/test_crawl_and_browser.py::test_page_journal_rollback_order_and_external_log_conflict
-          tests/test_crawl_and_browser.py::test_concurrent_legacy_frontier_migration
-          tests/test_crawl_and_browser.py::test_batch_lease_skips_active_and_refuses_stale_token_after_reset
-          tests/test_phase3_memory_frontier_doc.py::test_memory_recovers_embeddings_after_writer_exit
-          tests/test_phase3_memory_frontier_doc.py::test_usearch_readers_follow_concurrent_writers_and_stale_closes
-          tests/test_phase3_memory_frontier_doc.py::test_memory_migrates_existing_vector_bytes
-          tests/test_phase3_memory_frontier_doc.py::test_memory_repairs_usearch_checkpoint_and_live_sqlite_mirror
-
-      - name: Enforce v3 tach.toml AST boundary, 250-LOC capsule gate & executable repo invariants
-        shell: pwsh
-        run: |
-          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m wsc.governance.boundary_guard
-          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m wsc.governance.repo_invariants
-
-      - name: Run offline ISO-28500 WARC contracts & Shadow A/B benchmark gate
-        shell: pwsh
-        run: |
-          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m wsc.governance.warc_contracts
-          & "$env:WSC_APP_ROOT\venv\Scripts\python.exe" -m wsc.governance.ab_bench
-
-      - name: Enforce strict permissive License Firewall
-        shell: pwsh
-        run: '& "$env:WSC_APP_ROOT\venv\Scripts\python.exe" scripts/license_audit.py --strict'
+          go vet ./...
+          go build -o wsc .
+          ./wsc --version

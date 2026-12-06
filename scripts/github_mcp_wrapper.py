@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.env import BIN_DIR, ensure_utf8_stdio
-from core.net_guard import scrub_credentials
+from wsc.config import BIN_DIR, ensure_utf8_stdio
+from wsc.net_guard import scrub_credentials
 
 DEFAULT_TOOLSETS = "context,repos,issues,pull_requests,git,users"
 _GH_FALLBACK_PATHS = (

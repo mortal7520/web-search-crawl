@@ -1,1 +1,1 @@
-# -*- coding: utf-8 -*-
+"""Agent Reach MCP integration package."""

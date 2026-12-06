@@ -15,16 +15,24 @@ for p in (str(ROOT), str(AR_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from core.env import VENV_DIR, ensure_utf8_stdio  # noqa: E402
+from wsc.config import VENV_DIR, ensure_utf8_stdio  # noqa: E402
 
 
 def _build_env() -> dict[str, str]:
     env = dict(os.environ)
-    with contextlib.suppress(Exception):
-        from agent_reach.channels.twitter import twitter_cli_child_env
-        from agent_reach.config import Config
+    if env.get("TWITTER_AUTH_TOKEN") and env.get("TWITTER_CT0"):
+        return env
+    cfg_path = Path.home() / ".agent-reach" / "config.yaml"
+    if cfg_path.is_file():
+        with contextlib.suppress(Exception):
+            import yaml
 
-        env.update(twitter_cli_child_env(Config()))
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8", errors="replace")) or {}
+            if isinstance(data, dict):
+                if tok := str(data.get("twitter_auth_token") or "").strip():
+                    env.setdefault("TWITTER_AUTH_TOKEN", tok)
+                if ct0 := str(data.get("twitter_ct0") or "").strip():
+                    env.setdefault("TWITTER_CT0", ct0)
     return env
 
 

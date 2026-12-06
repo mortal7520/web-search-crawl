@@ -1,113 +1,90 @@
-# WebSearchCrawl v3.0 Declarative Module Switchboard
-# Toggle `enabled = false` on ANY capsule to detach it cleanly at runtime (`state = "DETACHED"`).
-schema_version = "3.0"
-default_mcp_profile = "full" # Set WSC_MCP_PROFILE="core" (6 tools) or "standard" (10 tools) to slim context
+# WebSearchCrawl v4.0 — Declarative OSS Module Switchboard (Spec only; live status goes to APP_ROOT/status/)
+# Toggle `enabled = false` or set WSC_DISABLE_MODULES=<id> for zero-break detachment.
+schema_version = "4.0"
 
 [overlay]
-local_dir = "local"
-auto_mount = true
+local_file = "local/overlay.toml"
 
-[capsules.transport_pool]
-slot = "transport"
-module = "wsc.capsules.transport_pool"
+[modules.http_wreq]
+slot = "http"
+upstream = "wreq (Rust HTTP/2+3) + primp + curl_cffi"
+license = "Apache-2.0 / MIT"
 enabled = true
-priority = 100
-description = "Persistent async wreq/primp/PinnedAsyncSession HTTP/2 & HTTP/3 pool with H2Tracker 100-stream multiplexing"
 
-[capsules.edge_negotiator]
-slot = "edge"
-module = "wsc.capsules.edge_negotiator"
-enabled = true
-priority = 100
-description = "Tier-0 Accept: text/markdown, RFC 8288 Link, sharded /_llms/*, Next.js RSC:1 Flight & Content-Signal gate"
-
-[capsules.identity_coherence]
-slot = "stealth"
-module = "wsc.capsules.identity_coherence"
-enabled = true
-priority = 100
-description = "Cross-layer TLS JA4 / Akamai H2 / Sec-CH-UA GREASE major-version lock & Camoufox/CloakBrowser seat router"
-
-[capsules.shadow_api_replay]
-slot = "shadow_api"
-module = "wsc.capsules.shadow_api_replay"
-enabled = true
-priority = 100
-description = "Unbrowse-style XHR/GraphQL-APQ/RSC parameterized RouteRecipe learner and <100ms pure-HTTP replay"
-
-[capsules.async_browser_pool]
-slot = "browser"
-module = "wsc.capsules.async_browser_pool"
-enabled = true
-priority = 100
-description = "Multi-context async CDP pool, 150ms MutationObserver+XHR settle, and native W3C WebMCP discovery"
-
-[capsules.lightpanda_wsl]
-slot = "browser"
-module = "crawl.engines.lightpanda_wsl_engine"
-enabled = false
-priority = 60
-description = "Optional detachable WSL2 Lightpanda Zig headless DOM fast-lane (disabled by default for pure-Windows baseline)"
-
-[capsules.ego_lite]
-slot = "browser"
-module = "crawl.engines.ego_lite_engine"
-enabled = false
-priority = 65
-description = "Optional detachable Ego-Lite Chromium Space browser engine (logged-in Space / cross-origin iframe / Shadow DOM; opt-in via local/overlay.toml)"
-
-[capsules.single_pass_distiller]
+[modules.distill_rust]
 slot = "distiller"
-module = "wsc.capsules.single_pass_distiller"
+upstream = "html-to-markdown (Rust) + trafilatura + defuddle"
+license = "MIT / Apache-2.0"
 enabled = true
-priority = 100
-description = "Single-pass Lexbor AST + Hydration-first + Rust html-to-markdown (KaTeX/Callouts) + fast Trafilatura fallback"
 
-[capsules.neuro_extractor]
-slot = "extractor"
-module = "wsc.capsules.neuro_extractor"
+[modules.browser_obscura]
+slot = "browser_fast"
+upstream = "h4ckf0r0day/obscura v0.2.8 (Rust headless stealth)"
+license = "Apache-2.0"
 enabled = true
-priority = 100
-description = "Row-scoped declarative JSON AST, WAF-safe drift guard, Scrapling <5ms zero-token heal, and Tier-B->A writeback"
 
-[capsules.bandit_frontier]
-slot = "frontier"
-module = "wsc.capsules.bandit_frontier"
-enabled = true
-priority = 100
-description = "Per-host lock-free token buckets, 4x16-bit Pigeonhole SQLite SimHash, and Contextual Thompson Sampling"
-
-[capsules.mrl_memory_graph]
-slot = "memory"
-module = "wsc.capsules.mrl_memory_graph"
-enabled = true
-priority = 100
-description = "Matryoshka L2-normalized embeddings, $0 AST contextual prefixing, watermarked USearch, and 2-hop ego PPR"
-
-[capsules.hedged_search]
-slot = "search"
-module = "wsc.capsules.hedged_search"
-enabled = true
-priority = 100
-description = "Intent-pruned vertical selection, tail-hedged federated execution, and persistent SQLite XXH3 search cache"
-
-[capsules.cua_vision_bridge]
-slot = "desktop_vision"
-module = "wsc.capsules.cua_vision_bridge"
-enabled = false
-priority = 70
-description = "Optional detachable CuaDriver UIA-first + local RTX Vulkan vision coordinate fallback (loopback only)"
-
-[capsules.cf_browser_run]
+[modules.browser_cf]
 slot = "edge_offload"
-module = "wsc.capsules.cf_browser_run"
+upstream = "Cloudflare cf browser-run (0 MB local RAM)"
+license = "Cloudflare CLI"
 enabled = false
-priority = 75
-description = "Optional detachable Cloudflare Browser Run (/markdown & /crawl) public-page offload (0 local RAM)"
 
-[capsules.tailnet_offload]
-slot = "remote_offload"
-module = "wsc.capsules.tailnet_offload"
+[modules.browser_crawl4ai]
+slot = "crawler"
+upstream = "unclecode/crawl4ai 0.9.6"
+license = "Apache-2.0"
+enabled = true
+
+[modules.browser_scrapling]
+slot = "stealth_extract"
+upstream = "D4Vinci/Scrapling 0.5.2"
+license = "BSD-3-Clause"
+enabled = true
+
+[modules.browser_ego]
+slot = "browser_space"
+upstream = "Ego-Lite local Chromium TaskSpaces"
+license = "Local Host App"
 enabled = false
-priority = 80
-description = "Optional detachable Tailscale CGNAT peer offload (jdcloud-win SearXNG/worker, netcore-n60pro exit probe)"
+
+[modules.browser_pinchtab]
+slot = "browser_a11y"
+upstream = "PinchTab native Go CDP/a11y CLI"
+license = "MIT"
+enabled = true
+
+[modules.memory_lancedb]
+slot = "memory"
+upstream = "lancedb/lancedb 0.42.1 (Rust Arrow + Tantivy BM25 + ANN)"
+license = "Apache-2.0"
+enabled = true
+
+[modules.gpu_vulkan]
+slot = "local_gpu"
+upstream = "ggml-org/llama.cpp Vulkan + Qwen3-Embedding/Reranker/VL"
+license = "MIT / Apache-2.0"
+enabled = true
+
+[modules.search_oss]
+slot = "search"
+upstream = "ddgs + openserp + mcporter + opencli + rensa + FlashRank"
+license = "MIT / Apache-2.0"
+enabled = true
+
+[modules.desktop_cua]
+slot = "desktop_vision"
+upstream = "CuaDriver UIA + local RTX Qwen3-VL loopback + Tailscale peer probe"
+license = "MIT / Apache-2.0"
+enabled = false
+
+[modules.doc_rust]
+slot = "doc_media"
+upstream = "pdf_oxide (Rust) + markitdown + yt-dlp"
+license = "MIT / Apache-2.0"
+enabled = true
+
+[modules.warc_io]
+slot = "warc"
+upstream = "webrecorder/warcio 1.8.2"
+license = "Apache-2.0"
+enabled = true

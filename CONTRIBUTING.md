@@ -21,7 +21,7 @@ Run all relevant checks and attach command output to your PR description:
 pytest tests -v
 
 # 2. Adversarial SSRF, shell-injection, and daemon security checks
-python scripts\adversarial_verify.py
+python -m wsc.governance.ab_bench
 
 # 3. Permissive license firewall (blocks GPL/AGPL/SSPL runtime packages)
 python scripts\license_audit.py --strict

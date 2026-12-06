@@ -1,47 +1,86 @@
-# tach-compatible 4-layer zero-coupling boundary specification (enforced by wsc/governance/boundary_guard.py & tach)
+# Official Rust `tach` architectural boundary rules (run: `tach check`)
 source_roots = ["."]
-layers = ["cli_mcp", "orchestrator", "slots", "contracts"]
+exclude = [
+    "tests",
+    "scripts",
+    "daemon",
+    "search",
+    "docs",
+    ".git",
+]
 exact = true
-forbid_circular_dependencies = true
-max_capsule_loc = 250
-
-[rules]
-forbid_sys_path_mutation_in_wsc = true
-forbid_runtime_to_scripts_imports = true
 
 [[modules]]
-path = "wsc.contracts"
-layer = "contracts"
+path = "wsc.config"
 depends_on = []
 
 [[modules]]
-path = "wsc.slots"
-layer = "slots"
-depends_on = ["wsc.contracts"]
+path = "wsc.net_guard"
+depends_on = []
 
 [[modules]]
-path = "wsc.registry"
-layer = "slots"
-depends_on = ["wsc.contracts", "wsc.slots", "core"]
+path = "wsc.gpu"
+depends_on = ["wsc.config"]
 
 [[modules]]
-path = "wsc.bus"
-layer = "orchestrator"
-depends_on = ["wsc.contracts", "core", "crawl", "memory", "telemetry"]
+path = "wsc.warc"
+depends_on = ["wsc.net_guard", "wsc.config"]
 
 [[modules]]
-path = "wsc.pipeline"
-layer = "orchestrator"
-depends_on = ["wsc.contracts", "wsc.slots", "wsc.registry", "wsc.bus", "core"]
+path = "wsc.fetch"
+depends_on = ["wsc.config", "wsc.net_guard"]
 
 [[modules]]
-path = "wsc.capsules.*"
-layer = "slots"
-depends_on = ["wsc.contracts", "wsc.slots", "core"]
-cannot_depend_on = ["wsc.capsules.*", "wsc.pipeline", "daemon", "scripts"]
+path = "wsc.extract"
+depends_on = ["wsc.config", "wsc.net_guard"]
 
 [[modules]]
-path = "wsc.governance.*"
-layer = "cli_mcp"
-depends_on = ["wsc.contracts", "wsc.registry", "wsc.capsules", "core"]
-cannot_depend_on = ["scripts"]
+path = "wsc.memory"
+depends_on = ["wsc.config", "wsc.gpu"]
+
+[[modules]]
+path = "wsc.crawl_site"
+depends_on = ["wsc.config", "wsc.net_guard", "wsc.fetch", "wsc.memory"]
+
+[[modules]]
+path = "wsc.search"
+depends_on = ["wsc.config", "wsc.net_guard", "wsc.gpu"]
+
+[[modules]]
+path = "wsc.desktop"
+depends_on = ["wsc.config", "wsc.gpu"]
+
+[[modules]]
+path = "wsc.audit"
+depends_on = ["wsc.config"]
+
+[[modules]]
+path = "wsc.cli"
+depends_on = [
+    "wsc.config",
+    "wsc.gpu",
+    "wsc.fetch",
+    "wsc.crawl_site",
+    "wsc.extract",
+    "wsc.memory",
+    "wsc.search",
+    "wsc.desktop",
+    "wsc.warc",
+    "wsc.audit",
+]
+
+[[modules]]
+path = "wsc.mcp_server"
+depends_on = [
+    "wsc.fetch",
+    "wsc.crawl_site",
+    "wsc.extract",
+    "wsc.memory",
+    "wsc.search",
+    "wsc.desktop",
+    "wsc.audit", "wsc.gpu", "wsc.config",
+]
+
+[[modules]]
+path = "crawl"
+depends_on = ["wsc.cli", "wsc.mcp_server"]

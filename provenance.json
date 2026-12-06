@@ -1,5 +1,5 @@
 {
-  "schema_version": "3.0",
+  "schema_version": "4.0",
   "spdx_allowlist": [
     "MIT",
     "Apache-2.0",
@@ -31,129 +31,71 @@
       "policy": "standalone_subprocess_cli_only_via_yt_dlp"
     }
   },
-  "core_components": [
+  "oss_engines": [
     {
-      "id": "capsule.transport_pool",
-      "slot": "transport",
+      "module": "http_wreq",
       "upstream": ["0x676e67/wreq-python@0.13.0", "deedy5/primp@2.0.1", "lexiforest/curl_cffi@0.17.0"],
-      "spdx": "Apache-2.0 AND MIT",
-      "capsule_path": "wsc/capsules/transport_pool.py",
-      "max_loc": 250
+      "spdx": "Apache-2.0 AND MIT"
     },
     {
-      "id": "capsule.edge_negotiator",
-      "slot": "edge",
-      "upstream": ["cloudflare/markdown-for-agents", "ietf-wg-aipref/draft-ietf-aipref-attach-05"],
-      "spdx": "MIT",
-      "capsule_path": "wsc/capsules/edge_negotiator.py",
-      "max_loc": 250
+      "module": "distill_rust",
+      "upstream": ["Goldziher/html-to-markdown@3.23.5", "adbar/trafilatura@2.4.0", "kepano/defuddle"],
+      "spdx": "MIT AND Apache-2.0"
     },
     {
-      "id": "capsule.identity_coherence",
-      "slot": "stealth",
-      "upstream": ["daijro/browserforge@1.2.4", "daijro/camoufox@0.5.9", "CloakHQ/CloakBrowser@0.7.3"],
-      "spdx": "Apache-2.0 AND MIT",
-      "capsule_path": "wsc/capsules/identity_coherence.py",
-      "max_loc": 250
+      "module": "browser_obscura",
+      "upstream": ["h4ckf0r0day/obscura@0.2.8"],
+      "spdx": "Apache-2.0"
     },
     {
-      "id": "capsule.shadow_api_replay",
-      "slot": "shadow_api",
-      "upstream": ["unbrowse-ai/unbrowse@13.1.0-pattern", "arXiv:2604.00694"],
-      "spdx": "MIT",
-      "capsule_path": "wsc/capsules/shadow_api_replay.py",
-      "max_loc": 250
+      "module": "browser_crawl4ai",
+      "upstream": ["unclecode/crawl4ai@0.9.6"],
+      "spdx": "Apache-2.0"
     },
     {
-      "id": "capsule.async_browser_pool",
-      "slot": "browser",
-      "upstream": ["Kaliiiiiiiiii-Vinyzu/patchright-python@1.64.4", "autoscrape-labs/pydoll@3.0.1", "webmachinelearning/webmcp"],
-      "spdx": "Apache-2.0 AND MIT",
-      "capsule_path": "wsc/capsules/async_browser_pool.py",
-      "max_loc": 250
+      "module": "browser_scrapling",
+      "upstream": ["D4Vinci/Scrapling@0.5.2"],
+      "spdx": "BSD-3-Clause"
     },
     {
-      "id": "capsule.single_pass_distiller",
-      "slot": "distiller",
-      "upstream": ["rushter/selectolax@1.0.2", "Goldziher/html-to-markdown@3.23.5", "adbar/trafilatura@2.4.0"],
-      "spdx": "MIT AND Apache-2.0",
-      "capsule_path": "wsc/capsules/single_pass_distiller.py",
-      "max_loc": 250
+      "module": "browser_pinchtab",
+      "upstream": ["pinchtab/pinchtab"],
+      "spdx": "MIT"
     },
     {
-      "id": "capsule.neuro_extractor",
-      "slot": "extractor",
-      "upstream": ["unclecode/crawl4ai@0.9.6-schema-ast", "D4Vinci/Scrapling@0.5.2"],
-      "spdx": "Apache-2.0 AND BSD-3-Clause",
-      "capsule_path": "wsc/capsules/neuro_extractor.py",
-      "max_loc": 250
+      "module": "memory_lancedb",
+      "upstream": ["lancedb/lancedb@0.42.1", "apache/arrow@26.0.1"],
+      "spdx": "Apache-2.0"
     },
     {
-      "id": "capsule.bandit_frontier",
-      "slot": "frontier",
-      "upstream": ["spider-rs/spider@2.54.3-patterns", "doi:10.1145/1242572.1242592"],
-      "spdx": "MIT",
-      "capsule_path": "wsc/capsules/bandit_frontier.py",
-      "max_loc": 250
+      "module": "gpu_vulkan",
+      "upstream": [
+        "ggml-org/llama.cpp@b12921",
+        "Qwen/Qwen3-Embedding-0.6B-GGUF",
+        "Voodisss/Qwen3-Reranker-0.6B-GGUF-llama_cpp",
+        "Qwen/Qwen3-VL-4B-Instruct-GGUF"
+      ],
+      "spdx": "MIT AND Apache-2.0"
     },
     {
-      "id": "capsule.mrl_memory_graph",
-      "slot": "memory",
-      "upstream": ["asg017/sqlite-vec@0.1.9", "unum-cloud/USearch@2.26.6", "Qwen/Qwen3-Embedding-0.6B"],
-      "spdx": "MIT AND Apache-2.0",
-      "capsule_path": "wsc/capsules/mrl_memory_graph.py",
-      "max_loc": 250
+      "module": "search_oss",
+      "upstream": ["deedy5/ddgs@9.16.1", "karust/openserp", "rensa@0.6.0", "steipete/mcporter", "jackwener/opencli"],
+      "spdx": "MIT AND Apache-2.0"
     },
     {
-      "id": "capsule.hedged_search",
-      "slot": "search",
-      "upstream": ["Panniantong/Agent-Reach@1.6.1"],
-      "spdx": "MIT",
-      "capsule_path": "wsc/capsules/hedged_search.py",
-      "max_loc": 250
+      "module": "doc_rust",
+      "upstream": ["pdf_oxide@0.3.78", "microsoft/markitdown@0.1.9", "yt-dlp/yt-dlp"],
+      "spdx": "MIT AND Unlicense"
     },
     {
-      "id": "capsule.lightpanda_wsl",
-      "slot": "browser",
-      "upstream": ["lightpanda-io/browser@nightly-wsl"],
-      "spdx": "Apache-2.0",
-      "capsule_path": "crawl/engines/lightpanda_wsl_engine.py",
-      "max_loc": 250
+      "module": "warc_io",
+      "upstream": ["webrecorder/warcio@1.8.2"],
+      "spdx": "Apache-2.0"
     },
     {
-      "id": "capsule.ego_lite",
-      "slot": "browser",
-      "upstream": ["CitroLabs/ego-lite@skill-2.2.1"],
-      "spdx": "MIT",
-      "external_runtime": "ego-browser@0.6.4.31",
-      "external_runtime_license": "LicenseRef-Proprietary-Freeware",
-      "policy": "opt_in_external_subprocess_never_bundled",
-      "capsule_path": "crawl/engines/ego_lite_engine.py",
-      "max_loc": 250
-    },
-    {
-      "id": "capsule.cua_vision_bridge",
-      "slot": "desktop_vision",
-      "upstream": ["microsoft/UFO@2.0-hybrid-pattern", "ggml-org/llama.cpp@b12921-vulkan"],
-      "spdx": "MIT",
-      "capsule_path": "wsc/capsules/cua_vision_bridge.py",
-      "max_loc": 250
-    },
-    {
-      "id": "capsule.cf_browser_run",
-      "slot": "edge_offload",
-      "upstream": ["cloudflare/browser-rendering-api"],
-      "spdx": "MIT",
-      "capsule_path": "wsc/capsules/cf_browser_run.py",
-      "max_loc": 250
-    },
-    {
-      "id": "capsule.tailnet_offload",
-      "slot": "remote_offload",
-      "upstream": ["tailscale/tailscale@1.104.7-cli", "searxng/searxng@json-api"],
-      "spdx": "MIT",
-      "capsule_path": "wsc/capsules/tailnet_offload.py",
-      "max_loc": 250
+      "module": "governance",
+      "upstream": ["gauge-sh/tach@0.35.3", "modelcontextprotocol/python-sdk@2.3.0"],
+      "spdx": "MIT"
     }
   ]
 }

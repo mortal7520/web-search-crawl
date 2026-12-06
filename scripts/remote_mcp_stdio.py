@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.env import ensure_utf8_stdio
-from core.net_guard import NetGuardError, scrub_credentials, validate_public_url
+from wsc.config import ensure_utf8_stdio
+from wsc.net_guard import NetGuardError, scrub_credentials, validate_public_url
 
 
 def validate_remote_mcp_url(url: str, *, resolve_dns: bool = True) -> tuple[str, list[str]]:

@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency, zero-copy MCP subsetting proxy for web-search-crawl.
- * Modeled directly on D:\Apps\CuaDriver\mcp-proxy.mjs:
- *   - Raw Buffer passthrough (zero JSON re-serialization on normal tool calls)
- *   - Profile tool filtering (--profile core|full) so agents pay minimal context tokens
- *   - Optional idle child reap (--idle-ms) to avoid 1GB+ resident Python memory bloat
+ * Zero-dependency, zero-copy MCP subsetting proxy for WebSearchCrawl v4.0.
+ *   - Raw Buffer passthrough on normal tool calls
+ *   - Profile tool filtering (--profile core|full) matched to v4 MCP tools
+ *   - Lazy respawn after --idle-ms child reap (never kills the host stdio bridge)
  */
 
 import { spawn } from "node:child_process";
@@ -12,11 +11,11 @@ import { spawn } from "node:child_process";
 const PROFILES = {
   core: new Set([
     "crawl_fetch",
-    "crawl_batch",
-    "crawl_map",
-    "crawl_extract",
+    "crawl_site",
+    "crawl_search",
     "crawl_doc",
-    "crawl_search_and_fetch",
+    "crawl_memory_search",
+    "crawl_doctor",
   ]),
   full: null,
 };
@@ -44,21 +43,59 @@ if (childCmd.length === 0) {
 }
 
 const allowSet = PROFILES[profile];
-const child = spawn(childCmd[0], childCmd.slice(1), {
-  stdio: ["pipe", "pipe", "inherit"],
-  windowsHide: true,
-});
-
 const pendingToolListIds = new Set();
+let child = null;
+let intentionalReap = false;
+let stdinEnded = false;
 let idleTimer = null;
 let lastActivity = Date.now();
+let outBuf = Buffer.alloc(0);
+
+function ensureChild() {
+  if (child && !child.killed && child.exitCode === null) return child;
+  intentionalReap = false;
+  outBuf = Buffer.alloc(0);
+  const c = spawn(childCmd[0], childCmd.slice(1), {
+    stdio: ["pipe", "pipe", "inherit"],
+    windowsHide: true,
+  });
+  c.stdout.on("data", (chunk) => {
+    bumpIdle();
+    outBuf = Buffer.concat([outBuf, chunk]);
+    let nl;
+    while ((nl = outBuf.indexOf(10)) !== -1) {
+      const line = outBuf.subarray(0, nl + 1);
+      outBuf = outBuf.subarray(nl + 1);
+      if (allowSet && pendingToolListIds.size > 0) {
+        try {
+          const msg = JSON.parse(line.toString("utf8"));
+          if (msg && pendingToolListIds.has(msg.id) && msg.result && Array.isArray(msg.result.tools)) {
+            pendingToolListIds.delete(msg.id);
+            msg.result.tools = msg.result.tools.filter((t) => allowSet.has(t.name));
+            process.stdout.write(JSON.stringify(msg) + "\n");
+            continue;
+          }
+        } catch {}
+      }
+      process.stdout.write(line);
+    }
+  });
+  c.on("exit", (code) => {
+    if (child === c) child = null;
+    if (intentionalReap && !stdinEnded) return;
+    process.exit(code ?? 0);
+  });
+  child = c;
+  return c;
+}
 
 function bumpIdle() {
   lastActivity = Date.now();
   if (idleMs > 0) {
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (Date.now() - lastActivity >= idleMs * 0.9) {
+      if (child && Date.now() - lastActivity >= idleMs * 0.9) {
+        intentionalReap = true;
         child.kill();
       }
     }, idleMs);
@@ -69,6 +106,7 @@ function bumpIdle() {
 let inBuf = Buffer.alloc(0);
 process.stdin.on("data", (chunk) => {
   bumpIdle();
+  const c = ensureChild();
   inBuf = Buffer.concat([inBuf, chunk]);
   let nl;
   while ((nl = inBuf.indexOf(10)) !== -1) {
@@ -77,43 +115,16 @@ process.stdin.on("data", (chunk) => {
     if (allowSet && line.includes("tools/list")) {
       try {
         const msg = JSON.parse(line.toString("utf8"));
-        if (msg && msg.method === "tools/list" && msg.id !== undefined) {
-          pendingToolListIds.add(msg.id);
-        }
-      } catch {
-        // passthrough malformed line untouched
-      }
+        if (msg && msg.method === "tools/list" && msg.id !== undefined) pendingToolListIds.add(msg.id);
+      } catch {}
     }
-    child.stdin.write(line);
+    c.stdin.write(line);
   }
 });
-process.stdin.on("end", () => child.stdin.end());
-
-let outBuf = Buffer.alloc(0);
-child.stdout.on("data", (chunk) => {
-  bumpIdle();
-  outBuf = Buffer.concat([outBuf, chunk]);
-  let nl;
-  while ((nl = outBuf.indexOf(10)) !== -1) {
-    const line = outBuf.subarray(0, nl + 1);
-    outBuf = outBuf.subarray(nl + 1);
-    if (allowSet && pendingToolListIds.size > 0) {
-      try {
-        const msg = JSON.parse(line.toString("utf8"));
-        if (msg && pendingToolListIds.has(msg.id) && msg.result && Array.isArray(msg.result.tools)) {
-          pendingToolListIds.delete(msg.id);
-          msg.result.tools = msg.result.tools.filter((t) => allowSet.has(t.name));
-          process.stdout.write(JSON.stringify(msg) + "\n");
-          continue;
-        }
-      } catch {
-        // passthrough untouched
-      }
-    }
-    process.stdout.write(line);
-  }
+process.stdin.on("end", () => {
+  stdinEnded = true;
+  if (child) child.stdin.end();
+  else process.exit(0);
 });
-
-child.on("exit", (code) => process.exit(code ?? 0));
-process.on("SIGINT", () => child.kill("SIGINT"));
-process.on("SIGTERM", () => child.kill("SIGTERM"));
+process.on("SIGINT", () => { if (child) child.kill("SIGINT"); process.exit(0); });
+process.on("SIGTERM", () => { if (child) child.kill("SIGTERM"); process.exit(0); });
