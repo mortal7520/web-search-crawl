@@ -119,6 +119,17 @@
       "spdx": "Apache-2.0",
       "capsule_path": "crawl/engines/lightpanda_wsl_engine.py",
       "max_loc": 250
+    },
+    {
+      "id": "capsule.ego_lite",
+      "slot": "browser",
+      "upstream": ["CitroLabs/ego-lite@skill-2.2.1"],
+      "spdx": "MIT",
+      "external_runtime": "ego-browser@0.6.4.31",
+      "external_runtime_license": "LicenseRef-Proprietary-Freeware",
+      "policy": "opt_in_external_subprocess_never_bundled",
+      "capsule_path": "crawl/engines/ego_lite_engine.py",
+      "max_loc": 250
     }
   ]
 }

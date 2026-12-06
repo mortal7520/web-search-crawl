@@ -83,7 +83,7 @@ def _browser_concurrency_limit() -> int:
         return 2
 
 
-SUPPORTED_ENGINES = ("auto", "http", "pool", "scrapling", "stealth", "c4ai", "browser", "pw", "obscura", "lightpanda-wsl")
+SUPPORTED_ENGINES = ("auto", "http", "pool", "scrapling", "stealth", "c4ai", "browser", "pw", "obscura", "lightpanda-wsl", "ego-lite")
 _BROWSER_SEM = threading.Semaphore(_browser_concurrency_limit())
 
 
@@ -273,6 +273,26 @@ def fetch(url: str, engine: str = "auto", **kw) -> Page:
 
         p = lightpanda_wsl_engine.run(norm, timeout=timeout, private=private, query=query)
         _telemetry_log_page(p, started_ts=t_fetch0, query=query, policy="explicit", allow_memory=allow_mem)
+        return p
+
+    if engine == "ego-lite":
+        from crawl.engines import ego_lite_engine
+        from wsc.registry import get_registry
+
+        unsupported = [k for k, v in (("proxy", proxy), ("headers", hd), ("cookies", ck)) if v]
+        if unsupported:
+            p_bad = Page(url=norm, engine="ego-lite", error=f"unsupported for ego-lite: {', '.join(unsupported)} (uses local Ego-Lite session)")
+            p_bad.elapsed = time.time() - t_fetch0
+            _telemetry_log_page(p_bad, started_ts=t_fetch0, query=query, policy="explicit_ego_lite", allow_memory=False)
+            return p_bad
+        if not get_registry().is_active("ego_lite"):
+            p_det = Page(url=norm, engine="ego-lite", error="detached: ego_lite capsule is disabled (enable via local/overlay.toml or WSC_ENABLE_CAPSULES=ego_lite)")
+            p_det.elapsed = time.time() - t_fetch0
+            _telemetry_log_page(p_det, started_ts=t_fetch0, query=query, policy="explicit_ego_lite", allow_memory=False)
+            return p_det
+        with _BROWSER_SEM:
+            p = ego_lite_engine.run(norm, timeout=timeout, wait=wait, private=private, query=query)
+        _telemetry_log_page(p, started_ts=t_fetch0, query=query, policy="explicit_ego_lite", allow_memory=False)
         return p
 
     # Auto escalation chain:
@@ -1132,6 +1152,7 @@ def cmd_doctor(a) -> int:
     probe("chrome", lambda: (bool(find_chrome()), find_chrome() or "missing"))
     probe("agent_reach", lambda: (True, f"{len(__import__('agent_reach.reading.search_registry', fromlist=['PLATFORMS']).PLATFORMS)} platforms"))
     probe("obscura_wsl_optional", lambda: (obscura_wsl_engine.available(), "optional WSL bridge"))
+    probe("ego_lite_optional", lambda: __import__("crawl.engines.ego_lite_engine", fromlist=["doctor_probe"]).doctor_probe())
     probe("docling_isolated", lambda: (doc_pipeline.docling_available(), str(doc_pipeline.DOCLING_PYTHON)))
     probe("sqlite_vec", lambda: (True, __import__("importlib.metadata").metadata.version("sqlite-vec")))
     probe("usearch", lambda: (True, __import__("importlib.metadata").metadata.version("usearch")))

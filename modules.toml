@@ -49,6 +49,13 @@ enabled = false
 priority = 60
 description = "Optional detachable WSL2 Lightpanda Zig headless DOM fast-lane (disabled by default for pure-Windows baseline)"
 
+[capsules.ego_lite]
+slot = "browser"
+module = "crawl.engines.ego_lite_engine"
+enabled = false
+priority = 65
+description = "Optional detachable Ego-Lite Chromium Space browser engine (logged-in Space / cross-origin iframe / Shadow DOM; opt-in via local/overlay.toml)"
+
 [capsules.single_pass_distiller]
 slot = "distiller"
 module = "wsc.capsules.single_pass_distiller"

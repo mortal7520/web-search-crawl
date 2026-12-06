@@ -11,4 +11,5 @@ __all__ = [
     "pw_engine",
     "obscura_wsl_engine",
     "lightpanda_wsl_engine",
+    "ego_lite_engine",
 ]
