@@ -17,6 +17,8 @@ _DNS_SAFETY_CACHE: dict[tuple[str, int], tuple[bool, float]] = {}
 # CGNAT 100.64.0.0/10 is not classified as private by Python's is_private on older defs,
 # and benchmark/test/reserved ranges should also be blocked for public fetches.
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_RFC8215_NAT64_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_FORBIDDEN_URL_CHARS = frozenset({"\x7f", "\u0085", "\u2028", "\u2029"})
 _CLOUD_METADATA_HOSTS = frozenset({
     "metadata.google.internal",
     "metadata.goog",
@@ -51,9 +53,20 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
             return _is_forbidden_ip(ip_obj.ipv4_mapped)
         if ip_obj.sixtofour is not None and _is_forbidden_ip(ip_obj.sixtofour):
             return True
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            if _is_forbidden_ip(server_ip) or _is_forbidden_ip(client_ip):
+                return True
         if int(ip_obj) >> 32 == (0x0064FF9B << 64):
             embedded = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
             if _is_forbidden_ip(embedded):
+                return True
+        if ip_obj in _RFC8215_NAT64_NET:
+            val = int(ip_obj)
+            # RFC 6052 /48 embeds IPv4 at bits 48..63 + 72..87; also check low-32 shorthand encodings.
+            rfc6052_v4 = ipaddress.IPv4Address((((val >> 64) & 0xFFFF) << 16) | ((val >> 40) & 0xFFFF))
+            low32_v4 = ipaddress.IPv4Address(val & 0xFFFFFFFF)
+            if _is_forbidden_ip(rfc6052_v4) or (int(low32_v4) != 0 and _is_forbidden_ip(low32_v4)):
                 return True
     if (
         ip_obj.is_private
@@ -178,8 +191,11 @@ def validate_public_url(
 
     Returns `(normalized_url, resolved_ips)`. Raises `NetGuardError` on violation.
     """
-    raw = str(url or "").strip()
-    if not raw or any(ord(ch) < 32 for ch in raw):
+    raw_input = str(url or "")
+    if any(ord(ch) < 32 or ch in _FORBIDDEN_URL_CHARS for ch in raw_input):
+        raise NetGuardError("Empty or control-character URL rejected", state="rejected")
+    raw = raw_input.strip()
+    if not raw:
         raise NetGuardError("Empty or control-character URL rejected", state="rejected")
 
     parts = urllib.parse.urlsplit(raw)

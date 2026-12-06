@@ -111,18 +111,9 @@ def _check_design_ui() -> list[dict[str, Any]]:
     """Enforce E4: DESIGN.md tokens, accessibility landmarks, and zero U+00B7 in rendered /ui HTML."""
     from daemon.mcp_http import StreamableMCPHandler
 
-    class _StubDaemon:
-        token = "invariant-check"
-        started_at = time.time()
-
-        def status(self) -> dict[str, Any]:
-            return {"ok": True, "pid": os.getpid(), "port": 0}
-
-    html = StreamableMCPHandler(daemon=_StubDaemon()).render_ui_html()
-    hits: list[dict[str, Any]] = []
-    for tok in _DESIGN_UI_TOKENS:
-        if tok not in html:
-            hits.append({"rule": "E4_ui_token_missing", "token": tok})
+    stub = type("_Stub", (), {"token": "invariant-check", "started_at": time.time(), "status": lambda s: {"ok": True, "pid": os.getpid(), "port": 0}})()
+    html = StreamableMCPHandler(daemon=stub).render_ui_html()
+    hits = [{"rule": "E4_ui_token_missing", "token": tok} for tok in _DESIGN_UI_TOKENS if tok not in html]
     if "\u00b7" in html or "\u30fb" in html:
         hits.append({"rule": "E3_ui_middle_dot"})
     return hits
@@ -135,20 +126,16 @@ def _check_mcp_and_capsules(repo: Path) -> list[dict[str, Any]]:
 
     hits: list[dict[str, Any]] = []
     crawl_src = (repo / "crawl" / "mcp_server.py").read_text(encoding="utf-8", errors="replace")
-    for tool in _CRAWL_MCP_TOOLS:
-        if f"def {tool}(" not in crawl_src:
-            hits.append({"rule": "E5_crawl_mcp_tool_missing", "tool": tool})
-    ar_src = (repo / "search" / "agent-reach" / "agent_reach" / "integrations" / "mcp_server.py").read_text(
-        encoding="utf-8", errors="replace"
-    )
-    for tool in _AR_MCP_TOOLS:
-        if f'"{tool}"' not in ar_src:
-            hits.append({"rule": "E5_ar_mcp_tool_missing", "tool": tool})
+    hits.extend({"rule": "E5_crawl_mcp_tool_missing", "tool": t} for t in _CRAWL_MCP_TOOLS if f"def {t}(" not in crawl_src)
+    ar_src = (repo / "search" / "agent-reach" / "agent_reach" / "integrations" / "mcp_server.py").read_text(encoding="utf-8", errors="replace")
+    hits.extend({"rule": "E5_ar_mcp_tool_missing", "tool": t} for t in _AR_MCP_TOOLS if f'"{t}"' not in ar_src)
     if len(resolve_mcp_tools("core")) != 6 or len(resolve_mcp_tools("standard")) != 10 or len(resolve_mcp_tools("full")) < 13:
         hits.append({"rule": "E5_unified_mcp_profile_counts"})
 
     mod_cfg = tomllib.loads((repo / "modules.toml").read_text(encoding="utf-8"))
-    for cid in (mod_cfg.get("capsules") or {}):
+    for cid, spec in (mod_cfg.get("capsules") or {}).items():
+        if not (isinstance(spec, dict) and spec.get("slot") and spec.get("module") and spec.get("description") and isinstance(spec.get("priority"), int)):
+            hits.append({"rule": "E6_capsule_metadata_incomplete", "capsule": cid})
         reg = CapsuleRegistry(modules_toml=repo / "modules.toml", overlay_toml=repo / ".nonexistent-overlay", disabled_ids={cid})
         st = reg.statuses().get(cid)
         if not st or st["state"] != "DETACHED":
@@ -160,12 +147,22 @@ def _check_mcp_and_capsules(repo: Path) -> list[dict[str, Any]]:
     for bad_url in (
         "http://127.0.0.1/", "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.1/", "http://0x7f000001/", "http://[::ffff:127.0.0.1]/", "file:///etc/passwd",
+        "http://[64:ff9b:1::127.0.0.1]/", "http://[2001:0000:4136:e378:8000:63bf:80ff:fffe]/",
+        "http://[2001:0000:7f00:0001:8000:63bf:fefe:fefe]/",
+        "\u2028https://example.com/", "https://example.com/a\x7fb", "https://example.com/\u0085",
     ):
         try:
             validate_public_url(bad_url, allow_private=False, resolve_dns=False)
-            hits.append({"rule": "E7_ssrf_not_blocked", "url": bad_url})
+            hits.append({"rule": "E7_ssrf_not_blocked", "url": repr(bad_url)})
         except NetGuardError:
             pass
+    from crawl.engines.http_engine import redact_headers_for_redirect
+    red = redact_headers_for_redirect(
+        {"Cookie": "a=1", "Authorization": "Bearer x", "X-Api-Key": "k", "X-Auth-Token": "t", "Accept": "*/*"},
+        "https://example.com/a", "https://other.example.com/b",
+    )
+    if set(red) != {"Accept"}:
+        hits.append({"rule": "E7_redirect_header_redaction", "remaining": sorted(red)})
     sig = parse_content_signals_headers({"content-signal": "use=immediate"})
     if sig.allow_persistent_storage:
         hits.append({"rule": "E7_content_signal_retention"})
@@ -197,25 +194,37 @@ def _check_agent_reach_contracts(repo: Path) -> list[dict[str, Any]]:
     return hits
 
 
+def _check_ego_lite_contracts(repo: Path) -> list[dict[str, Any]]:
+    """Enforce E10: ego_lite portable CI default=false, SSRF/cleanup/no-wipe/no-memory invariants."""
+    hits: list[dict[str, Any]] = []
+    caps = tomllib.loads((repo / "modules.toml").read_text(encoding="utf-8")).get("capsules", {})
+    if caps.get("ego_lite", {}).get("enabled") is not False:
+        hits.append({"rule": "E10_ego_lite_ci_default_must_be_false"})
+    eng_txt = (repo / "crawl" / "engines" / "ego_lite_engine.py").read_text(encoding="utf-8")
+    if "validate_public_url" not in eng_txt or "finish({ keep: [] })" not in eng_txt:
+        hits.append({"rule": "E10_ego_lite_ssrf_or_finish_missing"})
+    from crawl.engines.ego_lite_engine import _WORKER_TEMPLATE, lint_ego_script
+    if lint_ego_script(_WORKER_TEMPLATE):
+        hits.append({"rule": "E10_ego_lite_profile_wipe_cdp_forbidden"})
+    crawl_txt = (repo / "crawl" / "crawl.py").read_text(encoding="utf-8")
+    if 'policy="explicit_ego_lite", allow_memory=False' not in crawl_txt:
+        hits.append({"rule": "E10_ego_lite_allow_memory_false_required"})
+    return hits
+
+
 def run_repo_invariants(root: str | Path | None = None) -> dict[str, Any]:
-    """Run all executable repository invariants (E1-E9) and return a structured audit receipt."""
+    """Run all executable repository invariants (E1-E10) and return a structured audit receipt."""
     t0 = time.perf_counter()
     repo = Path(root).resolve() if root else SRC_ROOT.resolve()
-    violations: list[dict[str, Any]] = []
-    violations.extend(_check_runtime_ast_and_hygiene(repo))
-    violations.extend(_check_tracked_secrets(repo))
-    violations.extend(_check_design_ui())
-    violations.extend(_check_mcp_and_capsules(repo))
-    violations.extend(_check_agent_reach_contracts(repo))
+    violations = (
+        _check_runtime_ast_and_hygiene(repo) + _check_tracked_secrets(repo) + _check_design_ui()
+        + _check_mcp_and_capsules(repo) + _check_agent_reach_contracts(repo) + _check_ego_lite_contracts(repo)
+    )
     boundary = run_boundary_audit(repo)
-    for bv in boundary.get("violations") or ():
-        violations.append({"rule": "E9_boundary", **bv})
+    violations.extend({"rule": "E9_boundary", **bv} for bv in (boundary.get("violations") or ()))
     return {
-        "ok": len(violations) == 0,
-        "rules_checked": 9,
-        "violation_count": len(violations),
-        "violations": violations,
-        "boundary_scanned_files": boundary.get("scanned_files", 0),
+        "ok": not violations, "rules_checked": 10, "violation_count": len(violations),
+        "violations": violations, "boundary_scanned_files": boundary.get("scanned_files", 0),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 

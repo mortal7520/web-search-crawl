@@ -16,7 +16,30 @@ from ..models import Page, UA_DEFAULT, extract_links, html_title, looks_challeng
 
 RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 MAX_BODY_BYTES = 8 * 1024 * 1024
+_SENSITIVE_HEADERS = frozenset({"cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token"})
 _ALT_CLIENTS: dict[tuple[str, str, int], object] = {}
+
+
+def _origin_of(u: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urllib.parse.urlsplit(str(u or "").strip())
+        sch = parsed.scheme.lower()
+        hst = (parsed.hostname or "").strip("[]").lower()
+        if not sch or not hst:
+            return None
+        prt = parsed.port if parsed.port is not None else (443 if sch == "https" else 80)
+        return (sch, hst, prt)
+    except ValueError:
+        return None
+
+
+def redact_headers_for_redirect(headers: dict[str, str], from_url: str, to_url: str) -> dict[str, str]:
+    """Return a copy of `headers`, stripping credentials whenever scheme, host, or port changes."""
+    orig_from = _origin_of(from_url)
+    orig_to = _origin_of(to_url)
+    if orig_from is not None and orig_from == orig_to:
+        return dict(headers)
+    return {k: v for k, v in headers.items() if str(k).lower() not in _SENSITIVE_HEADERS}
 
 
 def _capsule_mod(cid: str):
@@ -129,20 +152,13 @@ def _try_alt_tls(
                                 old_c.close()
                     _ALT_CLIENTS[ckey] = client
 
+            hop_hdrs = dict(bk_hdrs)
+            prev_url: str | None = None
             for hop in range(7):
                 cur, ips = validate_public_url(cur, allow_private=private)
-                parsed = urllib.parse.urlsplit(cur)
-                sch = parsed.scheme.lower()
-                hst = (parsed.hostname or "").strip("[]").lower()
-                prt = parsed.port or (443 if sch == "https" else 80)
-                cur_origin = (sch, hst, prt)
-                if hop == 0 or seed_origin is None:
-                    seed_origin = cur_origin
-                hop_hdrs = dict(bk_hdrs)
-                if cur_origin != seed_origin:
-                    for hk in list(hop_hdrs):
-                        if hk.lower() in {"cookie", "authorization", "proxy-authorization"}:
-                            del hop_hdrs[hk]
+                if prev_url is not None:
+                    hop_hdrs = redact_headers_for_redirect(hop_hdrs, prev_url, cur)
+                prev_url = cur
 
                 if bk == "wreq":
                     r = client.get(cur, headers=hop_hdrs, timeout=dt.timedelta(seconds=float(timeout)))
@@ -272,7 +288,7 @@ def run(
 ) -> Page:
     t0 = time.time()
     p = Page(url=url, engine="http")
-    has_auth = bool(cookies) or any(str(k).lower() in {"cookie", "authorization", "proxy-authorization"} for k in (headers or {}))
+    has_auth = bool(cookies) or any(str(k).lower() in _SENSITIVE_HEADERS for k in (headers or {}))
     allow_cache = bool(use_cache) and not has_auth
 
     try:
@@ -340,28 +356,18 @@ def run(
 
     cr_unpatched = getattr(cr.get, "__module__", "").startswith("curl_cffi")
 
-    def _origin_of(u: str) -> tuple[str, str, int]:
-        parsed = urllib.parse.urlsplit(u)
-        sch = parsed.scheme.lower()
-        hst = (parsed.hostname or "").strip("[]").lower()
-        prt = parsed.port or (443 if sch == "https" else 80)
-        return (sch, hst, prt)
-
-    seed_origin: tuple[str, str, int] | None = None
     last_err = ""
     for attempt in range(max_retries + 1):
         cur = url
+        hop_hdrs = dict(hdrs)
+        prev_url: str | None = None
         try:
             for hop in range(7):
                 cur, ips = validate_public_url(cur, allow_private=private)
-                cur_origin = _origin_of(cur)
-                if hop == 0 or seed_origin is None:
-                    seed_origin = cur_origin
-                hop_hdrs = dict(hdrs)
-                if cur_origin != seed_origin:
-                    for hk in list(hop_hdrs):
-                        if hk.lower() in {"cookie", "authorization", "proxy-authorization"}:
-                            del hop_hdrs[hk]
+                cur_origin = _origin_of(cur) or ("http", "", 80)
+                if prev_url is not None:
+                    hop_hdrs = redact_headers_for_redirect(hop_hdrs, prev_url, cur)
+                prev_url = cur
                 kw: dict = {
                     "impersonate": "chrome",
                     "timeout": timeout,

@@ -93,14 +93,17 @@ def _check_mcp_and_skills() -> dict[str, Any]:
     except Exception as exc:
         out["claude_mcp"] = {"ok": False, "error": str(exc)}
 
-    skills = {}
-    for label, p in [
-        ("agy", home / ".gemini" / "config" / "skills" / "web-search-crawl" / "SKILL.md"),
-        ("codex", home / ".codex" / "skills" / "web-search-crawl" / "SKILL.md"),
-        ("claude", home / ".claude" / "skills" / "web-search-crawl" / "SKILL.md"),
-    ]:
-        skills[label] = p.is_file() and (p.parent / "references" / "opencli-sites.md").is_file()
-    out["skills"] = {"ok": all(skills.values()), "detail": skills}
+    if not (SRC_ROOT / "skill" / "SKILL.md").is_file():
+        out["skills"] = {"ok": True, "mode": "pruned_minimal_agents_md", "detail": {}}
+    else:
+        skills = {}
+        for label, p in [
+            ("agy", home / ".gemini" / "config" / "skills" / "web-search-crawl" / "SKILL.md"),
+            ("codex", home / ".codex" / "skills" / "web-search-crawl" / "SKILL.md"),
+            ("claude", home / ".claude" / "skills" / "web-search-crawl" / "SKILL.md"),
+        ]:
+            skills[label] = p.is_file()
+        out["skills"] = {"ok": all(skills.values()), "detail": skills}
 
     target_norm = os.path.normcase(os.path.normpath(str(BIN_DIR)))
     in_path = False
