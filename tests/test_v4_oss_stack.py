@@ -104,15 +104,17 @@ def test_lancedb_cjk_ngram_fts_no_truncation_and_orphan_cleanup(tmp_path: Path):
     r1 = ms.ingest(url="https://docs.example.org/k8s", title="K8s", markdown=long_doc)
     assert r1["ok"] and r1["chunks"] >= 2
 
-    # Native LanceDB Tantivy n-gram FTS must match CJK substring AND preserved long tail!
+    # Native LanceDB Rust hybrid search (ANN + Tantivy n-gram FTS + RRFReranker) must match CJK substring AND preserved long tail!
     cjk_hit = ms.search("内存溢出", limit=3, rerank=False)
-    assert cjk_hit["ok"] and cjk_hit["results"][0]["url"] == "https://docs.example.org/k8s"
+    assert cjk_hit["ok"] and cjk_hit["reranker"] == "lancedb_native_hybrid_rrf"
+    assert cjk_hit["results"][0]["url"] == "https://docs.example.org/k8s"
     tail_hit = ms.search(long_tail, limit=3, rerank=False)
     assert any(long_tail in r["text"] for r in tail_hit["results"])
 
-    # Re-ingesting shorter content must delete stale orphan chunks for the same URL
+    # Re-ingesting shorter content must delete stale orphan chunks for the same URL and native optimize() compacts cleanly
     r2 = ms.ingest(url="https://docs.example.org/k8s", title="K8s", markdown="Short updated guide.")
     assert r2["chunks"] == 1 and ms.stats()["passages"] == 1
+    assert ms.optimize()["ok"] is True
 
 
 def test_oss_extractors_hydration_crawl4ai_schema_har_rensa_cjk_and_warcio(tmp_path: Path):
@@ -212,3 +214,101 @@ def test_official_mcp_servers_and_v4_node_core_proxy():
         assert proc.returncode == 0
         names = [t["name"] for t in json.loads(proc.stdout.strip().splitlines()[0])["result"]["tools"]]
         assert names == ["crawl_fetch", "crawl_site", "crawl_search", "crawl_doc", "crawl_memory_search", "crawl_doctor"]
+
+
+def test_hishel_rfc9111_cache_protego_robots_domain_affinity_and_watch(tmp_path: Path):
+    from wsc.cache import (
+        cached_http_get,
+        check_robots_txt,
+        get_preferred_engine,
+        record_domain_affinity,
+        watch_add,
+        watch_list,
+        watch_update,
+    )
+
+    hdb = tmp_path / "hishel.db"
+    calls = [0]
+
+    def _send_ok(req_hdrs: dict[str, str]):
+        calls[0] += 1
+        return 200, {"content-type": "text/html", "cache-control": "public, max-age=120", "etag": '"v1"'}, b"<h1>RFC9111</h1>"
+
+    st1, _, b1, m1 = cached_http_get("https://docs.example.org/api", headers={"Accept": "text/html"}, send_raw=_send_ok, db_path=hdb)
+    st2, _, b2, m2 = cached_http_get("https://docs.example.org/api", headers={"Accept": "text/html"}, send_raw=_send_ok, db_path=hdb)
+    assert st1 == 200 and st2 == 200 and b1 == b2 == b"<h1>RFC9111</h1>"
+    assert calls[0] == 1 and m1["cache_hit"] is False and m2["cache_hit"] is True and m2["cache_backend"] == "hishel_rfc9111"
+
+    # Content-Signal: ai-input=no must force RFC 9111 no-store
+    ns_calls = [0]
+
+    def _send_nostore(req_hdrs: dict[str, str]):
+        ns_calls[0] += 1
+        return 200, {"content-type": "text/html", "content-signal": "ai-input=no"}, b"private"
+
+    cached_http_get("https://docs.example.org/noai", headers={}, send_raw=_send_nostore, db_path=hdb)
+    cached_http_get("https://docs.example.org/noai", headers={}, send_raw=_send_nostore, db_path=hdb)
+    assert ns_calls[0] == 2
+
+    # Official Scrapy protego RFC 9309 robots.txt
+    robots_txt = "User-agent: *\nDisallow: /admin/\nAllow: /docs/\nSitemap: https://docs.example.org/sitemap.xml\n"
+    rb_deny = check_robots_txt("https://docs.example.org/admin/secret", lambda u: robots_txt)
+    rb_ok = check_robots_txt("https://docs.example.org/docs/start", lambda u: robots_txt)
+    assert rb_deny["allowed"] is False and rb_ok["allowed"] is True
+    assert "https://docs.example.org/sitemap.xml" in rb_ok["sitemaps"]
+
+    db = tmp_path / "cache.db"
+    record_domain_affinity("https://protected.example.org/page", "obscura", db_path=db)
+    assert get_preferred_engine("https://protected.example.org/other", db_path=db) == "obscura"
+
+    watch_add("https://docs.example.org/changelog", label="Changelog", db_path=db)
+    assert any(w["label"] == "Changelog" for w in watch_list(db_path=db))
+    u1 = watch_update("https://docs.example.org/changelog", markdown="v1.0 release", db_path=db)
+    assert u1["change_status"] == "new" and u1["changed"] is False
+    u2 = watch_update("https://docs.example.org/changelog", markdown="v1.0 release", db_path=db)
+    assert u2["change_status"] == "same" and u2["changed"] is False
+    u3 = watch_update("https://docs.example.org/changelog", markdown="v2.0 breaking change", db_path=db)
+    assert u3["change_status"] == "changed" and u3["changed"] is True and "+v2.0 breaking change" in u3["diff_preview"]
+
+
+def test_katex_edge_markdown_content_signals_and_live_uia_resolution(monkeypatch, tmp_path: Path):
+    from wsc import desktop as desktop_mod
+    from wsc import fetch as fetch_mod
+
+    # KaTeX LaTeX formula preservation before html-to-markdown
+    katex_html = (
+        '<html><body><p>Energy: <span class="katex"><span class="katex-mathml">'
+        '<math><semantics><annotation encoding="application/x-tex">E = mc^2</annotation></semantics></math>'
+        '</span><span class="katex-html">Emc2</span></span></p></body></html>'
+    )
+    _, md, _ = fetch_mod.html_to_md(katex_html, "https://math.example.org/")
+    assert "$E = mc^2$" in md
+
+    # Cloudflare Content-Signal + X-Robots-Tag + Vary: RSC
+    sig = fetch_mod.parse_content_signals({"Content-Signal": "ai-input=no", "Vary": "RSC, Accept-Encoding"})
+    assert sig["allow_cache"] is False and sig["vary_rsc"] is True
+    sig_ok = fetch_mod.parse_content_signals({"Cache-Control": "public, max-age=60"})
+    assert sig_ok["allow_cache"] is True
+
+    # Edge Markdown YAML frontmatter + RFC 8288 same-origin alternate link
+    title, clean = fetch_mod._parse_edge_markdown("---\ntitle: Edge Guide\n---\n\nBody text.")
+    assert title == "Edge Guide" and clean == "Body text."
+    assert fetch_mod._find_alternate_markdown_url('</guide.md>; rel="alternate"; type="text/markdown"', "https://docs.example.org/guide") == "https://docs.example.org/guide.md"
+    assert fetch_mod._find_alternate_markdown_url('<https://evil.other/x.md>; rel="alternate"; type="text/markdown"', "https://docs.example.org/guide") == ""
+    assert "page.snapshot" in fetch_mod._EGO_WORKER_JS
+
+    # Anti-bot module detachment
+    monkeypatch.setenv("WSC_DISABLE_MODULES", "browser_antibot")
+    assert "detached" in fetch_mod.fetch("https://example.org", engine="cloakbrowser").error.lower()
+    assert "detached" in fetch_mod.fetch("https://example.org", engine="camoufox").error.lower()
+
+    # CuaDriver live UIA tree search takes precedence over GPU vision (0 GPU)
+    tree = {"windows": [{"children": [{"name": "Save Report", "bounds": {"x": 100, "y": 200, "width": 80, "height": 40}}]}]}
+    uia_hit = desktop_mod._search_uia_tree(tree, "save report")
+    assert uia_hit is not None and uia_hit["x"] == 140 and uia_hit["y"] == 220
+
+    monkeypatch.delenv("CUA_DRIVER_DISABLED", raising=False)
+    monkeypatch.setattr(desktop_mod, "is_module_enabled", lambda m: True)
+    monkeypatch.setattr(desktop_mod, "query_cua_uia", lambda desc, **kw: {"found": True, "x": 140, "y": 220, "matched_label": "save report"})
+    res = desktop_mod.resolve_click_target(uia_match=None, screenshot_path=None, target_description="Save Report", width=1920, height=1080, app="Notepad")
+    assert res["source"] == "cua_driver_uia" and res["x"] == 140 and res["y"] == 220

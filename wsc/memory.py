@@ -1,4 +1,4 @@
-"""Hybrid semantic + BM25 memory backed directly by `LanceDB` (Rust Arrow + native Tantivy CJK n-gram FTS + ANN) and RTX 5070 Ti `Qwen3-Embedding` / `Qwen3-Reranker`."""
+"""Hybrid semantic + BM25 memory deeply utilizing `LanceDB` native Rust `query_type='hybrid'` + `RRFReranker` + `BTree` scalar indexes + `optimize()` + RTX 5070 Ti `Qwen3`."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import lancedb
+from lancedb.rerankers import RRFReranker
 import pyarrow as pa
 
 from wsc.config import MEMORY_DIR, is_module_enabled
@@ -83,7 +84,7 @@ def _chunk_text(text: str, *, max_chars: int = 1000, overlap: int = 120) -> list
 
 
 class MemoryStore:
-    """Thin LanceDB wrapper: native Tantivy CJK n-gram FTS + 512d Matryoshka vectors + RTX Qwen3."""
+    """Deep LanceDB wrapper: native Tantivy CJK n-gram FTS + native `query_type='hybrid'` `RRFReranker` + `BTree` scalar indexes + `optimize()`."""
 
     def __init__(self, db_dir: str | Path | None = None) -> None:
         self.db_dir = Path(db_dir) if db_dir else MEMORY_DIR
@@ -106,8 +107,8 @@ class MemoryStore:
                 pass
         return [_fallback_embed(t, _VEC_DIM) for t in texts], "hash_fallback"
 
-    def rebuild_fts(self) -> None:
-        """Build native LanceDB Tantivy n-gram FTS index (supports Chinese/Japanese/English substrings)."""
+    def rebuild_indexes(self) -> None:
+        """Build native LanceDB Tantivy CJK n-gram FTS index and BTree scalar indexes on `url`/`embedder`."""
         try:
             self.table.create_index(
                 "text",
@@ -116,6 +117,21 @@ class MemoryStore:
             )
         except Exception:
             pass
+        for col in ("url", "embedder"):
+            try:
+                self.table.create_index(col, config=lancedb.index.BTree(), replace=True)
+            except Exception:
+                pass
+
+    rebuild_fts = rebuild_indexes
+
+    def optimize(self) -> dict[str, Any]:
+        """Run native LanceDB fragment compaction & cleanup (`table.optimize()`)."""
+        try:
+            self.table.optimize()
+            return {"ok": True, "backend": "lancedb", "passages": self.table.count_rows()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def ingest(self, *, url: str, title: str = "", markdown: str = "", build_fts: bool = True) -> dict[str, Any]:
         if not is_module_enabled("memory_lancedb"):
@@ -126,19 +142,19 @@ class MemoryStore:
         prefixed = [f"[{title}] {c}" if title else c for c in chunks]
         vecs, embedder = self._embed(prefixed, is_query=False)
         now = time.time()
-        rows = []
-        for idx, (chunk, vec) in enumerate(zip(chunks, vecs)):
-            pid = hashlib.sha256(f"{url}#{idx}".encode("utf-8")).hexdigest()[:24]
-            rows.append({
-                "id": pid,
+        rows = [
+            {
+                "id": hashlib.sha256(f"{url}#{idx}".encode("utf-8")).hexdigest()[:24],
                 "url": url,
                 "title": title,
                 "text": chunk,
                 "embedder": embedder,
                 "ts": now,
                 "vector": vec,
-            })
-        # Remove any stale orphan chunks from prior longer versions of this URL before inserting
+            }
+            for idx, (chunk, vec) in enumerate(zip(chunks, vecs))
+        ]
+        # Delete stale orphan chunks for this URL before inserting updated chunks
         safe_url = url.replace("'", "''")
         try:
             self.table.delete(f"url = '{safe_url}'")
@@ -146,10 +162,10 @@ class MemoryStore:
             pass
         self.table.add(rows)
         if build_fts:
-            self.rebuild_fts()
+            self.rebuild_indexes()
         return {"ok": True, "chunks": len(rows), "embedder": embedder, "backend": "lancedb"}
 
-    def search(self, query: str, *, limit: int = 8, rerank: bool = True) -> dict[str, Any]:
+    def search(self, query: str, *, limit: int = 8, rerank: bool = True, url_prefix: str = "") -> dict[str, Any]:
         if not is_module_enabled("memory_lancedb"):
             return {"ok": False, "error": "detached: memory_lancedb disabled", "results": []}
         if self.table.count_rows() == 0:
@@ -158,34 +174,41 @@ class MemoryStore:
         qvecs, embedder = self._embed([query], is_query=True)
         qvec = qvecs[0]
         k = max(1, min(int(limit), 50))
-        fetch_k = min(k * 3, 40)
+        fetch_k = max(20, min(k * 4, 50))
+        where_parts = [f"embedder = '{embedder}'"]
+        if url_prefix:
+            safe_pre = url_prefix.replace("'", "''")
+            where_parts.append(f"url LIKE '{safe_pre}%'")
+        where_clause = " AND ".join(where_parts)
 
-        # Prevent cross-space vector corruption by scoping ANN search to rows sharing this embedder space
-        vec_rows = (
-            self.table.search(qvec, vector_column_name="vector")
-            .where(f"embedder = '{embedder}'")
-            .limit(fetch_k)
-            .to_list()
-        )
-        fts_rows: list[dict[str, Any]] = []
+        # Native LanceDB Rust hybrid search (ANN vector + Tantivy BM25 fused via native RRFReranker)
+        fusion_mode = "lancedb_native_hybrid_rrf"
+        ordered: list[dict[str, Any]] = []
         try:
-            fts_rows = self.table.search(query, query_type="fts", fts_columns="text").limit(fetch_k).to_list()
+            ordered = (
+                self.table.search(query_type="hybrid", vector_column_name="vector", fts_columns="text")
+                .vector(qvec)
+                .text(query)
+                .where(where_clause, prefilter=True)
+                .rerank(RRFReranker(K=30))
+                .limit(fetch_k)
+                .to_list()
+            )
         except Exception:
-            fts_rows = []
+            ordered = []
 
-        scores: dict[str, float] = {}
-        by_id: dict[str, dict[str, Any]] = {}
-        for rank, row in enumerate(vec_rows, 1):
-            rid = str(row["id"])
-            by_id[rid] = row
-            scores[rid] = scores.get(rid, 0.0) + 1.0 / (30.0 + rank)
-        for rank, row in enumerate(fts_rows, 1):
-            rid = str(row["id"])
-            by_id.setdefault(rid, row)
-            scores[rid] = scores.get(rid, 0.0) + 1.0 / (30.0 + rank)
+        # Fallback if table contains rows indexed under a different embedder space: run pure FTS
+        if not ordered:
+            fusion_mode = "lancedb_fts_fallback"
+            try:
+                q_fts = self.table.search(query, query_type="fts", fts_columns="text")
+                if url_prefix:
+                    q_fts = q_fts.where(f"url LIKE '{url_prefix.replace(chr(39), chr(39)*2)}%'", prefilter=True)
+                ordered = q_fts.limit(fetch_k).to_list()
+            except Exception:
+                ordered = []
 
-        ordered = sorted(by_id.values(), key=lambda r: scores.get(str(r["id"]), 0.0), reverse=True)[:fetch_k]
-        reranker_used = "rrf"
+        reranker_used = fusion_mode
         if rerank and len(ordered) > 1:
             rr = get_sidecar("rerank", timeout=20.0)
             if rr is not None:
@@ -205,7 +228,7 @@ class MemoryStore:
                 "title": r["title"],
                 "text": r["text"],
                 "embedder": r.get("embedder", ""),
-                "score": r.get("_rerank_score", round(scores.get(str(r["id"]), 0.0), 6)),
+                "score": round(float(r.get("_rerank_score", r.get("_relevance_score", r.get("_score", 0.0)))), 6),
             }
             for r in ordered[:k]
         ]

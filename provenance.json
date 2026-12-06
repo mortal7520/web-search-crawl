@@ -63,6 +63,16 @@
       "spdx": "MIT"
     },
     {
+      "module": "browser_antibot",
+      "upstream": ["CloakBrowser/cloakbrowser@0.7.3", "daijro/camoufox@0.5.9"],
+      "spdx": "MIT AND Apache-2.0"
+    },
+    {
+      "module": "cache_watch",
+      "upstream": ["karpetrosyan/hishel@2.1.0", "scrapy/protego@0.7.0"],
+      "spdx": "BSD-3-Clause"
+    },
+    {
       "module": "memory_lancedb",
       "upstream": ["lancedb/lancedb@0.42.1", "apache/arrow@26.0.1"],
       "spdx": "Apache-2.0"
@@ -84,7 +94,7 @@
     },
     {
       "module": "doc_rust",
-      "upstream": ["pdf_oxide@0.3.78", "microsoft/markitdown@0.1.9", "yt-dlp/yt-dlp"],
+      "upstream": ["pdf_oxide@0.3.78", "docling-project/docling (isolated venv)", "microsoft/markitdown@0.1.9", "yt-dlp/yt-dlp"],
       "spdx": "MIT AND Unlicense"
     },
     {

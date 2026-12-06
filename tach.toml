@@ -10,9 +10,16 @@ exclude = [
 ]
 exact = true
 
+[external]
+exclude = ["cloakbrowser", "camoufox"]
+
 [[modules]]
 path = "wsc.config"
 depends_on = []
+
+[[modules]]
+path = "wsc.cache"
+depends_on = ["wsc.config"]
 
 [[modules]]
 path = "wsc.net_guard"
@@ -28,7 +35,7 @@ depends_on = ["wsc.net_guard", "wsc.config"]
 
 [[modules]]
 path = "wsc.fetch"
-depends_on = ["wsc.config", "wsc.net_guard"]
+depends_on = ["wsc.cache", "wsc.config", "wsc.net_guard", "wsc.warc"]
 
 [[modules]]
 path = "wsc.extract"
@@ -57,6 +64,7 @@ depends_on = ["wsc.config"]
 [[modules]]
 path = "wsc.cli"
 depends_on = [
+    "wsc.cache",
     "wsc.config",
     "wsc.gpu",
     "wsc.fetch",
@@ -72,13 +80,16 @@ depends_on = [
 [[modules]]
 path = "wsc.mcp_server"
 depends_on = [
+    "wsc.cache",
     "wsc.fetch",
     "wsc.crawl_site",
     "wsc.extract",
     "wsc.memory",
     "wsc.search",
     "wsc.desktop",
-    "wsc.audit", "wsc.gpu", "wsc.config",
+    "wsc.audit",
+    "wsc.gpu",
+    "wsc.config",
 ]
 
 [[modules]]

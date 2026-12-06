@@ -25,11 +25,14 @@ dependencies = [
     "pdf_oxide>=0.3.0",
     "markitdown>=0.1.0",
     "warcio>=1.8.0",
+    "hishel>=2.0.0",
+    "protego>=0.5.0",
     "mcp>=2.0.0",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "tach>=0.35.0"]
+antibot = ["cloakbrowser>=0.7.0", "camoufox>=0.5.0"]
 
 [project.scripts]
 wsc-py = "wsc.cli:main"

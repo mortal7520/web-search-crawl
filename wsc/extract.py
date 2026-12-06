@@ -8,7 +8,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from wsc.config import find_bin, is_module_enabled, run_cmd
+from wsc.config import APP_ROOT, find_bin, is_module_enabled, run_cmd
 from wsc.net_guard import NetGuardError, scrub_credentials, validate_public_url
 
 _SEG_ID_RE = re.compile(r"^(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,})$", re.I)
@@ -75,13 +75,37 @@ def extract_defuddle(html: str, *, url: str = "") -> str:
         return ""
 
 
-def convert_document(path: str | Path) -> dict[str, Any]:
-    """Convert PDF/Office/Markdown/audio files using Rust `pdf_oxide` first, then `markitdown`."""
+def _convert_docling_isolated(path: Path, *, timeout: float = 120.0) -> dict[str, Any] | None:
+    """Invoke already-installed isolated `D:\\Apps\\WebSearchCrawl\\venvs\\docling` venv for complex table/OCR PDFs (0 main-process RAM bloat)."""
+    py = APP_ROOT / "venvs" / "docling" / ("Scripts/python.exe" if Path(r"C:\Windows").exists() else "bin/python")
+    if not py.is_file():
+        return None
+    code = (
+        "import sys; from docling.document_converter import DocumentConverter; "
+        "res = DocumentConverter().convert(sys.argv[1]); "
+        "print(res.document.export_to_markdown())"
+    )
+    try:
+        rc, out_b, err_b = run_cmd([str(py), "-c", code, str(path)], timeout=timeout, max_stdout=16 * 1024 * 1024)
+        if rc == 0 and (md := out_b.decode("utf-8", errors="replace").strip()):
+            return {"ok": True, "engine": "docling_isolated_venv", "path": str(path), "chars": len(md), "markdown": md}
+        return {"ok": False, "engine": "docling_isolated_venv", "path": str(path), "error": err_b.decode("utf-8", "replace").strip()[:240], "markdown": ""}
+    except Exception as exc:
+        return {"ok": False, "engine": "docling_isolated_venv", "path": str(path), "error": str(exc), "markdown": ""}
+
+
+def convert_document(path: str | Path, *, deep: bool = False) -> dict[str, Any]:
+    """Convert PDF/Office/Markdown files via Rust `pdf_oxide`, optional isolated `IBM Docling` (`deep=True`), and `markitdown`."""
     if not is_module_enabled("doc_rust"):
         return {"ok": False, "error": "detached: doc_rust disabled", "markdown": ""}
     p = Path(path).expanduser().resolve()
     if not p.is_file():
         return {"ok": False, "error": f"file not found: {p}", "markdown": ""}
+
+    if deep:
+        if doc_res := _convert_docling_isolated(p):
+            if doc_res.get("ok"):
+                return doc_res
 
     if p.suffix.lower() == ".pdf":
         try:

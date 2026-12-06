@@ -53,6 +53,18 @@ upstream = "PinchTab native Go CDP/a11y CLI"
 license = "MIT"
 enabled = true
 
+[modules.browser_antibot]
+slot = "browser_antibot"
+upstream = "CloakBrowser (Chromium 158 Pro) + Camoufox (anti-detect Firefox)"
+license = "MIT / Apache-2.0"
+enabled = true
+
+[modules.cache_watch]
+slot = "cache_watch"
+upstream = "karpetrosyan/hishel 2.1 (RFC 9111 HTTP cache) + scrapy/protego 0.7 (RFC 9309 robots.txt) + domain affinity + zero-token watch"
+license = "BSD-3-Clause"
+enabled = true
+
 [modules.memory_lancedb]
 slot = "memory"
 upstream = "lancedb/lancedb 0.42.1 (Rust Arrow + Tantivy BM25 + ANN)"
@@ -79,7 +91,7 @@ enabled = false
 
 [modules.doc_rust]
 slot = "doc_media"
-upstream = "pdf_oxide (Rust) + markitdown + yt-dlp"
+upstream = "pdf_oxide (Rust) + isolated IBM Docling venv + markitdown + yt-dlp"
 license = "MIT / Apache-2.0"
 enabled = true
 

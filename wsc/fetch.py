@@ -22,13 +22,61 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from wsc.config import find_bin, is_module_enabled, run_cmd
-from wsc.net_guard import NetGuardError, scrub_credentials, strip_cross_origin_headers, validate_public_url
+from wsc.cache import cached_http_get, check_robots_txt, get_preferred_engine, record_domain_affinity
+from wsc.config import APP_ROOT, find_bin, is_module_enabled, run_cmd
+from wsc.net_guard import NetGuardError, is_safe_subresource_url, scrub_credentials, strip_cross_origin_headers, validate_public_url
+from wsc.warc import write_response
 
 _MAX_BYTES = 8 * 1024 * 1024
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _HREF_RE = re.compile(r'<a\b[^>]*\bhref\s*=\s*["\']([^"\'#][^"\']*)["\']', re.I)
 _NEXT_DATA_RE = re.compile(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', re.I | re.S)
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.S)
+_FM_TITLE_RE = re.compile(r"(?im)^title:\s*[\"']?(.+?)[\"']?\s*$")
+_ALT_MD_LINK_RE = re.compile(
+    r'<([^>]+)>\s*;\s*[^>]*rel=["\']?alternate["\']?[^>]*type=["\']?text/markdown["\']?'
+    r'|<([^>]+)>\s*;\s*[^>]*type=["\']?text/markdown["\']?[^>]*rel=["\']?alternate["\']?',
+    re.I,
+)
+_CACHE_MAX_AGE_RE = re.compile(r"max-age\s*=\s*(\d+)", re.I)
+
+
+def parse_content_signals(headers: dict[str, str] | None) -> dict[str, Any]:
+    """Parse Cloudflare `Content-Signal` and `X-Robots-Tag` headers (most-restrictive-wins)."""
+    hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    sig = hdrs.get("content-signal", "").lower()
+    robots = hdrs.get("x-robots-tag", "").lower()
+    no_store = any(tok in robots for tok in ("noindex", "noarchive", "noai", "noimageai")) or "ai-input=no" in sig or "use=immediate" in sig
+    return {
+        "content_signal": sig,
+        "x_robots_tag": robots,
+        "allow_cache": not no_store and "no-store" not in hdrs.get("cache-control", "").lower(),
+        "vary_rsc": "rsc" in hdrs.get("vary", "").lower(),
+    }
+
+
+def _parse_edge_markdown(body: str) -> tuple[str, str]:
+    clean = (body or "").strip()
+    title = ""
+    if m := _FRONTMATTER_RE.match(clean):
+        if mt := _FM_TITLE_RE.search(m.group(1)):
+            title = mt.group(1).strip()
+        clean = clean[m.end() :].strip()
+    if not title:
+        if mh := re.search(r"(?m)^#\s+(.+)$", clean):
+            title = mh.group(1).strip()
+    return title, clean
+
+
+def _find_alternate_markdown_url(link_hdr: str, base_url: str) -> str:
+    if not link_hdr:
+        return ""
+    m = _ALT_MD_LINK_RE.search(link_hdr)
+    if not m:
+        return ""
+    href = (m.group(1) or m.group(2) or "").strip()
+    cand = urllib.parse.urljoin(base_url, href)
+    return cand if urllib.parse.urlsplit(cand).netloc.lower() == urllib.parse.urlsplit(base_url).netloc.lower() else ""
 
 
 def run_async(coro: Any) -> Any:
@@ -120,6 +168,12 @@ def html_to_md(html: str, base_url: str = "") -> tuple[str, str, list[str]]:
         from selectolax.lexbor import LexborHTMLParser
 
         tree = LexborHTMLParser(html)
+        # Preserve KaTeX LaTeX formulas cleanly before html-to-markdown conversion
+        for katex in tree.css(".katex-display, .katex"):
+            ann = katex.css_first('annotation[encoding="application/x-tex"]')
+            if ann and (tex := (ann.text() or "").strip()):
+                is_disp = "katex-display" in (katex.attributes.get("class") or "")
+                katex.replace_with(f"$$\n{tex}\n$$" if is_disp else f"${tex}$")
         for tag in ("script", "style", "noscript", "svg", "nav", "footer"):
             for node in tree.css(tag):
                 node.decompose()
@@ -131,13 +185,22 @@ def html_to_md(html: str, base_url: str = "") -> tuple[str, str, list[str]]:
 
         res = html_to_markdown.convert(cleaned_html)
         md = str(getattr(res, "content", res) or "").strip()
-    if len(md) < 80:
+    if len(md) < 120:
         with contextlib.suppress(Exception):
             import trafilatura
 
             ext = trafilatura.extract(html, url=base_url or None, output_format="markdown", include_links=True)
             if ext and len(ext.strip()) > len(md):
                 md = ext.strip()
+    # Firecrawl production lesson: two-pass full-DOM fallback when pruned main-content extraction yields thin text
+    if len(md) < 120:
+        with contextlib.suppress(Exception):
+            import html_to_markdown
+
+            raw_res = html_to_markdown.convert(html)
+            raw_md = str(getattr(raw_res, "content", raw_res) or "").strip()
+            if len(raw_md) > len(md):
+                md = raw_md
     if len(md) < 120:
         if hyd := _extract_next_data_text(html):
             if len(hyd) > len(md):
@@ -200,15 +263,28 @@ _H2_POOL = _CurlH2Pool()
 atexit.register(_H2_POOL.close_all)
 
 
+_WREQ_CLIENT: Any = None
+_WREQ_LOCK = threading.Lock()
+
+
+def _get_wreq_client() -> Any:
+    global _WREQ_CLIENT
+    with _WREQ_LOCK:
+        if _WREQ_CLIENT is None:
+            import wreq
+
+            emu = getattr(wreq.Emulation, "Chrome136", getattr(wreq.Emulation, "Chrome131"))
+            _WREQ_CLIENT = wreq.Client(emulation=emu)
+        return _WREQ_CLIENT
+
+
 def _fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, private: bool) -> Page:
-    """Fetch directly via Rust `wreq` (HTTP/2 + HTTP/3 + Chrome TLS JA4)."""
+    """Fetch via persistent Rust `wreq` HTTP/2+3 client pool with Chrome TLS JA4."""
     t0 = time.perf_counter()
     p = Page(url=url, engine="http:wreq_rust")
     try:
-        import wreq
-
         async def _go() -> tuple[int, str, str, str]:
-            client = wreq.Client(emulation=wreq.Emulation.Chrome131)
+            client = _get_wreq_client()
             resp = await client.get(url, headers=headers or {"Accept": "text/markdown, text/html;q=0.9"})
             st = resp.status.as_int() if hasattr(resp.status, "as_int") else int(resp.status)
             return st, str(resp.url), str(resp.headers.get("content-type") or "").lower(), await resp.text()
@@ -218,7 +294,8 @@ def _fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, pri
         p.url, p.status = final_url, status
         p.meta.update({"content_type": ctype, "final_url": final_url})
         if "text/markdown" in ctype:
-            p.markdown = p.text = body.strip()
+            p.title, p.markdown = _parse_edge_markdown(body)
+            p.text = p.markdown
             p.meta["edge_markdown"] = True
         else:
             p.html = body
@@ -232,15 +309,26 @@ def _fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, pri
     return p
 
 
-def _fetch_http(url: str, *, timeout: float, headers: dict[str, str] | None, proxy: str | None, private: bool) -> Page:
+def _fetch_http(
+    url: str,
+    *,
+    timeout: float,
+    headers: dict[str, str] | None,
+    proxy: str | None,
+    private: bool,
+    use_cache: bool = True,
+    record_warc: Path | None = None,
+    follow_alt_md: bool = True,
+) -> Page:
     t0 = time.perf_counter()
     p = Page(url=url, engine="http")
-    cur, seed_origin = url, None
     base_hdrs = {"Accept": "text/markdown, text/html;q=0.9, */*;q=0.8", **(headers or {})}
+    final_holder = [url]
 
-    try:
+    def _raw_h2_send(req_hdrs: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
         from curl_cffi import CurlOpt
 
+        cur, seed_origin = url, None
         proxies = {"http": proxy, "https": proxy} if proxy else None
         with _H2_POOL.borrow(private=private) as sess:
             for hop in range(7):
@@ -251,7 +339,7 @@ def _fetch_http(url: str, *, timeout: float, headers: dict[str, str] | None, pro
                 origin = (sch, host, port)
                 if hop == 0 or seed_origin is None:
                     seed_origin = origin
-                hop_hdrs = strip_cross_origin_headers(base_hdrs, origin, seed_origin)
+                hop_hdrs = strip_cross_origin_headers(req_hdrs, origin, seed_origin)
                 if not proxies and ips:
                     hp = f"{host}:{port}"
                     entries = [f"-{old}" for old in (getattr(sess, "_wsc_unpin", None) or []) if old != hp]
@@ -261,7 +349,12 @@ def _fetch_http(url: str, *, timeout: float, headers: dict[str, str] | None, pro
                     sess.curl_options[CurlOpt.RESOLVE] = entries
                 r = sess.get(cur, headers=hop_hdrs, timeout=timeout, proxies=proxies, allow_redirects=False, stream=True)
                 status = int(r.status_code)
-                loc = r.headers.get("location")
+                resp_hdrs = {str(k).lower(): str(v) for k, v in (r.headers or {}).items()}
+                if status == 304:
+                    r.close()
+                    final_holder[0] = cur
+                    return 304, resp_hdrs, b""
+                loc = resp_hdrs.get("location")
                 if 300 <= status < 400 and loc:
                     r.close()
                     cur = urllib.parse.urljoin(cur, loc.strip())
@@ -276,23 +369,51 @@ def _fetch_http(url: str, *, timeout: float, headers: dict[str, str] | None, pro
                             chunks.append(ch)
                 finally:
                     r.close()
-                raw = b"".join(chunks)
-                ctype = str(r.headers.get("content-type") or "").lower()
-                body = raw.decode("utf-8", errors="replace")
-                p.url, p.status, p.engine = cur, status, "http:curl_cffi_h2"
-                p.meta.update({"content_type": ctype, "final_url": cur})
-                if "text/markdown" in ctype:
-                    p.markdown = p.text = body.strip()
-                    p.meta["edge_markdown"] = True
-                else:
-                    p.html = body
-                    p.title, p.markdown, p.links = html_to_md(body, cur)
-                    p.text = p.markdown
-                if status >= 400:
-                    p.error = f"HTTP {status}"
-                p.elapsed_ms = (time.perf_counter() - t0) * 1000
-                return p
-            p.error = "redirect_limit"
+                final_holder[0] = cur
+                return status, resp_hdrs, b"".join(chunks)
+            raise NetGuardError("redirect_limit", state="redirect_limit")
+
+    try:
+        cache_info: dict[str, Any] = {}
+        if use_cache and record_warc is None:
+            status, resp_hdrs, raw, cache_info = cached_http_get(url, headers=base_hdrs, send_raw=_raw_h2_send)
+        else:
+            status, resp_hdrs, raw = _raw_h2_send(base_hdrs)
+        cur = final_holder[0]
+        ctype = resp_hdrs.get("content-type", "").lower()
+        sig = parse_content_signals(resp_hdrs)
+        body = raw.decode("utf-8", errors="replace")
+        p.url = cur
+        p.status = status
+        p.engine = "http:hishel_cache" if cache_info.get("cache_hit") else "http:curl_cffi_h2"
+        p.meta.update({
+            "content_type": ctype,
+            "final_url": cur,
+            "etag": resp_hdrs.get("etag", ""),
+            "last_modified": resp_hdrs.get("last-modified", ""),
+            "content_signals": sig,
+            **cache_info,
+        })
+        if "x-markdown-tokens" in resp_hdrs:
+            p.meta["x_markdown_tokens"] = resp_hdrs["x-markdown-tokens"]
+        if "text/markdown" in ctype:
+            p.title, p.markdown = _parse_edge_markdown(body)
+            p.text = p.markdown
+            p.meta["edge_markdown"] = True
+        else:
+            if follow_alt_md and status == 200 and (alt_url := _find_alternate_markdown_url(resp_hdrs.get("link", ""), cur)):
+                alt = _fetch_http(alt_url, timeout=min(timeout, 12.0), headers=headers, proxy=proxy, private=private, use_cache=use_cache, follow_alt_md=False)
+                if alt.ok() and alt.meta.get("edge_markdown"):
+                    alt.meta["alternate_markdown_from"] = cur
+                    return alt
+            p.html = body
+            p.title, p.markdown, p.links = html_to_md(body, cur)
+            p.text = p.markdown
+        if record_warc is not None and sig.get("allow_cache", True):
+            with contextlib.suppress(Exception):
+                write_response(record_warc, url=cur, status=status, body=raw, headers=resp_hdrs)
+        if status >= 400:
+            p.error = f"HTTP {status}"
     except NetGuardError as exc:
         p.error = scrub_credentials(f"{exc.state}: {exc.reason}")
     except Exception as exc:
@@ -403,7 +524,16 @@ def _fetch_scrapling(url: str, *, timeout: float, stealth: bool = True, private:
                     page.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
                 return page
 
-            resp = StealthyFetcher.fetch(url, headless=True, network_idle=True, timeout=int(timeout * 1000), page_action=_guard_page)
+            resp = StealthyFetcher.fetch(
+                url,
+                headless=True,
+                real_chrome=True,
+                network_idle=True,
+                pierce_shadow=True,
+                block_ads=True,
+                timeout=int(timeout * 1000),
+                page_action=_guard_page,
+            )
         else:
             resp = Fetcher.get(url, timeout=timeout)
         final_url = str(getattr(resp, "url", url) or url)
@@ -483,8 +613,10 @@ const handle = async (r) => {
     const page = space.page('p1');
     if (!r.allowPrivate && typeof page.route === 'function') await page.route('**/*', async (rt) => (await blocked(rt.request().url())) ? rt.abort('blockedbyclient') : rt.continue());
     await page.goto(r.url, { timeout: r.timeoutMs });
-    const doc = await page.evaluate(() => { const n = performance.getEntriesByType('navigation')[0]; return { final_url: location.href, title: document.title||'', status: n && typeof n.responseStatus==='number' ? n.responseStatus : 200, html: document.documentElement ? document.documentElement.outerHTML.slice(0, 4000000) : '' }; });
-    send({ id: r.id, ok: true, ...doc });
+    const doc = await page.evaluate(() => { const n = performance.getEntriesByType('navigation')[0]; return { final_url: location.href, title: document.title||'', status: n && typeof n.responseStatus==='number' ? n.responseStatus : 200, html: document.documentElement ? document.documentElement.outerHTML.slice(0, 4000000) : '', text_len: document.body ? (document.body.innerText||'').trim().length : 0 }; });
+    let snapshot = '';
+    if (doc.text_len < 120 && typeof page.snapshot === 'function') try { snapshot = String(await page.snapshot({ scope: 'full_page' })).slice(0, 120000); } catch {}
+    send({ id: r.id, ok: true, ...doc, snapshot });
   } catch (e) { send({ id: r.id, ok: false, error: String(e?.message || e).slice(0, 240) }); }
   finally { if (space) { active.delete(space); try { await space.finish({ keep: [] }); } catch {} } inFlight = Math.max(0, inFlight - 1); bump(); }
 };
@@ -640,8 +772,11 @@ def _fetch_ego(url: str, *, timeout: float, private: bool) -> Page:
             final_url, _ = validate_public_url(str(data.get("final_url") or url), allow_private=private)
             p.status, p.html, p.url = int(data.get("status") or 200), str(data.get("html") or ""), final_url
             p.title, p.markdown, p.links = html_to_md(p.html, final_url)
+            snap = str(data.get("snapshot") or "").strip()
+            if snap and len(p.markdown) < 120 and len(snap) > len(p.markdown):
+                p.markdown = snap
             p.text = p.markdown
-            p.meta["isolation"] = "ego_warm_multiplexed_taskspace"
+            p.meta.update({"isolation": "ego_warm_multiplexed_taskspace", "ego_snapshot_chars": len(snap)})
     except Exception as exc:
         p.error = scrub_credentials(str(exc))
     p.elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -674,6 +809,178 @@ def _fetch_pinchtab(url: str, *, timeout: float) -> Page:
     return p
 
 
+def _fetch_cloakbrowser(url: str, *, timeout: float, proxy: str | None = None, private: bool = False) -> Page:
+    """Fetch via locally installed CloakBrowser stealth Chromium 158 Pro binary with SSRF route guard."""
+    t0 = time.perf_counter()
+    p = Page(url=url, engine="cloakbrowser")
+    if not is_module_enabled("browser_antibot"):
+        p.error = "detached: browser_antibot disabled"
+        return p
+    try:
+        if not os.environ.get("CLOAKBROWSER_CACHE_DIR"):
+            d_cache = APP_ROOT / "browsers" / "cloakbrowser"
+            if d_cache.is_dir():
+                os.environ["CLOAKBROWSER_CACHE_DIR"] = str(d_cache)
+                if not os.environ.get("CLOAKBROWSER_BINARY_PATH"):
+                    for cand_exe in sorted(d_cache.glob("chromium-*/chrome.exe"), reverse=True):
+                        if cand_exe.is_file():
+                            os.environ["CLOAKBROWSER_BINARY_PATH"] = str(cand_exe)
+                            break
+        import cloakbrowser
+
+        kw: dict[str, Any] = {"headless": True}
+        if proxy:
+            kw["proxy"] = proxy
+        br = cloakbrowser.launch(**kw)
+        try:
+            pg = br.new_page()
+            if not private:
+                pg.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
+            resp = pg.goto(url, timeout=int(timeout * 1000), wait_until="domcontentloaded")
+            final_url, _ = validate_public_url(str(pg.url or url), allow_private=private)
+            p.url, p.status = final_url, int(resp.status) if resp is not None else 200
+            p.html = pg.content()
+            p.title, p.markdown, p.links = html_to_md(p.html, final_url)
+            p.text = p.markdown
+            if p.status >= 400:
+                p.error = f"HTTP {p.status}"
+        finally:
+            with contextlib.suppress(Exception):
+                br.close()
+    except Exception as exc:
+        p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
+    p.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return p
+
+
+def _fetch_camoufox(url: str, *, timeout: float, private: bool = False) -> Page:
+    """Fetch via locally installed Camoufox anti-detect Firefox with SSRF route guard."""
+    t0 = time.perf_counter()
+    p = Page(url=url, engine="camoufox")
+    if not is_module_enabled("browser_antibot"):
+        p.error = "detached: browser_antibot disabled"
+        return p
+    try:
+        from camoufox.sync_api import Camoufox
+
+        with Camoufox(headless=True) as br:
+            pg = br.new_page()
+            if not private:
+                pg.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
+            resp = pg.goto(url, timeout=int(timeout * 1000), wait_until="domcontentloaded")
+            final_url, _ = validate_public_url(str(pg.url or url), allow_private=private)
+            p.url, p.status = final_url, int(resp.status) if resp is not None else 200
+            p.html = pg.content()
+            p.title, p.markdown, p.links = html_to_md(p.html, final_url)
+            p.text = p.markdown
+            if p.status >= 400:
+                p.error = f"HTTP {p.status}"
+    except Exception as exc:
+        p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
+    p.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return p
+
+
+def fetch_batch_stealth(urls: list[str], *, max_pages: int = 4, timeout: float = 35.0, private: bool = False) -> dict[str, Any]:
+    """Deep Scrapling 0.5 pooled `AsyncStealthySession(max_pages=...)` parallel stealth fetcher (reuses one browser + tab pool)."""
+    if not is_module_enabled("browser_scrapling"):
+        return {"ok": False, "error": "detached: browser_scrapling disabled", "pages": []}
+    clean_urls: list[str] = []
+    for u in urls:
+        try:
+            cu, _ = validate_public_url(u, allow_private=private)
+            clean_urls.append(cu)
+        except NetGuardError:
+            continue
+    if not clean_urls:
+        return {"ok": False, "error": "no valid public URLs", "pages": []}
+
+    async def _run() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        from scrapling.fetchers import AsyncStealthySession
+
+        pages: list[dict[str, Any]] = []
+        pool_stats: dict[str, Any] = {}
+        async with AsyncStealthySession(
+            headless=True,
+            real_chrome=True,
+            max_pages=max(1, min(int(max_pages), 8)),
+            pierce_shadow=True,
+            block_ads=True,
+            timeout=int(timeout * 1000),
+        ) as session:
+            async def _one(u: str) -> dict[str, Any]:
+                t0 = time.perf_counter()
+                p = Page(url=u, engine="scrapling:AsyncStealthySession")
+                try:
+                    async def _guard_async(page: Any) -> Any:
+                        if not private and hasattr(page, "route"):
+                            await page.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
+                        return page
+
+                    resp = await session.fetch(u, page_action=_guard_async)
+                    final_url, _ = validate_public_url(str(getattr(resp, "url", u) or u), allow_private=private)
+                    body = str(getattr(resp, "html_content", "") or getattr(resp, "body", b"").decode("utf-8", "replace"))
+                    p.url, p.status, p.html = final_url, int(getattr(resp, "status", 200) or 200), body
+                    p.title, p.markdown, p.links = html_to_md(body, final_url)
+                    p.text = p.markdown
+                except Exception as exc:
+                    p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
+                p.elapsed_ms = (time.perf_counter() - t0) * 1000
+                return p.to_dict()
+
+            pages = list(await asyncio.gather(*(_one(u) for u in clean_urls)))
+            if hasattr(session, "get_pool_stats"):
+                with contextlib.suppress(Exception):
+                    pool_stats = dict(session.get_pool_stats())
+        return pages, pool_stats
+
+    pages, pool_stats = run_async(_run())
+    return {"ok": True, "engine": "scrapling:AsyncStealthySession", "count": len(pages), "pool_stats": pool_stats, "pages": pages}
+
+
+def discover_shadow_apis(url: str, *, timeout: float = 30.0, private: bool = False) -> dict[str, Any]:
+    """Unbrowse-style Shadow API discovery using Scrapling 0.5 native `StealthySession(record_requests=True)` network recorder."""
+    if not is_module_enabled("browser_scrapling"):
+        return {"ok": False, "error": "detached: browser_scrapling disabled", "apis": []}
+    try:
+        clean_url, _ = validate_public_url(url, allow_private=private)
+    except NetGuardError as exc:
+        return {"ok": False, "error": scrub_credentials(f"{exc.state}: {exc.reason}"), "apis": []}
+
+    try:
+        from scrapling.fetchers import StealthySession
+
+        apis: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        with StealthySession(headless=True, real_chrome=True, network_idle=True, block_ads=True, record_requests=True, max_recorded_requests=150, timeout=int(timeout * 1000)) as sess:
+            def _guard_sync(page: Any) -> Any:
+                if not private and hasattr(page, "route"):
+                    page.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
+                return page
+
+            sess.fetch(clean_url, page_action=_guard_sync)
+            recs = sess.network.search(limit=150) if hasattr(sess, "network") else []
+            for r in recs or []:
+                req_url = str(getattr(r, "url", "") or (r.get("url") if isinstance(r, dict) else ""))
+                method = str(getattr(r, "method", "GET") or (r.get("method") if isinstance(r, dict) else "GET")).upper()
+                status = int(getattr(r, "status", 200) or (r.get("status") if isinstance(r, dict) else 200))
+                hdrs = getattr(r, "response_headers", None) or getattr(r, "headers", None) or (r.get("response_headers") if isinstance(r, dict) else {}) or {}
+                ctype = str({str(k).lower(): str(v) for k, v in dict(hdrs).items()}.get("content-type", "")).lower()
+                if "json" not in ctype and "/api/" not in req_url.lower() and "graphql" not in req_url.lower():
+                    continue
+                try:
+                    safe_u, _ = validate_public_url(req_url, allow_private=private, resolve_dns=False)
+                except NetGuardError:
+                    continue
+                key = (method, safe_u.split("?", 1)[0])
+                if key not in seen:
+                    seen.add(key)
+                    apis.append({"method": method, "url": scrub_credentials(safe_u), "status": status, "content_type": ctype})
+        return {"ok": True, "engine": "scrapling:network_recorder", "page_url": clean_url, "count": len(apis), "apis": apis}
+    except Exception as exc:
+        return {"ok": False, "engine": "scrapling:network_recorder", "page_url": clean_url, "error": scrub_credentials(str(exc)), "apis": []}
+
+
 def fetch(
     url: str,
     *,
@@ -683,18 +990,29 @@ def fetch(
     proxy: str | None = None,
     stealth: bool = True,
     private: bool = False,
+    use_cache: bool = True,
+    respect_robots: bool = False,
+    record_warc: Path | None = None,
 ) -> Page:
-    """Unified SSRF-safe entry point routing across real OSS fetch/browser engines."""
+    """Unified SSRF-safe entry point with official `hishel` RFC 9111 cache, `protego` robots.txt, domain affinity, and real OSS engines."""
     try:
         clean_url, _ = validate_public_url(url, allow_private=private)
     except NetGuardError as exc:
         return Page(url=scrub_credentials(url), engine=engine, error=scrub_credentials(f"{exc.state}: {exc.reason}"))
 
+    if respect_robots and not private:
+        rb = check_robots_txt(clean_url, lambda u: _fetch_http(u, timeout=6.0, headers=None, proxy=proxy, private=False, use_cache=True, follow_alt_md=False).text)
+        if not rb.get("allowed", True):
+            return Page(url=clean_url, status=451, engine="robots_protego", error="disallowed_by_robots_txt", meta={"robots": rb})
+
     eng = (engine or "auto").strip().lower()
+    has_auth = bool(headers and any(k.lower() in {"authorization", "cookie", "x-api-key", "x-auth-token"} for k in headers))
+    cache_ok = use_cache and is_module_enabled("cache_watch") and not private and not has_auth and not os.environ.get("PYTEST_CURRENT_TEST")
+
     if eng == "wreq":
         return _fetch_wreq(clean_url, timeout=timeout, headers=headers, private=private)
     if eng in {"http", "primp"}:
-        return _fetch_http(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private)
+        return _fetch_http(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private, use_cache=cache_ok, record_warc=record_warc)
     if eng == "obscura":
         return _fetch_obscura(clean_url, timeout=timeout, stealth=stealth, proxy=proxy, private=private)
     if eng in {"cf", "cf-browser-run"}:
@@ -707,9 +1025,20 @@ def fetch(
         return _fetch_ego(clean_url, timeout=timeout, private=private)
     if eng == "pinchtab":
         return _fetch_pinchtab(clean_url, timeout=timeout)
+    if eng in {"cloak", "cloakbrowser"}:
+        return _fetch_cloakbrowser(clean_url, timeout=timeout, proxy=proxy, private=private)
+    if eng == "camoufox":
+        return _fetch_camoufox(clean_url, timeout=timeout, private=private)
+
+    # Domain affinity fast-path: skip wasted HTTP round-trip on domains known to require browser rendering
+    if cache_ok and (pref := get_preferred_engine(clean_url)) in {"obscura", "cf-browser-run", "scrapling", "crawl4ai", "cloakbrowser"}:
+        cand = fetch(clean_url, engine=pref, timeout=timeout, headers=headers, proxy=proxy, stealth=stealth, private=private, use_cache=False)
+        if cand.ok():
+            cand.meta["domain_affinity_hit"] = pref
+            return cand
 
     chain: list[dict[str, Any]] = []
-    p = _fetch_http(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private)
+    p = _fetch_http(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private, use_cache=cache_ok, record_warc=record_warc)
     if p.ok() and len(p.markdown) >= 120:
         return p
     chain.append({"engine": p.engine, "status": p.status, "error": p.error, "chars": len(p.markdown)})
@@ -719,10 +1048,13 @@ def fetch(
         ("cf", lambda: _fetch_cf(clean_url, timeout=timeout, headers=headers, private=private)),
         ("scrapling", lambda: _fetch_scrapling(clean_url, timeout=timeout, stealth=stealth, private=private)),
         ("crawl4ai", lambda: _fetch_crawl4ai(clean_url, timeout=timeout, private=private)),
+        ("cloakbrowser", lambda: _fetch_cloakbrowser(clean_url, timeout=timeout, proxy=proxy, private=private)),
     ):
         cand = fn()
         if cand.ok() and (not p.ok() or len(cand.markdown) >= len(p.markdown)):
             cand.meta["fallback_chain"] = chain
+            if cache_ok:
+                record_domain_affinity(clean_url, cand.engine.split(":", 1)[0])
             return cand
         chain.append({"engine": name, "status": cand.status, "error": cand.error})
     p.meta["fallback_chain"] = chain
