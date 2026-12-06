@@ -195,12 +195,17 @@ def _check_agent_reach_contracts(repo: Path) -> list[dict[str, Any]]:
 
 
 def _check_ego_lite_contracts(repo: Path) -> list[dict[str, Any]]:
-    """Enforce E10: ego_lite portable CI default=false, SSRF/cleanup/no-wipe/no-memory invariants."""
-    hits: list[dict[str, Any]] = []
+    """Enforce E10 when optional ego_lite engine is present in the repository."""
+    eng_path = repo / "crawl" / "engines" / "ego_lite_engine.py"
     caps = tomllib.loads((repo / "modules.toml").read_text(encoding="utf-8")).get("capsules", {})
+    if "ego_lite" not in caps and not eng_path.is_file():
+        return []
+    hits: list[dict[str, Any]] = []
     if caps.get("ego_lite", {}).get("enabled") is not False:
         hits.append({"rule": "E10_ego_lite_ci_default_must_be_false"})
-    eng_txt = (repo / "crawl" / "engines" / "ego_lite_engine.py").read_text(encoding="utf-8")
+    if not eng_path.is_file():
+        return hits + [{"rule": "E10_ego_lite_engine_missing"}]
+    eng_txt = eng_path.read_text(encoding="utf-8")
     if "validate_public_url" not in eng_txt or "finish({ keep: [] })" not in eng_txt:
         hits.append({"rule": "E10_ego_lite_ssrf_or_finish_missing"})
     from crawl.engines.ego_lite_engine import _WORKER_TEMPLATE, lint_ego_script
