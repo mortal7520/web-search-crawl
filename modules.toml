@@ -90,3 +90,24 @@ module = "wsc.capsules.hedged_search"
 enabled = true
 priority = 100
 description = "Intent-pruned vertical selection, tail-hedged federated execution, and persistent SQLite XXH3 search cache"
+
+[capsules.cua_vision_bridge]
+slot = "desktop_vision"
+module = "wsc.capsules.cua_vision_bridge"
+enabled = false
+priority = 70
+description = "Optional detachable CuaDriver UIA-first + local RTX Vulkan vision coordinate fallback (loopback only)"
+
+[capsules.cf_browser_run]
+slot = "edge_offload"
+module = "wsc.capsules.cf_browser_run"
+enabled = false
+priority = 75
+description = "Optional detachable Cloudflare Browser Run (/markdown & /crawl) public-page offload (0 local RAM)"
+
+[capsules.tailnet_offload]
+slot = "remote_offload"
+module = "wsc.capsules.tailnet_offload"
+enabled = false
+priority = 80
+description = "Optional detachable Tailscale CGNAT peer offload (jdcloud-win SearXNG/worker, netcore-n60pro exit probe)"

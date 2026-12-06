@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 from collections import deque
 import logging
 import os
@@ -25,6 +26,35 @@ class PostFetchEvent:
     policy: str = "auto"
     allow_memory: bool = True
     archive_warc: bool = True
+
+
+_GRAPH_LOCK = threading.Lock()
+_GRAPH_CACHE: tuple[str, Any] | None = None
+
+
+def _get_cached_graph():
+    global _GRAPH_CACHE
+    from memory.graph import DEFAULT_GRAPH_DB, LocalKnowledgeGraph
+
+    target = str(os.environ.get("WSC_GRAPH_DB") or DEFAULT_GRAPH_DB)
+    with _GRAPH_LOCK:
+        if _GRAPH_CACHE is not None and _GRAPH_CACHE[0] == target:
+            return _GRAPH_CACHE[1]
+        if _GRAPH_CACHE is not None:
+            with contextlib.suppress(Exception):
+                _GRAPH_CACHE[1].close()
+        g = LocalKnowledgeGraph(target)
+        _GRAPH_CACHE = (target, g)
+        return g
+
+
+def _close_cached_graph() -> None:
+    global _GRAPH_CACHE
+    with _GRAPH_LOCK:
+        if _GRAPH_CACHE is not None:
+            with contextlib.suppress(Exception):
+                _GRAPH_CACHE[1].close()
+            _GRAPH_CACHE = None
 
 
 class AsyncWriteBehindBus:
@@ -125,18 +155,13 @@ class AsyncWriteBehindBus:
 
             ing = memory_store.ingest_page(p)
             if ing.get("ingested") and not os.environ.get("PYTEST_CURRENT_TEST"):
-                from memory.graph import LocalKnowledgeGraph
-
-                g = LocalKnowledgeGraph()
-                try:
-                    g.ingest_chunk(
-                        chunk_id=f"{ing.get('url_norm', p.url)}#0",
-                        url=p.url,
-                        title=p.title or p.url,
-                        text=body[:2400],
-                    )
-                finally:
-                    g.close()
+                g = _get_cached_graph()
+                g.ingest_chunk(
+                    chunk_id=f"{ing.get('url_norm', p.url)}#0",
+                    url=p.url,
+                    title=p.title or p.url,
+                    text=body[:2400],
+                )
 
     def flush(self, timeout: float = 5.0) -> bool:
         with self._state:
@@ -155,6 +180,7 @@ class AsyncWriteBehindBus:
         self._worker.join(timeout=max(0.0, timeout))
         if not self.flush(timeout=max(0.0, deadline - time.monotonic())):
             logging.getLogger(__name__).warning("Bus shutdown timed out with %d pending events", self.stats()["pending"])
+        _close_cached_graph()
 
     def stats(self) -> dict[str, int]:
         with self._state:

@@ -178,15 +178,16 @@ class State:
                 cooldowns[key] = value
         return {'counts': counts, 'cooldowns': cooldowns, 'latency': latency}
 
-    def _write(self, path, obj):
+    def _write(self, path, obj, *, durable: bool = True):
         data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
         fd, name = tempfile.mkstemp(prefix='.write-', dir=path.parent)
         try:
             with os.fdopen(fd, 'wb') as handle:
                 handle.write(data)
                 handle.flush()
-                with contextlib.suppress(OSError):
-                    os.fsync(handle.fileno())
+                if durable:
+                    with contextlib.suppress(OSError):
+                        os.fsync(handle.fileno())
             for attempt in range(5):
                 try:
                     os.replace(name, path)
@@ -216,7 +217,7 @@ class State:
                     values['total_ms'] += elapsed_ms
                     values['min_ms'] = min(values['min_ms'], elapsed_ms)
                     values['max_ms'] = max(values['max_ms'], elapsed_ms)
-            self._write(self.root / 'metrics.json', obj)
+            self._write(self.root / 'metrics.json', obj, durable=False)
 
     def cooldown(self, provider, seconds=None):
         provider = provider if provider in PROVIDERS else 'other'
@@ -262,9 +263,10 @@ class State:
     def get(self, key, ttl, allow_stale=False):
         if not re.fullmatch(r'[a-f0-9]{64}', key):
             return None
+        path = self.root / 'cache' / f'{key}.json'
+        if not path.exists():
+            return None
         with self.locked():
-            self._prune()
-            path = self.root / 'cache' / f'{key}.json'
             try:
                 if path.is_symlink() or path.stat().st_size > MAX_ITEM_BYTES:
                     return None
@@ -273,6 +275,8 @@ class State:
                 expiry = min(item['expires_epoch'], validated + ttl)
                 stale = self.clock() >= expiry
                 if stale and not (allow_stale and item.get('retain_epoch', 0) > self.clock()):
+                    if item.get('retain_epoch', expiry) <= self.clock():
+                        _safe_unlink(path)
                     return None
                 result = item['result']
                 if not isinstance(result, dict) or result.get('state') not in {'read_ok', 'fetched_unverified'}:

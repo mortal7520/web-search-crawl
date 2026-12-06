@@ -97,6 +97,9 @@ class StreamableMCPHandler:
         self._lock = threading.Lock()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._idem_map: dict[str, str] = {}
+        self._max_tasks = 512
+        import concurrent.futures as _cf
+        self._task_pool = _cf.ThreadPoolExecutor(max_workers=8, thread_name_prefix="wsc-mcp-task")
 
     def _base_headers(self) -> dict[str, str]:
         return {"MCP-Protocol-Version": MCP_PROTOCOL_VERSION}
@@ -187,7 +190,19 @@ class StreamableMCPHandler:
         with self._lock:
             if idem_key and idem_key in self._idem_map:
                 existing_id = self._idem_map[idem_key]
-                return dict(self._tasks[existing_id])
+                if existing_id in self._tasks:
+                    return dict(self._tasks[existing_id])
+                self._idem_map.pop(idem_key, None)
+            if len(self._tasks) >= self._max_tasks:
+                finished = sorted(
+                    ((tid, float(t.get("completed_at") or t.get("created_at") or 0.0))
+                     for tid, t in self._tasks.items() if t.get("status") != "running"),
+                    key=lambda kv: kv[1],
+                )
+                for tid, _ in finished[: max(1, len(self._tasks) - self._max_tasks + 64)]:
+                    rec_old = self._tasks.pop(tid, None)
+                    if rec_old and rec_old.get("idempotency_key"):
+                        self._idem_map.pop(str(rec_old["idempotency_key"]), None)
             task_id = f"task_{uuid.uuid4().hex[:12]}"
             rec = {
                 "task_id": task_id,
@@ -207,16 +222,18 @@ class StreamableMCPHandler:
             try:
                 res = self._execute_tool(tool, arguments)
                 with self._lock:
-                    self._tasks[task_id]["status"] = "completed"
-                    self._tasks[task_id]["result"] = res
-                    self._tasks[task_id]["completed_at"] = time.time()
+                    if task_id in self._tasks:
+                        self._tasks[task_id]["status"] = "completed"
+                        self._tasks[task_id]["result"] = res
+                        self._tasks[task_id]["completed_at"] = time.time()
             except Exception as exc:
                 with self._lock:
-                    self._tasks[task_id]["status"] = "failed"
-                    self._tasks[task_id]["error"] = f"{type(exc).__name__}: {exc}"
-                    self._tasks[task_id]["completed_at"] = time.time()
+                    if task_id in self._tasks:
+                        self._tasks[task_id]["status"] = "failed"
+                        self._tasks[task_id]["error"] = f"{type(exc).__name__}: {exc}"
+                        self._tasks[task_id]["completed_at"] = time.time()
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._task_pool.submit(_worker)
         with self._lock:
             return dict(self._tasks[task_id])
 

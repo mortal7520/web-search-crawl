@@ -130,6 +130,30 @@
       "policy": "opt_in_external_subprocess_never_bundled",
       "capsule_path": "crawl/engines/ego_lite_engine.py",
       "max_loc": 250
+    },
+    {
+      "id": "capsule.cua_vision_bridge",
+      "slot": "desktop_vision",
+      "upstream": ["microsoft/UFO@2.0-hybrid-pattern", "ggml-org/llama.cpp@b12921-vulkan"],
+      "spdx": "MIT",
+      "capsule_path": "wsc/capsules/cua_vision_bridge.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.cf_browser_run",
+      "slot": "edge_offload",
+      "upstream": ["cloudflare/browser-rendering-api"],
+      "spdx": "MIT",
+      "capsule_path": "wsc/capsules/cf_browser_run.py",
+      "max_loc": 250
+    },
+    {
+      "id": "capsule.tailnet_offload",
+      "slot": "remote_offload",
+      "upstream": ["tailscale/tailscale@1.104.7-cli", "searxng/searxng@json-api"],
+      "spdx": "MIT",
+      "capsule_path": "wsc/capsules/tailnet_offload.py",
+      "max_loc": 250
     }
   ]
 }

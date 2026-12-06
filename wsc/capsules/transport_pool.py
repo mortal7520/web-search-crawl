@@ -121,24 +121,26 @@ class PinnedCurlSessionPool:
             sess._wsc_pinned = []
 
     @staticmethod
-    def apply_ip_pin(sess: Any, host: str, port: int, ip: str) -> None:
+    def apply_ip_pin(sess: Any, host: str, port: int, ip: str) -> dict[Any, list[str]]:
         clean_host = (host or "").strip("[]").lower()
         if not clean_host:
-            return
+            return {}
         with contextlib.suppress(ValueError):
             ipaddress.ip_address(clean_host)
-            return
+            return {}
         from curl_cffi import CurlOpt
 
         pin = f"[{ip}]" if ":" in ip else ip
+        resolve_entry = f"{clean_host}:{port}:{pin}"
         if getattr(sess, "curl", None) is not None:
-            sess.curl.setopt(CurlOpt.RESOLVE, [f"{clean_host}:{port}:{pin}"])
+            sess.curl.setopt(CurlOpt.RESOLVE, [resolve_entry])
             pinned = getattr(sess, "_wsc_pinned", None)
             if pinned is None:
                 sess._wsc_pinned = pinned = []
             hp = f"{clean_host}:{port}"
             if hp not in pinned:
                 pinned.append(hp)
+        return {CurlOpt.RESOLVE: [resolve_entry]}
 
     def close_all(self) -> None:
         while True:
@@ -180,11 +182,13 @@ def pooled_get_bytes(
             if hop == 0 or seed_origin is None:
                 seed_origin = origin
             hop_hdrs = {k: v for k, v in base_hdrs.items() if origin == seed_origin or k.lower() not in {"cookie", "authorization", "proxy-authorization"}}
-            if not proxies and ips:
-                CURL_POOL.apply_ip_pin(sess, host, port, ips[0])
+            pin_opts = CURL_POOL.apply_ip_pin(sess, host, port, ips[0]) if (not proxies and ips) else {}
             origin_key = f"{sch}://{host}:{port}"
             with H2_TRACKER.acquire_stream(origin_key):
-                r = sess.get(cur, headers=hop_hdrs, timeout=timeout, proxies=proxies, allow_redirects=False, stream=True)
+                get_kw: dict[str, Any] = {"headers": hop_hdrs, "timeout": timeout, "proxies": proxies, "allow_redirects": False, "stream": True}
+                if pin_opts:
+                    get_kw["curl_options"] = pin_opts
+                r = sess.get(cur, **get_kw)
                 H2_TRACKER.record_protocol(origin_key, getattr(r, "http_version", 2))
                 status = int(r.status_code)
                 resp_hdrs = {str(k).lower(): str(v) for k, v in (r.headers or {}).items()}

@@ -64,6 +64,7 @@ def init_pigeonhole_schema(db: sqlite3.Connection) -> None:
             PRIMARY KEY (band_key, url_hash)
         ) WITHOUT ROWID"""
     )
+    db.execute("CREATE INDEX IF NOT EXISTS idx_simhash_bands_url ON simhash_bands(url_hash)")
     _init_template_bandits(db)
 
 
@@ -110,6 +111,7 @@ def index_simhash_pigeonhole(db: sqlite3.Connection, url: str, simhash_hex: str)
     except ValueError:
         return
     uh = _u64_to_i64(int.from_bytes(hashlib.blake2b(url.encode("utf-8"), digest_size=8).digest(), "big"))
+    db.execute("DELETE FROM simhash_bands WHERE url_hash = ?", (uh,))
     for bk in bands:
         db.execute(
             "INSERT OR REPLACE INTO simhash_bands(band_key, url_hash, simhash_i64) VALUES (?, ?, ?)",
@@ -213,9 +215,10 @@ class PerHostRateLimiter:
         now = time.monotonic()
         with self._lock:
             if len(self._next_ok) > self.max_hosts:
-                self._next_ok.clear()
-            ema_pad = min(2.0, self._ema_sec.get(host, 0.0) * 0.25)
-            eff_gap = max(interval, ema_pad)
+                for h_old, _ in sorted(self._next_ok.items(), key=lambda kv: kv[1])[: max(1, len(self._next_ok) // 4)]:
+                    self._next_ok.pop(h_old, None)
+                    self._ema_sec.pop(h_old, None)
+            eff_gap = max(interval, min(2.0, self._ema_sec.get(host, 0.0) * 0.25))
             ready_at = max(now, self._next_ok.get(host, 0.0))
             self._next_ok[host] = ready_at + eff_gap
             return max(0.0, ready_at - now)
@@ -225,8 +228,11 @@ class PerHostRateLimiter:
         if not host:
             return
         with self._lock:
-            prev = self._ema_sec.get(host, elapsed_sec)
-            self._ema_sec[host] = 0.85 * prev + 0.15 * max(0.0, float(elapsed_sec))
+            if len(self._ema_sec) > self.max_hosts and host not in self._ema_sec:
+                for k in list(self._ema_sec.keys())[: max(1, self.max_hosts // 4)]:
+                    if k not in self._next_ok:
+                        self._ema_sec.pop(k, None)
+            self._ema_sec[host] = 0.85 * self._ema_sec.get(host, elapsed_sec) + 0.15 * max(0.0, float(elapsed_sec))
 
 
 class BanditFrontierCapsule:

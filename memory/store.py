@@ -49,6 +49,12 @@ def default_memory_dir(memory_dir: str | Path | None = None) -> Path:
     return APP_ROOT / "memory"
 
 
+try:
+    import xxhash as _xxhash
+except ImportError:
+    _xxhash = None
+
+
 def _embed_hashed(text: str, dim: int = _VEC_DIM) -> list[float]:
     """Deterministic lightweight CJK+Latin signed-projection feature vector (zero external model download)."""
     low = (text or "").lower()
@@ -62,14 +68,20 @@ def _embed_hashed(text: str, dim: int = _VEC_DIM) -> list[float]:
         return [0.0] * dim
 
     vec = [0.0] * dim
-    for tok in toks[:2000]:
-        dig = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
-        idx = int.from_bytes(dig[:4], "big") % dim
-        sign = 1.0 if (dig[4] & 1) == 0 else -1.0
-        vec[idx] += sign
+    if _xxhash is not None:
+        hfn = _xxhash.xxh3_64_intdigest
+        for tok in toks[:2000]:
+            hv = hfn(tok)
+            vec[(hv >> 32) % dim] += 1.0 if (hv & 1) == 0 else -1.0
+    else:
+        for tok in toks[:2000]:
+            dig = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+            idx = int.from_bytes(dig[:4], "big") % dim
+            vec[idx] += 1.0 if (dig[4] & 1) == 0 else -1.0
     norm = math.sqrt(sum(v * v for v in vec))
     if norm > 1e-12:
-        vec = [round(v / norm, 6) for v in vec]
+        inv = 1.0 / norm
+        vec = [v * inv for v in vec]
     return vec
 
 
@@ -384,8 +396,12 @@ class MemoryStore:
             with contextlib.suppress(OSError, ValueError, RuntimeError):
                 from gpu.llama_sidecar import LlamaSidecarClient
 
+                client = getattr(self, "_llama_embed_client", None)
+                if client is None or client.base_url != llama_url.rstrip("/"):
+                    client = LlamaSidecarClient(base_url=llama_url, timeout=12.0)
+                    self._llama_embed_client = client
                 inputs = [mrl_mod.format_asymmetric_query(t) if (is_query and mrl_mod) else t for t in texts]
-                vecs = LlamaSidecarClient(base_url=llama_url, timeout=12.0).embed(inputs)
+                vecs = client.embed(inputs)
                 if vecs and len(vecs) == len(texts):
                     if mrl_mod:
                         aligned = [mrl_mod.mrl_slice_and_normalize(v, self._vec_dim) for v in vecs]
@@ -539,9 +555,20 @@ class MemoryStore:
         )
         self._vectors.replacing(norm)
         self.db.execute("DELETE FROM passages WHERE url_norm = ?", (norm,))
+        mrl_mod = None
+        with contextlib.suppress(Exception):
+            from wsc.registry import get_registry
+
+            mrl_mod = get_registry().get_capsule_module("mrl_memory_graph")
+        title_s = page.title or ""
         for idx, psg in enumerate(passages):
-            psg_sha = hashlib.sha256(psg["text"].encode("utf-8", "ignore")).hexdigest()[:16]
-            ctx_body = self._passage_context(page.title, dom, psg["heading"], psg["text"])
+            psg_text = psg["text"]
+            psg_sha = hashlib.sha256(psg_text.encode("utf-8", "ignore")).hexdigest()[:16]
+            ctx_body = (
+                mrl_mod.build_ast_contextual_text(title=title_s, domain=dom, heading=psg["heading"], chunk_text=psg_text)
+                if mrl_mod
+                else psg_text
+            )
             cjk_str = _cjk_bigrams(ctx_body)
             cur = self.db.execute(
                 """INSERT INTO passages(url_norm, chunk_idx, heading, char_start, char_end, text, cjk_grams, sha256)
@@ -552,7 +579,7 @@ class MemoryStore:
                     psg["heading"],
                     int(psg["char_start"]),
                     int(psg["char_end"]),
-                    psg["text"],
+                    psg_text,
                     cjk_str,
                     psg_sha,
                 ),

@@ -43,23 +43,27 @@ _NOISE_ATTR_RE = re.compile(
 
 
 def _rewrite_math_nodes(tree: Any) -> int:
-    """Ported `defuddle` math rule: convert KaTeX/MathML annotations into LaTeX `$...$` / `$$...$$` before tag pruning."""
-    rewritten = 0
+    """Convert KaTeX/MathML annotations into LaTeX `$...$` / `$$...$$` once per container."""
+    rewritten, seen_ids = 0, set()
     for sel, block in (
         ("span.katex-display, div.katex-display, math[display='block']", True),
         ("span.katex, math, [data-latex], [data-math]", False),
     ):
         for node in list(tree.css(sel)):
-            tex = (
-                node.attributes.get("data-latex")
-                or node.attributes.get("data-math")
-                or ""
-            ).strip()
+            nid = getattr(node, "mem_id", id(node))
+            if nid in seen_ids:
+                continue
+            parent = getattr(node, "parent", None)
+            while parent is not None and getattr(parent, "mem_id", id(parent)) not in seen_ids:
+                parent = getattr(parent, "parent", None)
+            if parent is not None:
+                continue
+            tex = (node.attributes.get("data-latex") or node.attributes.get("data-math") or "").strip()
             if not tex:
                 ann = node.css_first("annotation[encoding*='tex'], annotation")
-                if ann is not None:
-                    tex = (ann.text(deep=True) or "").strip()
+                tex = (ann.text(deep=True) or "").strip() if ann is not None else ""
             if tex:
+                seen_ids.add(nid)
                 delim = "$$" if block else "$"
                 node.replace_with(f" {delim}{tex}{delim} ")
                 rewritten += 1
@@ -79,22 +83,17 @@ def distill_single_pass(
         return {"title": "", "markdown": "", "text": "", "links": [], "meta": {}}
 
     from crawl.hydration import extract_hydration_markdown
-    from crawl.models import _query_bm25_prune_markdown, estimate_boilerplate_ratio, normalize_url
+    from crawl.models import _query_bm25_prune_markdown, estimate_boilerplate_ratio, normalize_href_fast, origin_of_base
 
-    title = ""
-    links: list[str] = []
-    seen_links: set[str] = set()
-    cleaned_html = html
-    has_semantic_main = False
-    math_count = 0
+    title, links, seen_links, seen_raw = "", [], set(), set()
+    cleaned_html, tree_plain_text, has_semantic_main, math_count = html, "", False, 0
 
-    # 1. Hydration check first on Next.js / JSON-LD / RSC pages (before stripping <script>)
     h_md, h_txt, h_kind = "", "", ""
     if ("ld+json" in html[:60000] or "__NEXT_DATA__" in html[:80000] or "__next_f.push" in html or extra_chunks):
         with contextlib.suppress(Exception):
             h_md, h_txt, h_kind = extract_hydration_markdown(html, url, extra_chunks=extra_chunks, min_chars=120)
 
-    # 2. Single-pass Lexbor tree: extract title, links, preserve KaTeX, and prune boilerplate
+    base_origin = origin_of_base(url)
     with contextlib.suppress(Exception):
         from selectolax.lexbor import LexborHTMLParser
 
@@ -104,9 +103,10 @@ def distill_single_pass(
             title = re.sub(r"\s+", " ", (tnode.text(deep=True) or "")).strip()[:300]
         for anode in tree.css("a[href]"):
             href = anode.attributes.get("href") or ""
-            if not href or href.startswith("#"):
+            if not href or href[0] == "#" or href in seen_raw:
                 continue
-            norm = normalize_url(href, url)
+            seen_raw.add(href)
+            norm = normalize_href_fast(href, base_origin, url)
             if norm and norm not in seen_links:
                 seen_links.add(norm)
                 links.append(norm)
@@ -118,20 +118,22 @@ def distill_single_pass(
             for node in list(tree.css("[class], [id]")):
                 if node.tag in ("body", "html", "main", "article"):
                     continue
-                cls_id = f"{node.attributes.get('class', '')} {node.attributes.get('id', '')}".strip()
-                if cls_id and _NOISE_ATTR_RE.search(cls_id):
+                cls, nid_attr = node.attributes.get("class") or "", node.attributes.get("id") or ""
+                if (cls and _NOISE_ATTR_RE.search(cls)) or (nid_attr and _NOISE_ATTR_RE.search(nid_attr)):
                     if len((node.text(deep=True, separator=" ") or "").strip()) < 1200:
                         node.decompose()
+            main_node = None
             for sel in ("article", "main", "[role='main']"):
                 mains = tree.css(sel)
                 if mains:
-                    best = max(mains, key=lambda n: len((n.text(deep=True, separator=" ") or "").strip()))
-                    if len((best.text(deep=True, separator=" ") or "").strip()) >= 80:
-                        cleaned_html = best.html or html
-                        has_semantic_main = True
+                    best_len, best = max((len((n.text(deep=True, separator=" ") or "").strip()), n) for n in mains)
+                    if best_len >= 80:
+                        main_node, cleaned_html, has_semantic_main = best, (best.html or html), True
                         break
             if not has_semantic_main and tree.body and tree.body.html:
-                cleaned_html = tree.body.html
+                main_node, cleaned_html = tree.body, tree.body.html
+            if main_node is not None:
+                tree_plain_text = re.sub(r"\s+", " ", (main_node.text(deep=True, separator=" ") or "")).strip()
 
     md = ""
     txt = ""
@@ -149,7 +151,7 @@ def distill_single_pass(
                 bp = estimate_boilerplate_ratio(cand, "")
                 if has_semantic_main or math_count > 0 or bp <= 0.28:
                     md = cand
-                    txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned_html)).strip()
+                    txt = tree_plain_text or re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned_html)).strip()
 
     # 4. Hydration promotion when richer or when DOM shell was sparse
     if h_md and (not md or len(md) < 120 or (h_kind in ("jsonld", "next_data", "rsc_flight") and len(h_txt) > len(txt) * 1.15)):
@@ -185,10 +187,10 @@ def distill_single_pass(
                 cand = re.sub(r"\n{3,}", "\n\n", str(getattr(res, "content", res) or "")).strip()
         if len(cand) > len(md):
             md = cand
-            txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned_html)).strip()
+            txt = tree_plain_text or re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned_html)).strip()
             distill_mode = "rust_short_snippet"
     if not txt:
-        txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned_html)).strip()
+        txt = tree_plain_text or re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", cleaned_html)).strip()
     if query and md:
         md = _query_bm25_prune_markdown(md, query)
 

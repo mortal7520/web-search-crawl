@@ -43,18 +43,19 @@ def _same_registrable_site(host_a: str, host_b: str) -> bool:
     return len(pa) >= 2 and len(pb) >= 2 and pa[-2:] == pb[-2:]
 
 
+_SHADOW_INIT_SQL = (
+    """CREATE TABLE IF NOT EXISTS shadow_routes (
+        domain TEXT NOT NULL, page_skeleton TEXT NOT NULL, method TEXT NOT NULL,
+        api_template TEXT NOT NULL, accept_hdr TEXT DEFAULT 'application/json',
+        extra_headers_json TEXT DEFAULT '{}', hits INT DEFAULT 0, failures INT DEFAULT 0,
+        active INT DEFAULT 1, updated_at REAL NOT NULL, PRIMARY KEY (domain, page_skeleton)
+    )""",
+)
+
+
 def _open_db(db_path: str | Path | None = None) -> sqlite3.Connection:
     p = Path(db_path) if db_path else Path(os.environ.get("WSC_SHADOW_DB") or DEFAULT_SHADOW_DB)
-    conn = connect_wal(p)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS shadow_routes (
-            domain TEXT NOT NULL, page_skeleton TEXT NOT NULL, method TEXT NOT NULL,
-            api_template TEXT NOT NULL, accept_hdr TEXT DEFAULT 'application/json',
-            extra_headers_json TEXT DEFAULT '{}', hits INT DEFAULT 0, failures INT DEFAULT 0,
-            active INT DEFAULT 1, updated_at REAL NOT NULL, PRIMARY KEY (domain, page_skeleton)
-        )"""
-    )
-    return conn
+    return connect_wal(p, owner="shadow_api", init_sql=_SHADOW_INIT_SQL)
 
 
 def _path_skeleton_and_vars(url: str) -> tuple[str, str, dict[str, str]]:
@@ -206,9 +207,10 @@ def replay_shadow_route(url: str, *, timeout: float = 12.0, proxy: str | None = 
                 md, plain = f"```json\n{txt_raw[:120000]}\n```", txt_raw
             if md:
                 signals = parse_content_signals_headers(resp_hdrs)
-                with _DB_LOCK, contextlib.suppress(Exception):
-                    c2 = _open_db(p_file)
-                    c2.execute("UPDATE shadow_routes SET hits = hits + 1, failures = 0, updated_at = ? WHERE domain = ? AND page_skeleton = ?", (time.time(), dom, skel))
+                if failures > 0:
+                    with _DB_LOCK, contextlib.suppress(Exception):
+                        c2 = _open_db(p_file)
+                        c2.execute("UPDATE shadow_routes SET failures = 0, updated_at = ? WHERE domain = ? AND page_skeleton = ?", (time.time(), dom, skel))
                 return FetchOutcome(url=url, final_url=final_u, status=status, engine="http:shadow_api_replay", markdown=md, text=plain, raw_bytes=raw_bytes, headers=resp_hdrs, meta={"shadow_api_url": target_api, "hydration_source": "shadow_api_replay"}, signals=signals, elapsed_ms=round((time.time() - t0) * 1000.0, 2))
         with _DB_LOCK, contextlib.suppress(Exception):
             c2 = _open_db(p_file)

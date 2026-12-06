@@ -556,11 +556,13 @@ async def _run_pool(
 
     def publish(url, depth, p):
         usable = p.ok() and not looks_challenged(p.status, p.html, p.text)
-        sh64 = cond_cache.simhash64(p.text or p.markdown or "") if usable else ""
+        body_text = (p.text or p.markdown or "").strip()
+        sh64 = cond_cache.simhash64(body_text) if usable else ""
         result = None
         with frontier.publish_claim(url, lease_token):
             if usable:
-                if frontier.has_similar_content(sh64):
+                # Guard against 64-bit bag-of-words SimHash false positives on short/templated pages (<400 chars)
+                if len(body_text) >= 400 and frontier.has_similar_content(sh64, max_hamming=2):
                     frontier.mark(url, "skip", p.engine, p.title, err="simhash_near_dup", simhash=sh64)
                 else:
                     idx = frontier.next_index()
@@ -568,16 +570,17 @@ async def _run_pool(
                     frontier.mark(url, "done", p.engine, p.title, digest, simhash=sh64)
                     frontier.save_page(url, path, digest, len(p.markdown or p.text))
                     result = {**p.brief(), "path": path}
-                if depth > 0:
+                if depth > 0 and p.links:
                     focus_q = kw.get("query")
-                    for lk in p.links:
-                        if kw.get("same_domain") and domain_of(lk) != domain_of(url):
-                            continue
-                        if inc_re and not inc_re.search(lk):
-                            continue
-                        if exc_re and exc_re.search(lk):
-                            continue
-                        frontier.add(lk, depth - 1, query=focus_q)
+                    same_dom = domain_of(url) if kw.get("same_domain") else ""
+                    new_links = [
+                        lk for lk in p.links
+                        if (not same_dom or domain_of(lk) == same_dom)
+                        and (not inc_re or inc_re.search(lk))
+                        and (not exc_re or not exc_re.search(lk))
+                    ]
+                    if new_links:
+                        frontier.add_many(new_links, depth - 1, query=focus_q)
             else:
                 err_msg = p.error or "challenge_or_empty"
                 if p.status in (429, 503):

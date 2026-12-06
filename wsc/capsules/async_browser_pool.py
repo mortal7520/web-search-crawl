@@ -94,11 +94,15 @@ class AsyncMultiplexedBrowserPool:
         assert self._browser_lock is not None
         launch_kw, eff_proxy = build_chromium_launch_kwargs(proxy)
         async with self._browser_lock:
-            if self._browser is not None and (
-                self._since_launch >= self.max_contexts
-                or eff_proxy != self._browser_proxy
-                or (hasattr(self._browser, "is_connected") and not self._browser.is_connected())
-            ):
+            disconnected = bool(self._browser is not None and hasattr(self._browser, "is_connected") and not self._browser.is_connected())
+            if self._browser is not None and (disconnected or self._since_launch >= self.max_contexts or eff_proxy != self._browser_proxy):
+                if not disconnected and self._inflight_fetches > 1:
+                    if eff_proxy != self._browser_proxy:
+                        dl = time.monotonic() + 15.0
+                        while self._inflight_fetches > 1 and time.monotonic() < dl:
+                            await asyncio.sleep(0.05)
+                    else:
+                        return self._browser
                 await self._close_browser_locked()
             if self._browser is None:
                 ensure_playwright_env()

@@ -101,6 +101,42 @@ class LocalKnowledgeGraph:
             )"""
         )
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_ep_chunk ON entity_passages(chunk_id)")
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS entity_tokens (
+                token TEXT NOT NULL,
+                entity_id INT NOT NULL,
+                PRIMARY KEY (token, entity_id)
+            )"""
+        )
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_et_token ON entity_tokens(token)")
+        self._tokens_checked = False
+
+    @staticmethod
+    def _entity_index_tokens(norm_key: str) -> list[str]:
+        toks = [t for t in re.findall(r"[a-z0-9_-]{2,}|[\u4e00-\u9fff]{2,6}", norm_key) if len(t) >= 2]
+        if norm_key and norm_key not in toks:
+            toks.append(norm_key)
+        return list(dict.fromkeys(toks))
+
+    def _ensure_token_index_locked(self) -> None:
+        if self._tokens_checked:
+            return
+        self._tokens_checked = True
+        has_tok = self.db.execute("SELECT 1 FROM entity_tokens LIMIT 1").fetchone()
+        if has_tok is not None:
+            return
+        rows = self.db.execute("SELECT id, norm_key FROM entities").fetchall()
+        if not rows:
+            return
+        pairs: list[tuple[str, int]] = []
+        for eid, nk in rows:
+            for tok in self._entity_index_tokens(str(nk or "")):
+                pairs.append((tok, int(eid)))
+        if pairs:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO entity_tokens(token, entity_id) VALUES (?, ?)",
+                pairs,
+            )
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:
@@ -119,7 +155,14 @@ class LocalKnowledgeGraph:
             "INSERT INTO entities(canonical_name, norm_key, entity_type, aliases_json, updated_at) VALUES (?, ?, ?, '[]', ?)",
             (clean, norm, etype, time.time()),
         )
-        return int(cur.lastrowid)
+        eid = int(cur.lastrowid)
+        toks = self._entity_index_tokens(norm)
+        if toks:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO entity_tokens(token, entity_id) VALUES (?, ?)",
+                [(t, eid) for t in toks],
+            )
+        return eid
 
     def ingest_chunk(
         self,
@@ -181,17 +224,34 @@ class LocalKnowledgeGraph:
         return {"entities": len(eid_map), "edges": edge_cnt}
 
     def _match_seed_entities(self, query: str) -> list[int]:
-        q_low = str(query or "").lower()
-        toks = set(re.findall(r"[a-z0-9_-]{2,}|[\u4e00-\u9fff]{2,6}", q_low))
+        q_low = str(query or "").strip().lower()
+        toks = list(dict.fromkeys(re.findall(r"[a-z0-9_-]{2,}|[\u4e00-\u9fff]{2,6}", q_low)))
         if not toks:
             return []
         with self._lock:
-            rows = self.db.execute("SELECT id, norm_key FROM entities").fetchall()
-        seeds: list[int] = []
-        for eid, nk in rows:
-            if nk in q_low or any(t in nk or nk in t for t in toks if len(t) >= 3):
-                seeds.append(int(eid))
-        return seeds
+            self._ensure_token_index_locked()
+            scores: dict[int, float] = {}
+            # 1. Exact norm_key hits (highest weight)
+            cand_keys = list(dict.fromkeys([q_low, *toks]))[:64]
+            ph_k = ",".join("?" for _ in cand_keys)
+            for (eid,) in self.db.execute(
+                f"SELECT id FROM entities WHERE norm_key IN ({ph_k})",
+                cand_keys,
+            ).fetchall():
+                ei = int(eid)
+                scores[ei] = scores.get(ei, 0.0) + 3.0
+            # 2. Indexed token equality hits (no O(N) scan and no substring explosion like 'node1' -> 'node1000')
+            tok_slice = toks[:64]
+            ph_t = ",".join("?" for _ in tok_slice)
+            for (eid,) in self.db.execute(
+                f"SELECT entity_id FROM entity_tokens WHERE token IN ({ph_t})",
+                tok_slice,
+            ).fetchall():
+                ei = int(eid)
+                scores[ei] = scores.get(ei, 0.0) + 1.0
+        # Deterministic ordering: highest token overlap score first, then entity_id ascending
+        ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+        return [eid for eid, _ in ranked[:64]]
 
     def cte_neighbors(self, entity_query: str, *, max_hops: int = 2) -> list[dict[str, Any]]:
         """SQLite recursive CTE multi-hop neighborhood fallback."""

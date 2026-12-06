@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 
 from core.net_guard import NetGuardError, scrub_credentials, validate_public_url
 from wsc.contracts import parse_content_signals_headers
-from ..models import Page, UA_DEFAULT, extract_links, html_title, looks_challenged, looks_js_only, to_markdown
+from ..models import Page, UA_DEFAULT, html_title, looks_challenged, looks_js_only, to_markdown, to_markdown_with_links
 
 RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -202,14 +202,15 @@ def _try_alt_tls(
 
                 body = raw_bytes.decode("utf-8", errors="replace")
                 out = Page(url=url, status=status, engine=f"http:{bk}")
-                if "json" in ctype.lower():
+                if "text/markdown" in ctype.lower() or "text/x-markdown" in ctype.lower():
+                    out.markdown = out.text = body.strip()
+                elif "json" in ctype.lower():
                     out.markdown = "```json\n" + body[:200000] + "\n```"
                     out.text = body
                 else:
                     out.html = body
                     out.title = html_title(body)
-                    out.markdown, out.text = to_markdown(body, cur, query=query)
-                    out.links = extract_links(body, cur)
+                    out.markdown, out.text, out.links = to_markdown_with_links(body, cur, query=query)
                 out.meta["content_type"] = ctype
                 out.meta["final_url"] = cur
                 out.meta["resolved_ips"] = ips
@@ -348,6 +349,14 @@ def run(
             return alt_explicit
 
     try:
+        # Avoid curl_cffi eagerly pulling markdownify -> bs4 -> soupsieve -> lxml (+141ms cold import & RAM)
+        import sys as _sys
+        import types as _types
+
+        if "markdownify" not in _sys.modules:
+            _md_stub = _types.ModuleType("markdownify")
+            _md_stub.markdownify = lambda *a, **k: ""
+            _sys.modules["markdownify"] = _md_stub
         from curl_cffi import CurlOpt, requests as cr
     except ImportError as exc:
         p.error = f"curl_cffi missing: {exc}"
@@ -382,7 +391,9 @@ def run(
                     sch, host, port = cur_origin
                     origin_key = f"{sch}://{host}:{port}"
                     with tp_mod.CURL_POOL.borrow() as sess, tp_mod.H2_TRACKER.acquire_stream(origin_key):
-                        tp_mod.CURL_POOL.apply_ip_pin(sess, host, port, ips[0])
+                        pin_opts = tp_mod.CURL_POOL.apply_ip_pin(sess, host, port, ips[0])
+                        if pin_opts:
+                            kw["curl_options"] = pin_opts
                         r = sess.get(cur, **kw)
                         tp_mod.H2_TRACKER.record_protocol(origin_key, getattr(r, "http_version", 2))
                         raw_bytes = _read_bounded_response(r, max_bytes=max_bytes) if not (300 <= r.status_code < 400) else b""
@@ -434,8 +445,7 @@ def run(
                 else:
                     p.html = body
                     p.title = html_title(body)
-                    p.markdown, p.text = to_markdown(body, str(r.url), query=query)
-                    p.links = extract_links(body, str(r.url))
+                    p.markdown, p.text, p.links = to_markdown_with_links(body, str(r.url), query=query)
                     # Next.js App Router RSC:1 pure-HTTP Flight upgrade when HTML shell is sparse
                     if edge_mod and tp_mod and cr_unpatched and p.ok() and looks_js_only(p.html, p.text) and edge_mod.supports_nextjs_rsc_flight(resp_hdr_map, body):
                         with contextlib.suppress(Exception), tp_mod.CURL_POOL.borrow() as rsc_sess:

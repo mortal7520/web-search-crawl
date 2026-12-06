@@ -19,12 +19,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import gc
+import hashlib
 import io
 import json
 import os
 import re
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -44,11 +47,75 @@ from core.net_guard import (  # noqa: E402
     scrub_credentials,
     validate_public_url,
 )
-from crawl import crawl as C  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 
 ensure_utf8_stdio()
 mcp = MCPServer("crawl-kit")
+
+_CRAWL_MOD = None
+_CRAWL_LOCK = threading.Lock()
+_IDLE_LOCK = threading.Lock()
+_IDLE_TIMER: threading.Timer | None = None
+_LAST_ACTIVITY = time.monotonic()
+
+
+def _get_crawl():
+    """Lazy-load crawl.crawl on first tool call to keep idle MCP startup footprint minimal."""
+    global _CRAWL_MOD
+    if _CRAWL_MOD is None:
+        with _CRAWL_LOCK:
+            if _CRAWL_MOD is None:
+                from crawl import crawl as _crawl_mod
+                _CRAWL_MOD = _crawl_mod
+    return _CRAWL_MOD
+
+
+def _trim_process_memory() -> None:
+    """Reclaim idle browsers, SQLite caches, Python cycles, and Windows working set."""
+    with contextlib.suppress(Exception):
+        if "wsc.capsules.async_browser_pool" in sys.modules:
+            sys.modules["wsc.capsules.async_browser_pool"].close_browser_pool()
+    with contextlib.suppress(Exception):
+        if "crawl.engines.ego_lite_engine" in sys.modules:
+            sys.modules["crawl.engines.ego_lite_engine"].close_worker()
+    with contextlib.suppress(Exception):
+        if "core.sqlite_util" in sys.modules:
+            sys.modules["core.sqlite_util"].close_all()
+    gc.collect()
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            import ctypes
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            ctypes.windll.kernel32.SetProcessWorkingSetSize(handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+
+
+def _touch_activity() -> None:
+    global _IDLE_TIMER, _LAST_ACTIVITY
+    _LAST_ACTIVITY = time.monotonic()
+    idle_sec = float(os.environ.get("WSC_MCP_IDLE_RECLAIM_SEC", "180") or "180")
+    if idle_sec <= 0:
+        return
+    with _IDLE_LOCK:
+        if _IDLE_TIMER is not None:
+            _IDLE_TIMER.cancel()
+        t = threading.Timer(idle_sec, _idle_reclaim_callback, args=(idle_sec,))
+        t.daemon = True
+        t.start()
+        _IDLE_TIMER = t
+
+
+def _idle_reclaim_callback(idle_sec: float) -> None:
+    if (time.monotonic() - _LAST_ACTIVITY) >= idle_sec * 0.9:
+        _trim_process_memory()
+
+
+def _spool_markdown(url: str, body: str) -> str:
+    spool_dir = Path(os.environ.get("WSC_OUT_ROOT", str(WORK_DIR))).resolve() / "_mcp_spool"
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(f"{url}|{len(body)}".encode("utf-8", "ignore")).hexdigest()[:12]
+    target = spool_dir / f"fetch_{digest}.md"
+    target.write_text(body, encoding="utf-8", errors="replace")
+    return str(target)
 
 _ALLOWED_DOC_EXTS = frozenset({
     ".pdf", ".docx", ".xlsx", ".pptx", ".html", ".htm", ".md", ".txt", ".csv", ".rtf", ".epub",
@@ -96,14 +163,17 @@ async def crawl_fetch(
     max_chars: int = DEFAULT_MAX_CHARS,
     query: str | None = None,
     use_cache: bool = True,
+    save_to_file: bool = False,
 ) -> str:
-    """Fetch one public URL and return clean Markdown + structured metadata."""
+    """Fetch one public URL and return clean Markdown + structured metadata (or file path if save_to_file=True)."""
+    _touch_activity()
     try:
-        if engine not in C.SUPPORTED_ENGINES:
+        crawl_mod = _get_crawl()
+        if engine not in crawl_mod.SUPPORTED_ENGINES:
             return dumps_json(err_envelope(f"Unsupported engine '{engine}'", state="rejected"))
         p = await asyncio.wait_for(
             asyncio.to_thread(
-                C.fetch,
+                crawl_mod.fetch,
                 url,
                 engine=engine,
                 wait=wait,
@@ -115,9 +185,10 @@ async def crawl_fetch(
             ),
             timeout=120.0,
         )
-        challenged = C.looks_challenged(p.status, p.html, p.text)
+        challenged = crawl_mod.looks_challenged(p.status, p.html, p.text)
+        full_body = p.markdown or p.text or ""
         capped = max(1, min(int(max_chars), 200000))
-        body, trunc = cap_text(p.markdown or p.text or "", capped)
+        body, trunc = cap_text(full_body, capped)
         env = {
             **p.brief(),
             "ok": p.ok() and not challenged,
@@ -125,6 +196,13 @@ async def crawl_fetch(
             "truncated": trunc,
             "fallback_chain": p.meta.get("fallback_chain", []),
         }
+        if save_to_file or (trunc and len(full_body) > capped):
+            spool_path = _spool_markdown(p.url or url, full_body)
+            env["spool_file"] = spool_path
+            env["total_chars"] = len(full_body)
+            if save_to_file:
+                preview, _ = cap_text(full_body, min(1200, capped))
+                return dumps_json(env) + "\n\n" + preview
         return dumps_json(env) + "\n\n" + body
     except asyncio.TimeoutError:
         return _timeout_err(120.0)
@@ -164,8 +242,10 @@ async def crawl_batch(
             private=False,
             quiet=True,
         )
+        _touch_activity()
+        crawl_mod = _get_crawl()
         buf = io.StringIO()
-        code = await asyncio.wait_for(asyncio.to_thread(lambda: (_run_capture(C.cmd_batch, ns, buf))), timeout=300.0)
+        code = await asyncio.wait_for(asyncio.to_thread(lambda: (_run_capture(crawl_mod.cmd_batch, ns, buf))), timeout=300.0)
         return buf.getvalue() or dumps_json({"ok": code == 0})
     except asyncio.TimeoutError:
         return _timeout_err(300.0)
@@ -227,8 +307,10 @@ async def crawl_site(
             quiet=True,
             query=query,
         )
+        _touch_activity()
+        crawl_mod = _get_crawl()
         buf = io.StringIO()
-        code = await asyncio.wait_for(asyncio.to_thread(_run_capture, C.cmd_crawl, ns, buf), timeout=300.0)
+        code = await asyncio.wait_for(asyncio.to_thread(_run_capture, crawl_mod.cmd_crawl, ns, buf), timeout=300.0)
         return buf.getvalue() or dumps_json({"ok": code == 0})
     except asyncio.TimeoutError:
         return _timeout_err(300.0)
@@ -255,8 +337,10 @@ async def crawl_map(url: str, max_urls: int = 200, same_domain: bool = True) -> 
             stealth=False,
             private=False,
         )
+        _touch_activity()
+        crawl_mod = _get_crawl()
         buf = io.StringIO()
-        await asyncio.wait_for(asyncio.to_thread(_run_capture, C.cmd_map, ns, buf), timeout=300.0)
+        await asyncio.wait_for(asyncio.to_thread(_run_capture, crawl_mod.cmd_map, ns, buf), timeout=300.0)
         raw = buf.getvalue()
         try:
             return dumps_json(json.loads(raw), max_chars=50000)
@@ -277,15 +361,17 @@ async def crawl_extract(
     wait: float | None = None,
 ) -> str:
     """Extract structured CSS selector tables (`title=h1; link=a@href`) or JSON-LD."""
+    _touch_activity()
     try:
-        p = await asyncio.wait_for(asyncio.to_thread(C.fetch, url, engine=engine, fmt="html", wait=wait), timeout=120.0)
+        crawl_mod = _get_crawl()
+        p = await asyncio.wait_for(asyncio.to_thread(crawl_mod.fetch, url, engine=engine, fmt="html", wait=wait), timeout=120.0)
         if not p.ok():
             return dumps_json(err_envelope(p.error or "fetch failed", url=url))
         out: dict = {"ok": True, "url": p.url, "engine": p.engine, "title": p.title}
         if css:
-            out["rows"] = C.extract_css(p.html or "", C.parse_css_spec(css), p.url)[:200]
+            out["rows"] = crawl_mod.extract_css(p.html or "", crawl_mod.parse_css_spec(css), p.url)[:200]
         if jsonld:
-            out["jsonld"] = C.extract_jsonld(p.html or "")[:10]
+            out["jsonld"] = crawl_mod.extract_jsonld(p.html or "")[:10]
         if not css and not jsonld:
             out["markdown"], _ = cap_text(p.markdown)
         return dumps_json(out, max_chars=60000)
@@ -318,10 +404,12 @@ async def crawl_doc(
                 return dumps_json(err_envelope(f"Disallowed document extension '{resolved.suffix}'", state="rejected"))
             raw_src = str(resolved)
 
+        _touch_activity()
+        crawl_mod = _get_crawl()
         capped = max(1, min(int(max_chars), 200000))
         ns = argparse.Namespace(src=raw_src, out=None, timeout=120, backend=backend, doc_deep=doc_deep, private=False, quiet=True)
         buf = io.StringIO()
-        code = await asyncio.wait_for(asyncio.to_thread(_run_capture, C.cmd_doc, ns, buf), timeout=300.0)
+        code = await asyncio.wait_for(asyncio.to_thread(_run_capture, crawl_mod.cmd_doc, ns, buf), timeout=300.0)
         body, trunc = cap_text(buf.getvalue(), capped)
         return dumps_json({"ok": code == 0, "truncated": trunc, "src": src}, indent=None) + "\n\n" + body
     except asyncio.TimeoutError:
@@ -335,10 +423,12 @@ async def crawl_doc(
 @mcp.tool()
 async def crawl_media(url: str, captions: bool = False, langs: str = "zh.*,en.*") -> str:
     """Extract video/audio metadata or download subtitles via yt-dlp."""
+    _touch_activity()
     try:
+        crawl_mod = _get_crawl()
         ns = argparse.Namespace(url=url, captions=captions, langs=langs, out=None, timeout=180)
         buf = io.StringIO()
-        code = await asyncio.wait_for(asyncio.to_thread(_run_capture, C.cmd_media, ns, buf), timeout=300.0)
+        code = await asyncio.wait_for(asyncio.to_thread(_run_capture, crawl_mod.cmd_media, ns, buf), timeout=300.0)
         return dumps_json({"ok": code == 0, "out": buf.getvalue()[:20000]})
     except asyncio.TimeoutError:
         return _timeout_err(300.0)
@@ -367,8 +457,10 @@ async def crawl_search_and_fetch(
             timeout=45,
             private=False,
         )
+        _touch_activity()
+        crawl_mod = _get_crawl()
         buf = io.StringIO()
-        await asyncio.wait_for(asyncio.to_thread(_run_capture, C.cmd_search, ns, buf), timeout=300.0)
+        await asyncio.wait_for(asyncio.to_thread(_run_capture, crawl_mod.cmd_search, ns, buf), timeout=300.0)
         raw = buf.getvalue()
         try:
             return dumps_json(json.loads(raw), max_chars=60000)
@@ -427,9 +519,11 @@ async def crawl_browser_audit(url: str = "https://example.com/", engine: str = "
 @mcp.tool()
 async def crawl_doctor() -> str:
     """Report health status for all crawler engines, anti-detect browsers, and helpers."""
+    _touch_activity()
     try:
+        crawl_mod = _get_crawl()
         buf = io.StringIO()
-        await asyncio.wait_for(asyncio.to_thread(_run_capture, C.cmd_doctor, None, buf), timeout=120.0)
+        await asyncio.wait_for(asyncio.to_thread(_run_capture, crawl_mod.cmd_doctor, None, buf), timeout=120.0)
         return buf.getvalue()
     except asyncio.TimeoutError:
         return _timeout_err(120.0)

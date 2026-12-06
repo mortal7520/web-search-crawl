@@ -202,8 +202,6 @@ def lookup(
             fetched_at = float(row[12] or 0.0)
             ttl_sec = float(row[13] or 0.0)
             fresh = 0 <= cur_now - fetched_at < ttl_sec
-            if fresh:
-                conn.execute("UPDATE cond_cache SET hits = hits + 1 WHERE url_norm = ?", (norm,))
         return {
             "fresh": fresh,
             "etag": str(row[1] or ""),
@@ -266,12 +264,12 @@ def store(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Store a public successful Page with SHA-256 + SimHash change detection."""
+    if not is_enabled(db_path) or not page.ok() or not page.content_signals.allow_persistent_storage:
+        return {"stored": False, "content_changed": True, "sha256": "", "simhash64": "", "prev_sha256": ""}
     body_for_hash = page.markdown or page.text or ""
     digest = hashlib.sha256(body_for_hash.encode("utf-8", "ignore")).hexdigest()
     sh64 = simhash64(page.text or page.markdown or "")
     res = {"stored": False, "content_changed": True, "sha256": digest, "simhash64": sh64, "prev_sha256": ""}
-    if not is_enabled(db_path) or not page.ok() or not page.content_signals.allow_persistent_storage:
-        return res
     norm = normalize_url(page.url) or page.url
     eff_ttl = float(ttl_sec if ttl_sec is not None else adaptive_ttl_for_url(norm))
     cur_now = float(time.time() if now is None else now)

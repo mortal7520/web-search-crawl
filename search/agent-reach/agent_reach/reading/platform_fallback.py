@@ -57,6 +57,42 @@ def exa_records(obj, *, tool_error):
     return rows
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_CN_SITES = (
+    ".cn", "zhihu.com", "weibo.com", "bilibili.com", "xiaohongshu.com",
+    "douyin.com", "baidu.com", "v2ex.com", "csdn.net", "juejin.cn",
+    "cnblogs.com", "gitee.com", "163.com", "qq.com", "toutiao.com",
+)
+_BING_CN_SEO_NOISE = ("蜘蛛纸牌", "搜狗输入法", "金山毒霸", "2345网址导航", "360安全卫士")
+
+
+def _should_use_bing_cn(query: str, language: str | None, site: str | None) -> bool:
+    if _CJK_RE.search(query or ""):
+        return True
+    if language and str(language).strip().lower().startswith("zh"):
+        return True
+    if site:
+        s = str(site).strip().lower().lstrip(".")
+        if any(s == dom or s.endswith("." + dom.lstrip(".")) or (dom.startswith(".") and s.endswith(dom)) for dom in _CN_SITES):
+            return True
+    return False
+
+
+def _filter_bing_cn_rows(raw: list[dict], query: str) -> list[dict]:
+    if not raw:
+        return []
+    q_low = (query or "").lower()
+    cleaned = []
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        title = str(row.get("title") or "")
+        if any(bad in title and bad not in q_low for bad in _BING_CN_SEO_NOISE):
+            continue
+        cleaned.append(row)
+    return cleaned
+
+
 def _race_tier1_engines(racers, *, site, fallback_states):
     """Race free Tier-1 engines concurrently with up to 0.8s priority grace for open-websearch."""
     engine_failures: dict[str, dict] = {}
@@ -216,11 +252,22 @@ def _search_web_with_fallback(query, *, site=None, after=None, before=None, lang
             return cli_raw, _attach_fallback_failures(dict(cli_meta), engine_failures)
 
     # Stage 2: Parallel race across fast free Tier-1 engines (0.8s priority grace for open-websearch).
-    racers = (
+    # Gate bing-cn RSS to CJK/zh/CN-site queries so English technical queries never fall back to Chinese SEO noise.
+    racers_list = [
         ('open-websearch', lambda: open_websearch(query, site=site, limit=min(limit * page, 50)), False),
         ('ddgs', lambda: search_registry.fetch_protocol('engines', q_eff, after=after, before=before, language=language, limit=limit, page=page), True),
-        ('bing-cn', lambda: search_registry.fetch_protocol('bing-cn', q_eff, after=after, before=before, language=language, limit=limit, page=page), True),
-    )
+    ]
+    if _should_use_bing_cn(query, language, site):
+        def _fetch_bing_cn_guarded():
+            rows_b, extra_b = search_registry.fetch_protocol(
+                'bing-cn', q_eff, after=after, before=before, language=language, limit=limit, page=page,
+            )
+            return _filter_bing_cn_rows(rows_b, query), extra_b
+
+        racers_list.append(('bing-cn', _fetch_bing_cn_guarded, True))
+    else:
+        engine_failures['bing-cn'] = {'state': 'skipped', 'reason': 'non-CJK query excluded from bing-cn RSS'}
+    racers = tuple(racers_list)
     winner, race_failures, race_empty = race_engines(racers, site=site, fallback_states=fallback_states)
     engine_failures.update(race_failures)
     any_clean_empty = any_clean_empty or race_empty

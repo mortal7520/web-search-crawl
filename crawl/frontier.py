@@ -265,8 +265,9 @@ def _recover_jsonl_tail(path: Path, offset: int, anchor: bytes, damaged: bytes, 
     return quarantine
 
 
-def _append_jsonl_at(path: Path, offset: int, line: bytes) -> None:
+def _append_jsonl_at(path: Path, offset: int, line: bytes, *, durable: bool | None = None) -> None:
     """Complete a partially written line or acknowledge an already complete one."""
+    eff_durable = (os.environ.get("WSC_DURABLE", "1").strip().lower() not in {"0", "false"}) if durable is None else bool(durable)
     with path.open("a+b") as fh:
         if fh.seek(0, os.SEEK_END) < offset:
             raise ValueError("pages.jsonl ends before the recorded page offset")
@@ -277,7 +278,8 @@ def _append_jsonl_at(path: Path, offset: int, line: bytes) -> None:
         if len(existing) < len(line):
             fh.write(line[len(existing):])
         fh.flush()
-        os.fsync(fh.fileno())
+        if eff_durable:
+            os.fsync(fh.fileno())
 
 
 class LeaseLost(Exception):
@@ -458,6 +460,50 @@ class Frontier:
                 return True
             except sqlite3.Error:
                 return False
+
+    def add_many(
+        self,
+        urls: list[str] | tuple[str, ...],
+        depth: int,
+        *,
+        query: str | None = None,
+        filter_traps: bool = True,
+    ) -> int:
+        """Batch-insert discovered URLs in a single transaction with per-template bandit cache."""
+        if not urls:
+            return 0
+        now = time.time()
+        candidates: list[tuple[str, str, float]] = []
+        for u in urls:
+            if not u or (filter_traps and is_url_trap(u)):
+                continue
+            host = (urllib.parse.urlsplit(u).netloc or "").lower()
+            candidates.append((u, host, score_url(u, anchor_text="", query=query, depth=depth)))
+        if not candidates:
+            return 0
+        with self._lock:
+            bf = self._bandit()
+            tpl_bonus_cache: dict[str, float] = {}
+            rows: list[tuple[str, int, float, str, float]] = []
+            for u, host, base_prio in candidates:
+                bonus = 0.0
+                if bf is not None:
+                    tk = bf.url_template_key(u)
+                    if tk not in tpl_bonus_cache:
+                        tpl_bonus_cache[tk] = bf.sample_template_bonus(self.db, u)
+                    bonus = tpl_bonus_cache[tk]
+                rows.append((u, depth, now, host, base_prio + bonus))
+            try:
+                with self._transaction():
+                    self.db.executemany(
+                        """INSERT OR IGNORE INTO urls(
+                               url, depth, status, ts, attempts, host, priority, next_allowed_at
+                           ) VALUES(?, ?, 'pending', ?, 0, ?, ?, 0.0)""",
+                        rows,
+                    )
+                return len(rows)
+            except sqlite3.Error:
+                return 0
 
     def done_urls(self) -> set[str]:
         with self._lock:

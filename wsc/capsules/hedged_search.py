@@ -57,21 +57,22 @@ _PKG_HINTS = {
 }
 
 
+_CACHE_INIT_SQL = (
+    """CREATE TABLE IF NOT EXISTS search_cache (
+        cache_key TEXT PRIMARY KEY,
+        platform TEXT NOT NULL,
+        query_norm TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        ttl_sec REAL NOT NULL,
+        hits INT DEFAULT 0
+    )""",
+)
+
+
 def _open_cache_db(db_path: str | Path | None = None) -> sqlite3.Connection:
     p = Path(db_path) if db_path else Path(os.environ.get("WSC_SEARCH_CACHE_DB") or DEFAULT_SEARCH_CACHE_DB)
-    conn = connect_wal(p)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS search_cache (
-            cache_key TEXT PRIMARY KEY,
-            platform TEXT NOT NULL,
-            query_norm TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            created_at REAL NOT NULL,
-            ttl_sec REAL NOT NULL,
-            hits INT DEFAULT 0
-        )"""
-    )
-    return conn
+    return connect_wal(p, owner="hedged_search", init_sql=_CACHE_INIT_SQL)
 
 
 def make_search_cache_key(platform: str, query: str, extra: dict[str, Any] | None = None) -> str:
@@ -98,16 +99,15 @@ def lookup_search_cache(
     with _CACHE_LOCK:
         conn = _open_cache_db(p_file)
         row = conn.execute(
-            "SELECT payload_json, created_at, ttl_sec, hits FROM search_cache WHERE cache_key = ?",
+            "SELECT payload_json, created_at, ttl_sec FROM search_cache WHERE cache_key = ?",
             (key,),
         ).fetchone()
         if not row:
             return None
-        payload_s, created_at, row_ttl, hits = str(row[0]), float(row[1]), float(row[2]), int(row[3] or 0)
+        payload_s, created_at, row_ttl = str(row[0]), float(row[1]), float(row[2])
         eff_ttl = min(float(ttl_sec), row_ttl) if row_ttl > 0 else float(ttl_sec)
         if (now - created_at) > eff_ttl:
             return None
-        conn.execute("UPDATE search_cache SET hits = ? WHERE cache_key = ?", (hits + 1, key))
     try:
         obj = json.loads(payload_s)
         if isinstance(obj, dict):

@@ -13,6 +13,20 @@ _LOCK = threading.RLock()
 _CONNS: dict[str, sqlite3.Connection] = {}
 _OWNERS: dict[str, set[str]] = {}
 _INIT_HASHES: dict[str, set[int]] = {}
+_RESOLVED: dict[str, str] = {}
+
+
+def _resolve_key(path: str | Path) -> tuple[str, Path]:
+    raw = str(path)
+    key = _RESOLVED.get(raw)
+    if key is None:
+        p = Path(path).resolve()
+        key = str(p)
+        if len(_RESOLVED) > 2048:
+            _RESOLVED.clear()
+        _RESOLVED[raw] = key
+        return key, p
+    return key, Path(key)
 
 
 def open_wal(path: str | Path, *, busy_timeout_ms: int = 15000) -> sqlite3.Connection:
@@ -30,6 +44,10 @@ def open_wal(path: str | Path, *, busy_timeout_ms: int = 15000) -> sqlite3.Conne
                     raise
                 time.sleep(0.025)
         db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA cache_size=-32768")
+        with contextlib.suppress(sqlite3.Error):
+            db.execute("PRAGMA mmap_size=268435456")
         return db
     except BaseException:
         db.close()
@@ -44,18 +62,14 @@ def connect_wal(
     busy_timeout_ms: int = 10000,
 ) -> sqlite3.Connection:
     """Return a cached thread-safe SQLite WAL connection tagged with `owner` for isolated teardown."""
-    p = Path(path).resolve()
-    key = str(p)
+    key, p = _resolve_key(path)
+    conn = _CONNS.get(key)
+    if conn is not None and (not init_sql or hash(init_sql) in _INIT_HASHES.get(key, ())):
+        owners = _OWNERS.get(key)
+        if owners is not None and owner in owners:
+            return conn
     with _LOCK:
         conn = _CONNS.get(key)
-        if conn is not None:
-            try:
-                conn.execute("SELECT 1")
-            except sqlite3.Error:
-                _CONNS.pop(key, None)
-                _OWNERS.pop(key, None)
-                _INIT_HASHES.pop(key, None)
-                conn = None
         if conn is None:
             p.parent.mkdir(parents=True, exist_ok=True)
             conn = open_wal(p, busy_timeout_ms=busy_timeout_ms)

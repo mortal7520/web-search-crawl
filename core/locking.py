@@ -20,10 +20,11 @@ except ModuleNotFoundError as exc:
     file_lock = import_module("search.agent-reach.managed.wsc_filelock").file_lock
 
 
-def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8") -> Path:
+def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8", durable: bool | None = None) -> Path:
     """Atomically write UTF-8 text via temp file + os.replace (with Windows AV/sharing retry)."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    eff_durable = (os.environ.get("WSC_DURABLE", "1").strip().lower() not in {"0", "false"}) if durable is None else bool(durable)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -34,7 +35,8 @@ def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8") -
             fd = -1
             handle.write(text)
             handle.flush()
-            os.fsync(handle.fileno())
+            if eff_durable:
+                os.fsync(handle.fileno())
         last_err: OSError | None = None
         for attempt in range(5):
             try:

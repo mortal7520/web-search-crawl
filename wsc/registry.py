@@ -56,6 +56,7 @@ class CapsuleRegistry:
         self._statuses: dict[str, SlotStatus] = {}
         self._plugins_by_id: dict[str, Any] = {}
         self._modules_by_id: dict[str, Any] = {}
+        self._loaded_ids: set[str] = set()
         self._detached_plugins: list[Any] = []
         self._last_env_sig: tuple[str, str] = ("", "")
         self.reload()
@@ -66,6 +67,57 @@ class CapsuleRegistry:
     def _sync_env_if_changed(self) -> None:
         if self._current_env_sig() != self._last_env_sig:
             self.reload()
+
+    def _ensure_loaded(self, cid: str) -> bool:
+        """Lazily import and register one enabled capsule on first use (avoids eager 310ms import fan-out)."""
+        with self._lock:
+            st = self._statuses.get(cid)
+            if st is None or not st.enabled or st.state in {"DETACHED", "DEGRADED", "ERROR"}:
+                return False
+            if cid in self._loaded_ids or self.pm.get_plugin(cid) is not None:
+                self._loaded_ids.add(cid)
+                return st.state == "ACTIVE"
+            self._loaded_ids.add(cid)
+            try:
+                mod = importlib.import_module(st.module)
+                factory = getattr(mod, "create_capsule", None)
+                plugin = factory() if callable(factory) else mod
+                manifest: CapsuleManifest | None = getattr(plugin, "MANIFEST", getattr(mod, "MANIFEST", None))
+                ver = manifest.version if isinstance(manifest, CapsuleManifest) else "3.0.0"
+                self._modules_by_id[cid] = mod
+                if callable(factory):
+                    self.pm.register(plugin, name=cid)
+                    self._plugins_by_id[cid] = plugin
+                st.version = ver
+                st.reason = "ready"
+                return True
+            except ImportError as exc:
+                st.state = "DETACHED"
+                st.reason = f"optional_dep_missing: {exc}"
+                return False
+            except Exception as exc:
+                st.state = "ERROR"
+                st.reason = f"{type(exc).__name__}: {exc}"
+                return False
+
+    def _ensure_all_loaded(self) -> None:
+        with self._lock:
+            unloaded = [
+                cid for cid, st in self._statuses.items()
+                if st.enabled and st.state == "ACTIVE" and cid not in self._loaded_ids and self.pm.get_plugin(cid) is None
+            ]
+            if not unloaded:
+                return
+            # Preserve LIFO priority of manually registered plugins (e.g. test fault-injection hooks)
+            manual: list[tuple[str | None, Any]] = [
+                (self.pm.get_name(p), p) for p in self.pm.get_plugins() if p not in self._plugins_by_id.values()
+            ]
+            for cid in unloaded:
+                self._ensure_loaded(cid)
+            for name, plug in manual:
+                if self.pm.is_registered(plug):
+                    self.pm.unregister(plug)
+                    self.pm.register(plug, name=name)
 
     def reload(self) -> dict[str, SlotStatus]:
         with self._lock:
@@ -81,6 +133,7 @@ class CapsuleRegistry:
             self._statuses.clear()
             self._plugins_by_id.clear()
             self._modules_by_id.clear()
+            self._loaded_ids.clear()
             self._detached_plugins.clear()
 
             cfg: dict[str, Any] = {}
@@ -127,40 +180,21 @@ class CapsuleRegistry:
                     )
                     continue
 
-                try:
-                    mod = importlib.import_module(mod_name)
-                    loc = _count_loc(mod)
-                    factory = getattr(mod, "create_capsule", None)
-                    plugin = factory() if callable(factory) else mod
-                    manifest: CapsuleManifest | None = getattr(plugin, "MANIFEST", getattr(mod, "MANIFEST", None))
-                    ver = manifest.version if isinstance(manifest, CapsuleManifest) else "3.0.0"
-                    self._modules_by_id[cid] = mod
-                    if callable(factory):
-                        self.pm.register(plugin, name=cid)
-                        self._plugins_by_id[cid] = plugin
-                    self._statuses[cid] = SlotStatus(
-                        id=cid, slot=slot, module=mod_name, state="ACTIVE",
-                        enabled=True, priority=prio, reason="ready", loc=loc, version=ver,
-                    )
-                except ImportError as exc:
-                    self._statuses[cid] = SlotStatus(
-                        id=cid, slot=slot, module=mod_name, state="DETACHED",
-                        enabled=True, priority=prio, reason=f"optional_dep_missing: {exc}",
-                    )
-                except Exception as exc:
-                    self._statuses[cid] = SlotStatus(
-                        id=cid, slot=slot, module=mod_name, state="ERROR",
-                        enabled=True, priority=prio, reason=f"{type(exc).__name__}: {exc}",
-                    )
+                self._statuses[cid] = SlotStatus(
+                    id=cid, slot=slot, module=mod_name, state="ACTIVE",
+                    enabled=True, priority=prio, reason="ready_lazy", loc=0, version="3.0.0",
+                )
             return dict(self._statuses)
 
     def hook(self, hook_name: str):
         self._sync_env_if_changed()
+        self._ensure_all_loaded()
         return self.pm.subset_hook_caller(hook_name, remove_plugins=self._detached_plugins)
 
     def call_hook(self, hook_name: str, **kwargs: Any) -> Any:
         """Fault-isolated hook caller: catches per-capsule exceptions and degrades only the throwing capsule."""
         self._sync_env_if_changed()
+        self._ensure_all_loaded()
         caller = self.pm.subset_hook_caller(hook_name, remove_plugins=self._detached_plugins)
         is_first = bool(getattr(caller.spec, "opts", {}).get("firstresult", False)) if caller.spec else True
         results: list[Any] = []
@@ -193,24 +227,33 @@ class CapsuleRegistry:
 
     def get_capsule_module(self, capsule_id: str) -> Any | None:
         """Return the loaded capsule module ONLY if `capsule_id` is currently ACTIVE; else `None`."""
-        if not self.is_active(capsule_id):
+        self._sync_env_if_changed()
+        if not self._ensure_loaded(capsule_id):
             return None
         return self._modules_by_id.get(capsule_id)
 
     def get_plugin(self, capsule_id: str) -> Any | None:
-        return self._plugins_by_id.get(capsule_id) if self.is_active(capsule_id) else None
-
-    def statuses(self) -> dict[str, dict[str, Any]]:
         self._sync_env_if_changed()
+        if not self._ensure_loaded(capsule_id):
+            return None
+        return self._plugins_by_id.get(capsule_id)
+
+    def statuses(self, *, count_loc: bool = False) -> dict[str, dict[str, Any]]:
+        self._sync_env_if_changed()
+        if count_loc:
+            self._ensure_all_loaded()
         with self._lock:
-            return {
-                cid: {
+            out: dict[str, dict[str, Any]] = {}
+            for cid, s in self._statuses.items():
+                loc = s.loc
+                if count_loc and loc == 0 and cid in self._modules_by_id:
+                    loc = s.loc = _count_loc(self._modules_by_id[cid])
+                out[cid] = {
                     "id": s.id, "slot": s.slot, "module": s.module, "state": s.state,
                     "enabled": s.enabled, "priority": s.priority, "reason": s.reason,
-                    "loc": s.loc, "version": s.version,
+                    "loc": loc, "version": s.version,
                 }
-                for cid, s in self._statuses.items()
-            }
+            return out
 
 
 def get_registry() -> CapsuleRegistry:

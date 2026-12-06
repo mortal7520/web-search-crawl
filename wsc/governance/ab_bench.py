@@ -69,14 +69,14 @@ def run_v3_ab_benchmark(*, iterations: int = 25) -> dict[str, Any]:
     for idx, sh in enumerate(synthetic_hashes):
         index_simhash_pigeonhole(db_sh, f"https://example.org/p/{idx}", sh)
     db_sh.commit()
-    # Target differs by exactly 2 bits from item #24,500 (beyond v2's blind LIMIT 500 window if oldest!)
-    base_u64 = int(synthetic_hashes[100], 16) ^ 0b101
+    # Target differs by exactly 2 bits from item #24,500 (no early index-100 short-circuit)
+    base_u64 = int(synthetic_hashes[24_500], 16) ^ 0b101
     probe_hex = f"{base_u64:016x}"
 
     t0 = time.perf_counter()
-    for _ in range(20):
+    for _ in range(10):
         v2_found = any(simhash_distance(probe_hex, h) <= 3 for h in synthetic_hashes)
-    v2_simhash_ms = ((time.perf_counter() - t0) * 1000.0) / 20.0
+    v2_simhash_ms = ((time.perf_counter() - t0) * 1000.0) / 10.0
 
     t0 = time.perf_counter()
     v3_found = False
@@ -85,7 +85,7 @@ def run_v3_ab_benchmark(*, iterations: int = 25) -> dict[str, Any]:
     v3_simhash_ms = ((time.perf_counter() - t0) * 1000.0) / 20.0
     db_sh.close()
 
-    # 3. Knowledge Graph PPR A/B on 10,000 edges: v2 full-table load vs v3 2-hop bounded ego-subgraph
+    # 3. Knowledge Graph PPR A/B on 10,000 DISTINCT edges: v2 full-table load + PPR vs v3 2-hop bounded ego-subgraph
     with tempfile.TemporaryDirectory(prefix="wsc-ab-graph-") as td:
         g = LocalKnowledgeGraph(Path(td) / "g.db")
         try:
@@ -93,18 +93,43 @@ def run_v3_ab_benchmark(*, iterations: int = 25) -> dict[str, Any]:
             for i in range(1, 2001):
                 g.db.execute("INSERT INTO entities(id, canonical_name, norm_key, entity_type, updated_at) VALUES (?, ?, ?, 'TECH', 1.0)", (i, f"Node{i}", f"node{i}"))
                 g.db.execute("INSERT INTO entity_passages(entity_id, chunk_id, url, title, snippet, score) VALUES (?, ?, 'https://e.org', 'T', 'S', 1.0)", (i, f"c{i}"))
-            for i in range(1, 10001):
-                s = (i % 1999) + 1
-                d = ((i * 7) % 1999) + 1
-                if s != d:
-                    g.db.execute("INSERT OR IGNORE INTO edges(src_id, rel, dst_id, doc_id, weight) VALUES (?, 'rel', ?, 'd', 1.0)", (s, d))
+            inserted_edges = 0
+            for band in range(5):
+                stride = 7 + band * 13
+                for i in range(1, 2001):
+                    s = i
+                    d = ((i + stride) % 2000) + 1
+                    if s != d:
+                        g.db.execute("INSERT OR IGNORE INTO edges(src_id, rel, dst_id, doc_id, weight) VALUES (?, 'rel', ?, 'd', 1.0)", (s, d))
+                        inserted_edges += 1
             g.db.commit()
 
+            # Prime entity_tokens once before timed comparison
+            _ = g.query_ppr("node1", top_k=5)
+
             t0 = time.perf_counter()
-            for _ in range(10):
-                _ = g.db.execute("SELECT src_id, dst_id, weight FROM edges").fetchall()
-                _ = g.db.execute("SELECT entity_id, chunk_id, url, title, snippet, score FROM entity_passages").fetchall()
-            v2_ppr_io_ms = ((time.perf_counter() - t0) * 1000.0) / 10.0
+            for _ in range(5):
+                all_edges = g.db.execute("SELECT src_id, dst_id, weight FROM edges").fetchall()
+                all_eps = g.db.execute("SELECT entity_id, chunk_id, url, title, snippet, score FROM entity_passages").fetchall()
+                adj_v2: dict[int, list[tuple[int, float]]] = {}
+                out_v2: dict[int, float] = {}
+                for s, d, w in all_edges:
+                    wf = float(w or 1.0)
+                    adj_v2.setdefault(int(s), []).append((int(d), wf))
+                    adj_v2.setdefault(int(d), []).append((int(s), wf))
+                    out_v2[int(s)] = out_v2.get(int(s), 0.0) + wf
+                    out_v2[int(d)] = out_v2.get(int(d), 0.0) + wf
+                ppr_v2 = {1: 1.0}
+                for _it in range(12):
+                    nxt_v2: dict[int, float] = {1: 0.15}
+                    for nd, mass in ppr_v2.items():
+                        den = out_v2.get(nd, 0.0)
+                        if den > 0:
+                            for nb, w in adj_v2.get(nd, ()):
+                                nxt_v2[nb] = nxt_v2.get(nb, 0.0) + 0.85 * mass * (w / den)
+                    ppr_v2 = nxt_v2
+                _ = sorted(all_eps, key=lambda r: ppr_v2.get(int(r[0]), 0.0), reverse=True)[:5]
+            v2_ppr_io_ms = ((time.perf_counter() - t0) * 1000.0) / 5.0
 
             t0 = time.perf_counter()
             ppr_hits = []

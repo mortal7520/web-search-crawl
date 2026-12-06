@@ -60,6 +60,37 @@ def sha(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8", "ignore")).hexdigest()[:16]
 
 
+def origin_of_base(url: str) -> str:
+    if not url:
+        return ""
+    bp = urllib.parse.urlsplit(url)
+    return f"{bp.scheme.lower()}://{bp.netloc.lower()}" if (bp.scheme.lower() in ("http", "https") and bp.hostname) else ""
+
+
+def normalize_href_fast(href: str, base_origin: str, base_url: str) -> str:
+    """Fast-path href normalization (avoids full urljoin+urlsplit on absolute/root-relative links)."""
+    h = (href or "").strip()
+    if not h or h[0] == "#":
+        return ""
+    frag = h.find("#")
+    if frag != -1:
+        h = h[:frag]
+        if not h:
+            return ""
+    if "@" not in h and " " not in h:
+        if base_origin and h[0] == "/" and (len(h) == 1 or h[1] != "/"):
+            return base_origin + h
+        if h.startswith(("https://", "http://")):
+            sep = h.find("://")
+            slash = h.find("/", sep + 3)
+            qmark = h.find("?", sep + 3)
+            if slash == -1 and qmark == -1:
+                return h.lower() + "/"
+            if slash != -1 and (qmark == -1 or slash < qmark):
+                return h[:slash].lower() + h[slash:]
+    return normalize_url(h, base_url)
+
+
 def normalize_url(u: str, base: str | None = None) -> str:
     try:
         if base:
@@ -307,6 +338,32 @@ def fast_html_to_markdown(html: str, *, prune: bool = True) -> str:
         return re.sub(r"\n{3,}", "\n\n", _md(cleaned, heading_style="ATX")).strip()
     except Exception:
         return re.sub(r"<[^>]+>", " ", cleaned).strip()
+
+
+def to_markdown_with_links(
+    html: str,
+    url: str,
+    *,
+    query: str | None = None,
+    prune: bool = True,
+) -> tuple[str, str, list[str]]:
+    """Single-pass html -> (markdown, plain_text, links) without re-parsing DOM for links."""
+    if not html:
+        return "", "", []
+    with contextlib.suppress(Exception):
+        from wsc.registry import get_registry
+
+        distiller = get_registry().get_capsule_module("single_pass_distiller")
+        if distiller is not None:
+            res = distiller.distill_single_pass(html, url, query=query, prune=prune)
+            if res.get("markdown") or res.get("text"):
+                return (
+                    str(res.get("markdown") or ""),
+                    str(res.get("text") or ""),
+                    list(res.get("links") or []),
+                )
+    md, txt = to_markdown(html, url, query=query, prune=prune)
+    return md, txt, extract_links(html, url)
 
 
 def to_markdown(

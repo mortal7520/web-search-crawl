@@ -123,8 +123,17 @@ def run_bounded(
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout, "stdout"), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, "stderr"), daemon=True)
+    proc_done = threading.Event()
+
+    def _wait_proc() -> None:
+        with contextlib.suppress(Exception):
+            proc.wait()
+        proc_done.set()
+
+    t_wait = threading.Thread(target=_wait_proc, daemon=True)
     t_out.start()
     t_err.start()
+    t_wait.start()
 
     try:
         while True:
@@ -133,17 +142,20 @@ def run_bounded(
                 raise BoundedSubprocessError("output_limit", overflow_msg[0] if overflow_msg else "Output limit exceeded")
             if poll_cb is not None:
                 poll_cb()
-            rc = proc.poll()
-            if rc is not None:
+            if proc_done.is_set() or proc.poll() is not None:
                 break
-            if time.monotonic() >= deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 stop_process_tree(proc)
                 raise BoundedSubprocessError("timeout", f"Process timed out after {timeout:.1f}s")
-            time.sleep(0.05)
+            wait_step = min(rem, 0.05 if poll_cb is not None else min(rem, 0.25))
+            if proc_done.wait(timeout=wait_step):
+                break
 
         left = max(0.2, deadline - time.monotonic())
         t_out.join(timeout=left)
         t_err.join(timeout=left)
+        t_wait.join(timeout=0.2)
         if overflow.is_set():
             raise BoundedSubprocessError("output_limit", overflow_msg[0] if overflow_msg else "Output limit exceeded")
         return int(proc.returncode or 0), bytes(bufs["stdout"]), bytes(bufs["stderr"])
@@ -151,4 +163,5 @@ def run_bounded(
         stop_process_tree(proc)
         t_out.join(timeout=0.5)
         t_err.join(timeout=0.5)
+        t_wait.join(timeout=0.2)
         raise
