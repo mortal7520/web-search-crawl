@@ -71,7 +71,7 @@ def _embed_hashed(text: str, dim: int = _VEC_DIM) -> list[float]:
     if _xxhash is not None:
         hfn = _xxhash.xxh3_64_intdigest
         for tok in toks[:2000]:
-            hv = hfn(tok)
+            hv = hfn(tok.encode("utf-8"))
             vec[(hv >> 32) % dim] += 1.0 if (hv & 1) == 0 else -1.0
     else:
         for tok in toks[:2000]:
