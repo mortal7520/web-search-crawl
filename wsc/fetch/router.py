@@ -130,14 +130,23 @@ def fetch(
 
         # Optional Tailnet worker offload (e.g., jdcloud-win) when opted-in via WSC_TAILNET_WORKER_URL
         if not private and not proxy and (remote := tailnet_fetch_remote(clean_url, timeout=min(timeout, 25.0))):
+            try:
+                rem_status = int(remote.get("status") or 200)
+            except (TypeError, ValueError):
+                rem_status = 0
+            rem_url_raw = str(remote.get("url") or clean_url)
+            try:
+                rem_url, _ = validate_public_url(rem_url_raw, allow_private=False, resolve_dns=False)
+            except NetGuardError:
+                rem_url = clean_url
             rp = Page(
-                url=str(remote.get("url") or clean_url),
-                status=int(remote.get("status") or 200),
+                url=rem_url,
+                status=rem_status,
                 engine="tailnet:remote_worker",
                 title=str(remote.get("title") or ""),
                 markdown=str(remote.get("markdown") or ""),
                 text=str(remote.get("markdown") or ""),
-                meta={"fallback_chain": chain, "offload": remote.get("offload", "")},
+                meta={"fallback_chain": chain, "offload": str(remote.get("offload", ""))},
             )
             if rp.ok():
                 return _attach_archive_sha(rp, archive=archive)

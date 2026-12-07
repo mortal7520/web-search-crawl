@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from wsc.kernel.config import SRC_ROOT, STATUS_DIR, find_bin, run_cmd
-from wsc.kernel.registry import append_changelog, check_tombstones, load_modules
+from wsc.kernel.registry import append_changelog, check_tombstones, last_spec_error, load_modules
 
 _FORBIDDEN_LIC_RE = re.compile(
     r"\b(?:AGPL(?:v?[23]\+?|-[23](?:\.0)?)?|Affero\s+General\s+Public\s+License"
@@ -82,7 +82,7 @@ def run_license_audit() -> dict[str, Any]:
     """Audit installed Python packages against the strict zero-GPL/AGPL/EPL/CC-BY-NC License Firewall."""
     blocked: list[dict[str, str]] = []
     quarantined: list[dict[str, str]] = []
-    unknown_count = 0
+    unknown_pkgs: list[str] = []
     seen: set[tuple[str, str]] = set()
     for dist in importlib.metadata.distributions():
         meta = dist.metadata
@@ -95,7 +95,7 @@ def run_license_audit() -> dict[str, Any]:
         seen.add((norm, dist.version))
         lic = _dist_license(meta)
         if lic == "UNKNOWN":
-            unknown_count += 1
+            unknown_pkgs.append(f"{name}=={dist.version}")
             continue
         if not is_license_compliant(lic):
             rec = {"package": name, "version": dist.version, "license": lic}
@@ -106,7 +106,8 @@ def run_license_audit() -> dict[str, Any]:
     return {
         "ok": len(blocked) == 0,
         "scanned": len(seen),
-        "unknown_metadata": unknown_count,
+        "unknown_metadata": len(unknown_pkgs),
+        "unknown_sample": sorted(unknown_pkgs)[:10],
         "blocked": blocked,
         "quarantined_opt_in": quarantined,
     }
@@ -118,15 +119,17 @@ def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> d
     tach_res = run_tach_check(root)
     lic_res = run_license_audit()
     mods = load_modules(repo_root=root)
+    spec_err = last_spec_error()
     resurrected = check_tombstones(repo_root=root)
     missing_contracts = {k: v["missing_paths"] for k, v in mods.items() if v.get("state") == "MISSING_CONTRACT"}
     spec_path = root / "modules.toml"
     spec_sha = hashlib.sha256(spec_path.read_bytes()).hexdigest()[:16] if spec_path.is_file() else ""
     report = {
-        "ok": bool(tach_res.get("ok")) and bool(lic_res.get("ok")) and not resurrected and not missing_contracts,
+        "ok": bool(tach_res.get("ok")) and bool(lic_res.get("ok")) and not spec_err and not resurrected and not missing_contracts,
         "schema_version": "4.2",
         "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "modules_spec_sha256": spec_sha,
+        "spec_error": spec_err,
         "active_modules": sorted(k for k, v in mods.items() if v["state"] == "ACTIVE"),
         "degraded_modules": sorted(k for k, v in mods.items() if v["state"] == "DEGRADED"),
         "detached_modules": sorted(k for k, v in mods.items() if v["state"] == "DETACHED"),
@@ -143,3 +146,20 @@ def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> d
         except OSError:
             pass
     return report
+
+
+def load_or_run_audit(*, max_age_sec: float = 300.0, repo: Path | None = None) -> dict[str, Any]:
+    """Return a fresh out-of-tree `audit_receipt.json` cache when `modules.toml` is unchanged (avoids spawning `tach` on every MCP status call)."""
+    root = repo or SRC_ROOT
+    receipt_path = STATUS_DIR / "audit_receipt.json"
+    spec_path = root / "modules.toml"
+    try:
+        if receipt_path.is_file() and (time.time() - receipt_path.stat().st_mtime) <= max_age_sec:
+            cached = json.loads(receipt_path.read_text(encoding="utf-8"))
+            spec_sha = hashlib.sha256(spec_path.read_bytes()).hexdigest()[:16] if spec_path.is_file() else ""
+            if isinstance(cached, dict) and cached.get("modules_spec_sha256") == spec_sha:
+                cached["cached_receipt"] = True
+                return cached
+    except (OSError, ValueError):
+        pass
+    return run_full_audit(write_receipt=True, repo=root)

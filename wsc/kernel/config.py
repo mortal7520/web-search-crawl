@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 from pathlib import Path
@@ -106,19 +107,40 @@ def free_port(host: str = "127.0.0.1") -> int:
         return int(s.getsockname()[1])
 
 
+def sqlite_journal_mode(db_path: str | Path) -> str:
+    """Use DELETE journal mode on WSL DrvFS `/mnt/*` (9p lacks WAL shm/mmap safety); WAL elsewhere."""
+    if os.name != "nt":
+        raw = str(db_path).replace("\\", "/")
+        if raw.startswith("/mnt/"):
+            return "DELETE"
+    return "WAL"
+
+
 def find_bin(*names: str, extra: tuple[Path, ...] = ()) -> str | None:
     for p in extra:
         if safe_is_file(p):
             return str(p)
-    py_scripts = Path(sys.executable).resolve().parent
+    py_dir = Path(sys.executable).parent
+    scripts_dir = Path(sysconfig.get_path("scripts") or str(py_dir))
     venv_scripts = VENV_DIR / ("Scripts" if os.name == "nt" else "bin")
-    bases = (BIN_DIR, BIN_DIR / "obscura", BIN_DIR / "llama", py_scripts, venv_scripts)
+    bases: list[Path] = [BIN_DIR, BIN_DIR / "obscura", BIN_DIR / "llama", py_dir, scripts_dir, venv_scripts]
+    seen_bases: set[str] = set()
+    uniq_bases: list[Path] = []
+    for b in bases:
+        k = str(b)
+        if k not in seen_bases:
+            seen_bases.add(k)
+            uniq_bases.append(b)
     for name in names:
-        for base in bases:
+        if os.name != "nt" and name.lower().endswith((".exe", ".cmd", ".bat")):
+            continue
+        for base in uniq_bases:
             cand = base / name
             if safe_is_file(cand):
                 return str(cand)
         if hit := shutil.which(name):
+            if os.name != "nt" and hit.lower().endswith((".exe", ".cmd", ".bat")):
+                continue
             return hit
     return None
 

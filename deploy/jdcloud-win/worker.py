@@ -32,6 +32,7 @@ def _load_local_env() -> None:
 
 
 _load_local_env()
+os.environ.pop("WSC_TAILNET_WORKER_URL", None)  # Prevent self-recursion if worker env points back at itself
 TOKEN = os.environ.get("WSC_TAILNET_TOKEN", "").strip()
 BIND_HOST = os.environ.get("WSC_TAILNET_BIND", "100.112.161.6").strip()
 BIND_PORT = int(os.environ.get("WSC_TAILNET_PORT", "8795"))
@@ -48,6 +49,8 @@ def _assert_cgnat_bind(host: str) -> None:
 
 
 class _Handler(BaseHTTPRequestHandler):
+    timeout = 30
+
     def log_message(self, fmt: str, *args) -> None:  # noqa: D102
         return
 

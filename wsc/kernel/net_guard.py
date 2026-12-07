@@ -202,11 +202,16 @@ def validate_public_url(
 
 
 def is_safe_subresource_url(url: str, *, allow_private: bool = False) -> bool:
-    low = str(url or "").strip().lower()
+    raw = str(url or "").strip()
+    low = raw.lower()
     if low.startswith(("data:", "blob:", "about:")):
         return True
+    if low.startswith("ws://"):
+        raw = "http://" + raw[5:]
+    elif low.startswith("wss://"):
+        raw = "https://" + raw[6:]
     try:
-        validate_public_url(url, allow_private=allow_private, resolve_dns=not allow_private, use_dns_cache=not allow_private)
+        validate_public_url(raw, allow_private=allow_private, resolve_dns=not allow_private, use_dns_cache=not allow_private)
         return True
     except NetGuardError:
         return False

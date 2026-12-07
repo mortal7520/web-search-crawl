@@ -6,24 +6,86 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 mcp = MCPServer("web-search-crawl")
 
+_SENSITIVE_FILENAMES = frozenset({".env", "mcporter.json", ".credentials.json", "id_rsa", "id_ed25519"})
+
 
 def _j(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=2)
 
 
+def _check_mcp_local_path(raw_path: str) -> tuple[Path | None, str]:
+    """Confine MCP local file reads/writes to explicit allowed roots and block secret directories."""
+    from wsc.kernel.config import CONFIG_DIR, OUT_DIR
+
+    try:
+        resolved = Path(raw_path).expanduser().resolve()
+    except OSError as exc:
+        return None, f"invalid_path: {exc}"
+
+    home = Path.home()
+    denied_dirs = [CONFIG_DIR, home / ".ssh", home / ".agent-reach", home / ".claude"]
+    if resolved.name.lower() in _SENSITIVE_FILENAMES:
+        return None, f"blocked_path: sensitive file '{resolved.name}' is not accessible via MCP"
+    for d in denied_dirs:
+        try:
+            dr = d.expanduser().resolve()
+            if resolved == dr or resolved.is_relative_to(dr):
+                return None, "blocked_path: sensitive directory is not accessible via MCP"
+        except OSError:
+            continue
+
+    raw_roots = os.environ.get("WSC_DOC_ROOTS", "").strip()
+    roots = [Path(r) for r in raw_roots.split(os.pathsep) if r.strip()] if raw_roots else [Path.cwd(), OUT_DIR, Path(tempfile.gettempdir())]
+    for root in roots:
+        try:
+            rr = root.expanduser().resolve()
+            if resolved == rr or resolved.is_relative_to(rr):
+                return resolved, ""
+        except OSError:
+            continue
+    return None, "blocked_path: path outside allowed MCP roots (set WSC_DOC_ROOTS to extend)"
+
+
 @mcp.tool()
-def crawl_fetch(url: str, engine: str = "auto", timeout: float = 35.0, use_cache: bool = True) -> str:
+def crawl_fetch(
+    url: str,
+    engine: str = "auto",
+    timeout: float = 35.0,
+    use_cache: bool = True,
+    respect_robots: bool = False,
+    warc: str = "",
+    gpu_clean: bool = False,
+    proxy: str = "",
+) -> str:
     """Fetch a public URL to Markdown via auto|http|wreq|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox."""
     from wsc.fetch.router import fetch
 
-    return _j(fetch(url, engine=engine, timeout=timeout, use_cache=use_cache).to_dict())
+    warc_path: Path | None = None
+    if warc:
+        warc_path, err = _check_mcp_local_path(warc)
+        if err:
+            return _j({"ok": False, "error": err})
+    return _j(
+        fetch(
+            url,
+            engine=engine,
+            timeout=timeout,
+            proxy=proxy or None,
+            use_cache=use_cache,
+            respect_robots=respect_robots,
+            record_warc=warc_path,
+            use_gpu_clean=gpu_clean,
+        ).to_dict()
+    )
 
 
 @mcp.tool()
@@ -55,8 +117,12 @@ def crawl_doc(target: str, deep: bool = False, ocr: bool = False) -> str:
     """Convert PDF/Image/Office via Rust pdf_oxide / RTX GPU OCR / isolated IBM Docling / markitdown, or video metadata via yt-dlp."""
     from wsc.store.docs_media import convert_document, fetch_media_meta
 
-    res = fetch_media_meta(target) if target.startswith(("http://", "https://")) else convert_document(target, deep=deep, ocr=ocr)
-    return _j(res)
+    if target.startswith(("http://", "https://")):
+        return _j(fetch_media_meta(target))
+    safe_path, err = _check_mcp_local_path(target)
+    if err or safe_path is None:
+        return _j({"ok": False, "error": err or "blocked_path"})
+    return _j(convert_document(safe_path, deep=deep, ocr=ocr))
 
 
 @mcp.tool()
@@ -84,11 +150,17 @@ def crawl_memory_ingest(url: str, markdown: str, title: str = "") -> str:
 
 
 @mcp.tool()
-def crawl_vision_locate(screenshot_path: str, target_description: str, width: int = 1920, height: int = 1080, app: str = "") -> str:
+def crawl_vision_locate(screenshot_path: str, target_description: str, width: int = 1920, height: int = 1080, app: str = "", pid: int = 0) -> str:
     """Locate a desktop UI control via live CuaDriver UIA first (0 GPU, read-only), else local RTX 5070 Ti Qwen3-VL loopback."""
     from wsc.desktop.cua_vision import resolve_click_target
 
-    return _j(resolve_click_target(uia_match=None, screenshot_path=screenshot_path or None, target_description=target_description, width=width, height=height, app=app))
+    safe_shot: str | None = None
+    if screenshot_path:
+        checked, err = _check_mcp_local_path(screenshot_path)
+        if err or checked is None:
+            return _j({"found": False, "error": err or "blocked_path"})
+        safe_shot = str(checked)
+    return _j(resolve_click_target(uia_match=None, screenshot_path=safe_shot, target_description=target_description, width=width, height=height, app=app, pid=pid))
 
 
 @mcp.tool()
@@ -125,7 +197,7 @@ def crawl_map(domain: str, query: str = "", source: str = "sitemap+cc", max_urls
 
 
 @mcp.tool()
-def crawl_batch(urls: list[str], engine: str = "crawl4ai", query: str = "", max_concurrency: int = 4) -> str:
+def crawl_batch(urls: list[str], engine: str = "crawl4ai", query: str = "", max_concurrency: int = 4, ingest_memory: bool = False) -> str:
     """RAM-bounded parallel batch crawl via Crawl4AI MemoryAdaptiveDispatcher or Scrapling AsyncStealthySession."""
     if engine.strip().lower() == "scrapling":
         from wsc.fetch.browsers_stealth import fetch_batch_stealth
@@ -133,7 +205,7 @@ def crawl_batch(urls: list[str], engine: str = "crawl4ai", query: str = "", max_
         return _j(fetch_batch_stealth(urls, max_pages=max_concurrency))
     from wsc.store.pipeline import crawl_batch as _crawl_batch
 
-    return _j(_crawl_batch(urls, query=query, max_concurrency=max_concurrency))
+    return _j(_crawl_batch(urls, query=query, max_concurrency=max_concurrency, ingest_memory=ingest_memory))
 
 
 @mcp.tool()
@@ -148,12 +220,12 @@ def crawl_discover_apis(url: str, replay: bool = False) -> str:
 def crawl_doctor() -> str:
     """Inspect OSS modules, UsedBy contracts, binaries, RTX 5070 Ti Vulkan GPU, models, CuaDriver, and Tailnet peers."""
     from wsc.desktop.cua_vision import find_cua_driver
-    from wsc.governance.audit import run_full_audit
+    from wsc.governance.audit import load_or_run_audit
     from wsc.gpu import probe_vulkan
     from wsc.kernel.tailnet import probe_tailnet_peers
 
     return _j({
-        "audit": run_full_audit(write_receipt=False),
+        "audit": load_or_run_audit(),
         "gpu": probe_vulkan(),
         "cua_driver": find_cua_driver(),
         "tailnet_peers": probe_tailnet_peers(),

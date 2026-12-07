@@ -39,9 +39,14 @@ full = ["cloakbrowser>=0.7.0", "camoufox>=0.5.0", "pypdfium2>=4.0.0"]
 
 [project.scripts]
 wsc-py = "wsc.surfaces.cli:main"
+wsc-mcp-crawl = "wsc.surfaces.mcp_crawl:main"
+wsc-mcp-search = "wsc.surfaces.mcp_search:main"
 
 [tool.setuptools.packages.find]
 include = ["wsc*", "crawl*"]
+
+[tool.setuptools.package-data]
+wsc = ["surfaces/*.mjs", "*.mjs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

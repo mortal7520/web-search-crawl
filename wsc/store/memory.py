@@ -15,7 +15,7 @@ from lancedb.rerankers import RRFReranker
 import pyarrow as pa
 
 from wsc.gpu import get_sidecar
-from wsc.kernel.config import MEMORY_DIR
+from wsc.kernel.config import MEMORY_DIR, file_lock
 from wsc.kernel.registry import is_module_enabled
 
 _VEC_DIM = 512
@@ -122,28 +122,31 @@ class MemoryStore:
                 pass
         return [_fallback_embed(t, _VEC_DIM) for t in texts], "hash_fallback"
 
-    def rebuild_indexes(self) -> None:
-        """Build native LanceDB Tantivy CJK n-gram FTS index and BTree scalar indexes on `url`/`embedder`."""
-        with self._lock:
+    def _rebuild_indexes_locked(self) -> None:
+        try:
+            self.table.create_index(
+                "text",
+                config=lancedb.index.FTS(base_tokenizer="ngram", ngram_min_length=2, ngram_max_length=3),
+                replace=True,
+            )
+        except Exception:
+            pass
+        for col in ("url", "embedder"):
             try:
-                self.table.create_index(
-                    "text",
-                    config=lancedb.index.FTS(base_tokenizer="ngram", ngram_min_length=2, ngram_max_length=3),
-                    replace=True,
-                )
+                self.table.create_index(col, config=lancedb.index.BTree(), replace=True)
             except Exception:
                 pass
-            for col in ("url", "embedder"):
-                try:
-                    self.table.create_index(col, config=lancedb.index.BTree(), replace=True)
-                except Exception:
-                    pass
-            self._dirty_writes = 0
+        self._dirty_writes = 0
+
+    def rebuild_indexes(self) -> None:
+        """Build native LanceDB Tantivy CJK n-gram FTS index and BTree scalar indexes on `url`/`embedder`."""
+        with self._lock, file_lock(self.db_dir / ".wsc_memory.lock", timeout=15.0):
+            self._rebuild_indexes_locked()
 
     rebuild_fts = rebuild_indexes
 
     def optimize(self) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, file_lock(self.db_dir / ".wsc_memory.lock", timeout=15.0):
             try:
                 self.table.optimize()
                 return {"ok": True, "backend": "lancedb", "passages": self.table.count_rows()}
@@ -171,12 +174,12 @@ class MemoryStore:
             }
             for idx, (chunk, vec) in enumerate(zip(chunks, vecs))
         ]
-        with self._lock:
+        with self._lock, file_lock(self.db_dir / ".wsc_memory.lock", timeout=15.0):
             self.table.delete(f"url = {_sql_quote(url)}")
             self.table.add(rows)
             self._dirty_writes += 1
             if build_fts:
-                self.rebuild_indexes()
+                self._rebuild_indexes_locked()
         return {"ok": True, "chunks": len(rows), "embedder": embedder, "backend": "lancedb"}
 
     def search(self, query: str, *, limit: int = 8, rerank: bool = True, url_prefix: str = "") -> dict[str, Any]:

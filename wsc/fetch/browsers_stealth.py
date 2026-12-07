@@ -42,8 +42,12 @@ def fetch_scrapling(
         if stealth:
             # CRITICAL (P0-2): use `page_setup` (runs BEFORE `page.goto()`), NEVER `page_action` (runs AFTER load)!
             def _guard_setup(page: Any) -> Any:
-                if not private and hasattr(page, "route"):
+                if not private:
+                    if not hasattr(page, "route"):
+                        raise NetGuardError("scrapling page.route unavailable (fail-closed)", state="network_policy_rejected")
                     page.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
+                    if hasattr(page, "route_web_socket"):
+                        page.route_web_socket("**/*", lambda ws: ws.connect_to_server() if is_safe_subresource_url(ws.url) else ws.close(code=1008, reason="blockedbyclient"))
                 return page
 
             kw: dict[str, Any] = {
@@ -127,7 +131,10 @@ def fetch_batch_stealth(
                 p = Page(url=u, engine="scrapling:AsyncStealthySession")
                 try:
                     async def _guard_setup_async(page: Any) -> Any:
-                        if not private and hasattr(page, "route"):
+                        if not private:
+                            if not hasattr(page, "route"):
+                                raise NetGuardError("scrapling async page.route unavailable (fail-closed)", state="network_policy_rejected")
+
                             async def _rt_handler(rt: Any) -> None:
                                 if await async_is_safe_subresource_url(rt.request.url, allow_private=False):
                                     await rt.continue_()
@@ -135,6 +142,14 @@ def fetch_batch_stealth(
                                     await rt.abort("blockedbyclient")
 
                             await page.route("**/*", _rt_handler)
+                            if hasattr(page, "route_web_socket"):
+                                async def _ws_handler(ws: Any) -> None:
+                                    if await async_is_safe_subresource_url(ws.url, allow_private=False):
+                                        ws.connect_to_server()
+                                    else:
+                                        await ws.close(code=1008, reason="blockedbyclient")
+
+                                await page.route_web_socket("**/*", _ws_handler)
                         return page
 
                     resp = await session.fetch(u, page_setup=_guard_setup_async)
@@ -196,9 +211,11 @@ def fetch_cloakbrowser(
             kw["proxy"] = proxy
         br = cloakbrowser.launch(**kw)
         try:
-            pg = br.new_page()
+            pg = br.new_page(service_workers="block") if not private else br.new_page()
             if not private:
                 pg.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
+                if hasattr(pg, "route_web_socket"):
+                    pg.route_web_socket("**/*", lambda ws: ws.connect_to_server() if is_safe_subresource_url(ws.url) else ws.close(code=1008, reason="blockedbyclient"))
             resp = pg.goto(url, timeout=int(timeout * 1000), wait_until="domcontentloaded")
             final_url, _ = validate_public_url(str(pg.url or url), allow_private=private)
             p.url, p.status = final_url, int(resp.status) if resp is not None else 200
@@ -240,9 +257,11 @@ def fetch_camoufox(
         if proxy:
             kw["proxy"] = {"server": proxy}
         with Camoufox(**kw) as br:
-            pg = br.new_page()
+            pg = br.new_page(service_workers="block") if not private else br.new_page()
             if not private:
                 pg.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
+                if hasattr(pg, "route_web_socket"):
+                    pg.route_web_socket("**/*", lambda ws: ws.connect_to_server() if is_safe_subresource_url(ws.url) else ws.close(code=1008, reason="blockedbyclient"))
             resp = pg.goto(url, timeout=int(timeout * 1000), wait_until="domcontentloaded")
             final_url, _ = validate_public_url(str(pg.url or url), allow_private=private)
             p.url, p.status = final_url, int(resp.status) if resp is not None else 200

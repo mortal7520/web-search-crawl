@@ -66,7 +66,7 @@ def route_url(url: str) -> str:
 @mcp.tool()
 def get_status() -> str:
     """Inspect active OSS modules, UsedBy contracts, Tier-0 API readiness, and RTX 5070 Ti Vulkan GPU."""
-    from wsc.governance.audit import run_full_audit
+    from wsc.governance.audit import load_or_run_audit
     from wsc.gpu import probe_vulkan
     from wsc.search.catalog import PLATFORM_CATALOG
     from wsc.search.providers import available_tier0_providers
@@ -75,7 +75,7 @@ def get_status() -> str:
         "schema_version": "4.2",
         "platforms_count": len(PLATFORM_CATALOG),
         "tier0_active": [name for name, _ in available_tier0_providers()],
-        "audit": run_full_audit(write_receipt=False),
+        "audit": load_or_run_audit(),
         "gpu": probe_vulkan(),
     })
 

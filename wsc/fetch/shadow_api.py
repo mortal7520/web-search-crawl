@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from wsc.fetch.http import fetch_http
-from wsc.kernel.config import STATE_DIR, find_chrome
+from wsc.kernel.config import STATE_DIR, find_chrome, sqlite_journal_mode
 from wsc.kernel.net_guard import NetGuardError, is_safe_subresource_url, scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
 
@@ -28,7 +28,7 @@ def _routes_db(db_path: str | Path | None = None) -> Path:
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10.0)
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(f"PRAGMA journal_mode={sqlite_journal_mode(path)}")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS shadow_routes (
@@ -160,17 +160,31 @@ def discover_shadow_apis(url: str, *, timeout: float = 30.0, private: bool = Fal
             timeout=int(timeout * 1000),
         ) as sess:
             def _guard_setup_sync(page: Any) -> Any:
-                if not private and hasattr(page, "route"):
+                if not private:
+                    if not hasattr(page, "route"):
+                        raise NetGuardError("scrapling shadow page.route unavailable (fail-closed)", state="network_policy_rejected")
                     page.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
+                    if hasattr(page, "route_web_socket"):
+                        page.route_web_socket("**/*", lambda ws: ws.connect_to_server() if is_safe_subresource_url(ws.url) else ws.close(code=1008, reason="blockedbyclient"))
                 return page
 
             sess.fetch(clean_url, page_setup=_guard_setup_sync)
             recs = sess.network.search(limit=150) if hasattr(sess, "network") else []
             for r in recs or []:
-                req_url = str(getattr(r, "url", "") or (r.get("url") if isinstance(r, dict) else ""))
-                method = str(getattr(r, "method", "GET") or (r.get("method") if isinstance(r, dict) else "GET")).upper()
-                status = int(getattr(r, "status", 200) or (r.get("status") if isinstance(r, dict) else 200))
-                hdrs = getattr(r, "response_headers", None) or getattr(r, "headers", None) or (r.get("response_headers") if isinstance(r, dict) else {}) or {}
+                is_dict = isinstance(r, dict)
+                req_url = str((r.get("url") if is_dict else getattr(r, "url", "")) or "")
+                raw_method = (r.get("method") if is_dict else getattr(r, "method", None)) or "GET"
+                method = str(raw_method).upper()
+                raw_status = (r.get("status") if is_dict else getattr(r, "status", None))
+                try:
+                    status = int(raw_status) if raw_status is not None else 200
+                except (TypeError, ValueError):
+                    status = 200
+                hdrs = (
+                    (r.get("response_headers") or r.get("headers") or {})
+                    if is_dict
+                    else (getattr(r, "response_headers", None) or getattr(r, "headers", None) or {})
+                )
                 ctype = str({str(k).lower(): str(v) for k, v in dict(hdrs).items()}.get("content-type", "")).lower()
                 if "json" not in ctype and "/api/" not in req_url.lower() and "graphql" not in req_url.lower():
                     continue

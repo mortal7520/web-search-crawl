@@ -17,6 +17,17 @@ const PROFILES = {
     "crawl_memory_search",
     "crawl_doctor",
   ]),
+  standard: new Set([
+    "crawl_fetch",
+    "crawl_site",
+    "crawl_map",
+    "crawl_batch",
+    "crawl_search",
+    "crawl_doc",
+    "crawl_memory_search",
+    "crawl_watch",
+    "crawl_doctor",
+  ]),
   full: null,
 };
 
@@ -33,12 +44,16 @@ function parseArgs(argv) {
       idleMs = Number(own[++i]) || 0;
     }
   }
-  return { profile: PROFILES[profile] !== undefined ? profile : "core", idleMs, childCmd };
+  if (!Object.prototype.hasOwnProperty.call(PROFILES, profile)) {
+    process.stderr.write(`Unknown --profile "${profile}". Allowed: ${Object.keys(PROFILES).join("|")}\n`);
+    process.exit(2);
+  }
+  return { profile, idleMs, childCmd };
 }
 
 const { profile, idleMs, childCmd } = parseArgs(process.argv.slice(2));
 if (childCmd.length === 0) {
-  process.stderr.write("Usage: node wsc/surfaces/mcp_proxy.mjs [--profile core|full] [--idle-ms N] -- <cmd> [args...]\n");
+  process.stderr.write("Usage: node wsc/surfaces/mcp_proxy.mjs [--profile core|standard|full] [--idle-ms N] -- <cmd> [args...]\n");
   process.exit(2);
 }
 
@@ -173,6 +188,24 @@ process.stdin.on("data", (chunk) => {
     try {
       parsed = JSON.parse(line.toString("utf8"));
     } catch {}
+    if (allowSet && parsed && parsed.method === "tools/call") {
+      const toolName = String(parsed.params?.name || "");
+      if (!allowSet.has(toolName)) {
+        if (parsed.id !== undefined) {
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: parsed.id,
+              error: {
+                code: -32601,
+                message: `Tool "${toolName}" is not permitted under MCP profile "${profile}"`,
+              },
+            }) + "\n",
+          );
+        }
+        continue;
+      }
+    }
     const isInit = Boolean(parsed && parsed.method === "initialize");
     const needSpawn = !child || child.killed || child.exitCode !== null;
     const shouldReplay = needSpawn && !isInit && Boolean(cachedInitLine);

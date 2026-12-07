@@ -353,6 +353,9 @@ def _evict_if_vram_tight(needed_mode: str) -> None:
     with _POOL_LOCK:
         for k in ("vision", "ocr", "clean", "rerank", "embed"):
             if k != needed_mode and k in _POOL:
+                cand = _POOL[k]
+                if getattr(cand, "_in_flight", 0) > 0:
+                    continue
                 with contextlib.suppress(Exception):
                     _POOL.pop(k).stop()
                 if (f := free_vram_mib()) is None or f >= 2048:
@@ -371,7 +374,11 @@ def get_sidecar(mode: str, *, timeout: float = 30.0) -> VulkanSidecar | None:
         "clean": "WSC_LLAMA_CLEAN_URL",
     }.get(m)
     if env_key and (url := os.environ.get(env_key, "").strip()):
-        return VulkanSidecar(base_url=url, timeout=timeout)
+        allow_remote = os.environ.get("WSC_ALLOW_REMOTE_GPU", "").strip().lower() in {"1", "true", "yes"}
+        sc = VulkanSidecar(base_url=url, timeout=timeout)
+        if m == "vision" or not allow_remote:
+            sc._require_loopback(f"gpu:{m}")
+        return sc
     auto = os.environ.get("WSC_GPU_AUTOSTART", "").strip().lower()
     if auto in {"0", "false", "no", "off"} or (os.environ.get("PYTEST_CURRENT_TEST") and auto != "1"):
         return None

@@ -108,6 +108,8 @@ def federated_search(
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     sources_used: list[str] = []
+    completed_arms: set[str] = set()
+    early_satisfied = False
     total_hits = 0
     deadline = time.monotonic() + 14.0
     remaining = len(threads)
@@ -120,6 +122,7 @@ def federated_search(
         except queue.Empty:
             break
         remaining -= 1
+        completed_arms.add(name)
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             _BANDIT.record(name, bucket=bucket, rows=rows, elapsed_sec=elapsed)
         if rows:
@@ -127,8 +130,13 @@ def federated_search(
             sources_used.append(name)
             total_hits += len(rows)
             if total_hits >= limit * 2 and len(sources_used) >= 2:
+                early_satisfied = True
                 break
     cancel_ev.set()
+    if not early_satisfied and not os.environ.get("PYTEST_CURRENT_TEST"):
+        for arm in ordered_names:
+            if arm not in completed_arms:
+                _BANDIT.record(arm, bucket=bucket, rows=[], elapsed_sec=14.0)
 
     deduped = fuse_and_deduplicate(grouped)
     ranked, rr = rerank(q, deduped, top_k=limit)

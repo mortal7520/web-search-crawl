@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-light.svg">
-    <img alt="WebSearchCrawl v4.0" src="./docs/assets/hero-dark.svg" width="100%">
+    <img alt="WebSearchCrawl v4.2" src="./docs/assets/hero-dark.svg" width="100%">
   </picture>
 </p>
 
@@ -59,7 +59,7 @@ flowchart TD
 
 ## Measured Benchmarks
 
-All figures below were measured on Windows 11 (NVIDIA RTX 5070 Ti Laptop GPU 12 GB via Vulkan, Python 3.12, `wsc` v4.0.0):
+All figures below were measured on Windows 11 (NVIDIA RTX 5070 Ti Laptop GPU 12 GB via Vulkan, Python 3.12, `wsc` v4.x):
 
 | Workload | Engine / Path | Measured Result |
 | :--- | :--- | :--- |
@@ -141,17 +141,17 @@ wsc audit
 
 ## MCP Integration
 
-WebSearchCrawl ships two official `mcp` v2 servers plus a zero-copy subsetting proxy ([`wsc/mcp_proxy.mjs`](./wsc/mcp_proxy.mjs)):
+WebSearchCrawl ships two official `mcp` v2 servers plus a zero-copy subsetting proxy ([`wsc/surfaces/mcp_proxy.mjs`](./wsc/surfaces/mcp_proxy.mjs), with root shim `wsc/mcp_proxy.mjs`):
 
 | Server | Entrypoint | Exposed Tools |
 | :--- | :--- | :--- |
 | **`crawl-kit`** | `python -m crawl.mcp_server` | `crawl_fetch`, `crawl_site`, `crawl_map`, `crawl_batch`, `crawl_discover_apis`, `crawl_search`, `crawl_doc`, `crawl_memory_search`, `crawl_memory_ingest`, `crawl_watch`, `crawl_vision_locate`, `crawl_doctor` |
 | **`agent-reach`** | `python -m agent_reach.integrations.mcp_server` | `search`, `federated_search`, `read_url`, `research`, `list_platforms`, `route_url`, `get_status` |
 
-To expose only the 6 core tools (`crawl_fetch`, `crawl_site`, `crawl_search`, `crawl_doc`, `crawl_memory_search`, `crawl_doctor`) and reap idle children automatically:
+To expose only the 6 core tools (`crawl_fetch`, `crawl_site`, `crawl_search`, `crawl_doc`, `crawl_memory_search`, `crawl_doctor`) — enforced on both `tools/list` and `tools/call` — and reap idle children automatically:
 
 ```powershell
-node wsc/mcp_proxy.mjs --profile core --idle-ms 180000 -- python -m crawl.mcp_server
+node wsc/surfaces/mcp_proxy.mjs --profile core --idle-ms 180000 -- python -m crawl.mcp_server
 ```
 
 ## Modular Detachment & Governance

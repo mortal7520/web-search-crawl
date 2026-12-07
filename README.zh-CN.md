@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-light.svg">
-    <img alt="WebSearchCrawl v4.0" src="./docs/assets/hero-dark.svg" width="100%">
+    <img alt="WebSearchCrawl v4.2" src="./docs/assets/hero-dark.svg" width="100%">
   </picture>
 </p>
 
@@ -59,7 +59,7 @@ flowchart TD
 
 ## 本机实测数据
 
-以下数据均在 Windows 11（NVIDIA RTX 5070 Ti Laptop GPU 12 GB Vulkan、Python 3.12、`wsc` v4.0.0）实机测得：
+以下数据均在 Windows 11（NVIDIA RTX 5070 Ti Laptop GPU 12 GB Vulkan、Python 3.12、`wsc` v4.x）实机测得：
 
 | 场景 | 底层开源引擎 | 实测结果 |
 | :--- | :--- | :--- |
@@ -141,17 +141,17 @@ wsc audit
 
 ## MCP 接入
 
-仓库内置两套官方 `mcp` v2 服务端与零拷贝按需裁剪代理（[`wsc/mcp_proxy.mjs`](./wsc/mcp_proxy.mjs)）：
+仓库内置两套官方 `mcp` v2 服务端与零拷贝按需裁剪代理（[`wsc/surfaces/mcp_proxy.mjs`](./wsc/surfaces/mcp_proxy.mjs)，保留根垫片 `wsc/mcp_proxy.mjs`）：
 
 | MCP 服务 | 启动入口 | 暴露工具 |
 | :--- | :--- | :--- |
 | **`crawl-kit`** | `python -m crawl.mcp_server` | `crawl_fetch`, `crawl_site`, `crawl_map`, `crawl_batch`, `crawl_discover_apis`, `crawl_search`, `crawl_doc`, `crawl_memory_search`, `crawl_memory_ingest`, `crawl_watch`, `crawl_vision_locate`, `crawl_doctor` |
 | **`agent-reach`** | `python -m agent_reach.integrations.mcp_server` | `search`, `federated_search`, `read_url`, `research`, `list_platforms`, `route_url`, `get_status` |
 
-若希望在对话中只暴露 6 个核心工具并自动回收空闲子进程：
+若希望在对话中只暴露 6 个核心工具（`tools/list` 与 `tools/call` 双拦截）并自动回收空闲子进程：
 
 ```powershell
-node wsc/mcp_proxy.mjs --profile core --idle-ms 180000 -- python -m crawl.mcp_server
+node wsc/surfaces/mcp_proxy.mjs --profile core --idle-ms 180000 -- python -m crawl.mcp_server
 ```
 
 ## 可插拔卸载与门禁验证

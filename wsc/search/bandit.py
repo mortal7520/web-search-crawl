@@ -11,7 +11,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from wsc.kernel.config import STATE_DIR
+from wsc.kernel.config import STATE_DIR, sqlite_journal_mode
 
 _LOCK = threading.Lock()
 _HALF_LIFE_SEC = 86400.0
@@ -26,7 +26,7 @@ class BanditRouter:
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA journal_mode={sqlite_journal_mode(self.db_path)}")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS bandit_arms (

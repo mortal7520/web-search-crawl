@@ -34,13 +34,17 @@ def _make_browser_config(*, proxy: str | None = None) -> Any:
 
 
 def _attach_ssrf_hook(crawler: Any, *, private: bool) -> None:
-    if private or not hasattr(crawler.crawler_strategy, "set_hook"):
+    if private:
         return
+    if not hasattr(crawler.crawler_strategy, "set_hook"):
+        raise NetGuardError("crawl4ai crawler_strategy.set_hook unavailable (fail-closed)", state="network_policy_rejected")
     guarded_pages: weakref.WeakSet[Any] = weakref.WeakSet()
 
     async def _before_goto(page: Any, context: Any, url: str = "", **kw: Any) -> Any:
         if page not in guarded_pages:
             guarded_pages.add(page)
+            if not hasattr(page, "route"):
+                raise NetGuardError("crawl4ai page.route unavailable (fail-closed)", state="network_policy_rejected")
 
             async def _route_handler(rt: Any) -> None:
                 if await async_is_safe_subresource_url(rt.request.url, allow_private=False):
@@ -49,6 +53,14 @@ def _attach_ssrf_hook(crawler: Any, *, private: bool) -> None:
                     await rt.abort("blockedbyclient")
 
             await page.route("**/*", _route_handler)
+            if hasattr(page, "route_web_socket"):
+                async def _ws_handler(ws: Any) -> None:
+                    if await async_is_safe_subresource_url(ws.url, allow_private=False):
+                        ws.connect_to_server()
+                    else:
+                        await ws.close(code=1008, reason="blockedbyclient")
+
+                await page.route_web_socket("**/*", _ws_handler)
         return page
 
     crawler.crawler_strategy.set_hook("before_goto", _before_goto)

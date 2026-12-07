@@ -28,6 +28,11 @@ _ALIAS_MAP = {
 }
 _MOD_CACHE_LOCK = threading.Lock()
 _MOD_CACHE: tuple[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None
+_LAST_SPEC_ERROR: str = ""
+
+
+def last_spec_error() -> str:
+    return _LAST_SPEC_ERROR
 
 
 def _mtime_sig(p: Path) -> int:
@@ -38,10 +43,18 @@ def _mtime_sig(p: Path) -> int:
 
 
 def load_spec_raw(modules_toml: Path | None = None) -> dict[str, Any]:
+    global _LAST_SPEC_ERROR
     spec_path = modules_toml or (SRC_ROOT / "modules.toml")
     if not spec_path.is_file():
+        _LAST_SPEC_ERROR = ""
         return {}
-    return tomllib.loads(spec_path.read_text(encoding="utf-8"))
+    try:
+        data = tomllib.loads(spec_path.read_text(encoding="utf-8"))
+        _LAST_SPEC_ERROR = ""
+        return data
+    except (tomllib.TOMLDecodeError, OSError) as exc:
+        _LAST_SPEC_ERROR = f"{type(exc).__name__}: {exc}"
+        return {}
 
 
 def load_modules(
@@ -125,18 +138,24 @@ def load_modules(
     for mid, cfg in out.items():
         cfg["used_by"] = sorted(used_by.get(mid, []))
 
-    # Fixed-point transitive propagation of DEGRADED / broken-dep status
+    # Fixed-point transitive propagation of DEGRADED / broken-dep status (order-independent)
     changed = True
     while changed:
         changed = False
         for mid, cfg in out.items():
-            if cfg["state"] == "ACTIVE":
+            if cfg["state"] in {"ACTIVE", "DEGRADED"}:
                 bad_deps = [d for d in cfg["depends_on"] if d in out and out[d]["state"] != "ACTIVE"]
                 if bad_deps:
-                    cfg["state"] = "DEGRADED"
-                    cfg["degraded_deps"] = bad_deps
-                    cfg["has_missing_dep"] = any(out[d]["state"] == "MISSING_CONTRACT" or out[d].get("has_missing_dep") for d in bad_deps)
-                    changed = True
+                    has_missing = any(out[d]["state"] == "MISSING_CONTRACT" or out[d].get("has_missing_dep") for d in bad_deps)
+                    if (
+                        cfg["state"] != "DEGRADED"
+                        or cfg.get("degraded_deps") != bad_deps
+                        or bool(cfg.get("has_missing_dep")) != has_missing
+                    ):
+                        cfg["state"] = "DEGRADED"
+                        cfg["degraded_deps"] = bad_deps
+                        cfg["has_missing_dep"] = has_missing
+                        changed = True
 
     with _MOD_CACHE_LOCK:
         _MOD_CACHE = (ckey, {k: dict(v) for k, v in out.items()})

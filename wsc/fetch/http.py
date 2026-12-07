@@ -118,11 +118,13 @@ def fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, prox
             policy = getattr(getattr(wreq, "redirect", None), "Policy", None)
             if policy is None or not hasattr(policy, "none"):
                 raise NetGuardError("wreq redirect.Policy.none unavailable (fail-closed)", state="network_policy_rejected")
-            client = wreq.Client(emulation=emu, redirect=policy.none())
+            dns_cls = getattr(wreq, "DnsOptions", None)
+            if not private and (dns_cls is None or not hasattr(dns_cls, "add_resolve")):
+                raise NetGuardError("wreq DnsOptions.add_resolve unavailable (fail-closed)", state="network_policy_rejected")
             cur = url
             seed_origin: tuple[str, str, int] | None = None
             for hop in range(7):
-                cur, _ = validate_public_url(cur, allow_private=private)
+                cur, ips = validate_public_url(cur, allow_private=private)
                 sp = urllib.parse.urlsplit(cur)
                 sch, host = sp.scheme.lower(), (sp.hostname or "").strip("[]").lower()
                 port = sp.port or (443 if sch == "https" else 80)
@@ -130,6 +132,12 @@ def fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, prox
                 if hop == 0 or seed_origin is None:
                     seed_origin = origin
                 hop_hdrs = strip_cross_origin_headers(base_hdrs, origin, seed_origin)
+                client_kw: dict[str, Any] = {"emulation": emu, "redirect": policy.none()}
+                if not private and ips and dns_cls is not None:
+                    dns_opts = dns_cls()
+                    dns_opts.add_resolve(host, [ips[0]])
+                    client_kw["dns_options"] = dns_opts
+                client = wreq.Client(**client_kw)
                 resp = await asyncio.wait_for(client.get(cur, headers=hop_hdrs), timeout=timeout)
                 st = resp.status.as_int() if hasattr(resp.status, "as_int") else int(resp.status)
                 rh: dict[str, str] = {}
@@ -187,10 +195,11 @@ def fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, prox
     return p
 
 
-def fetch_robots_raw(url: str, *, proxy: str | None = None, timeout: float = 6.0) -> str:
-    """Fetch raw UTF-8 `/robots.txt` strictly per RFC 9309 status rules (never passes through `html_to_md`)."""
+def fetch_robots_raw(url: str, *, proxy: str | None = None, timeout: float = 6.0) -> str | None:
+    """Fetch raw UTF-8 `/robots.txt` strictly per RFC 9309 status & streaming 512 KiB rules (returns None on unreachable/5xx)."""
     from curl_cffi import CurlOpt
 
+    _MAX_ROBOTS = 512 * 1024
     try:
         cur, ips = validate_public_url(url, allow_private=False)
         proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -203,20 +212,35 @@ def fetch_robots_raw(url: str, *, proxy: str | None = None, timeout: float = 6.0
                 if not proxies and ips:
                     hp = f"{host}:{port}"
                     sess.curl_options[CurlOpt.RESOLVE] = [f"{hp}:[{ips[0]}]" if ":" in ips[0] else f"{hp}:{ips[0]}"]
-                r = sess.get(cur, headers={"Accept": "text/plain, */*;q=0.5"}, timeout=timeout, proxies=proxies, allow_redirects=False)
-                st = int(r.status_code)
-                loc = {str(k).lower(): str(v) for k, v in (r.headers or {}).items()}.get("location")
-                if 300 <= st < 400 and loc:
-                    cur = urllib.parse.urljoin(cur, loc.strip())
-                    continue
-                if 200 <= st < 300:
-                    return (r.content or b"")[:512 * 1024].decode("utf-8", errors="replace")
-                if st >= 500:
-                    return "User-agent: *\nDisallow: /\n"
-                return ""
+                r = sess.get(cur, headers={"Accept": "text/plain, */*;q=0.5"}, timeout=timeout, proxies=proxies, allow_redirects=False, stream=True)
+                try:
+                    st = int(r.status_code)
+                    loc = {str(k).lower(): str(v) for k, v in (r.headers or {}).items()}.get("location")
+                    if 300 <= st < 400 and loc:
+                        cur = urllib.parse.urljoin(cur, loc.strip())
+                        continue
+                    if 200 <= st < 300:
+                        chunks: list[bytes] = []
+                        total = 0
+                        for ch in r.iter_content():
+                            if not ch:
+                                continue
+                            remaining = _MAX_ROBOTS - total
+                            if remaining <= 0:
+                                break
+                            chunks.append(ch[:remaining])
+                            total += min(len(ch), remaining)
+                            if total >= _MAX_ROBOTS:
+                                break
+                        return b"".join(chunks).decode("utf-8", errors="replace")
+                    if st >= 500:
+                        return None
+                    return ""
+                finally:
+                    r.close()
     except Exception:
-        return ""
-    return ""
+        return None
+    return None
 
 
 def fetch_http(
@@ -319,10 +343,10 @@ def fetch_http(
         title, md, links, is_edge = distill_response(body, content_type=ctype, base_url=cur, use_gpu_clean=use_gpu_clean)
         if not is_edge and follow_alt_md and status == 200 and (alt_url := find_alternate_markdown_url(resp_hdrs.get("link", ""), cur)):
             sp_orig = urllib.parse.urlsplit(url)
-            sp_cur = urllib.parse.urlsplit(cur)
+            sp_alt = urllib.parse.urlsplit(alt_url)
             orig_origin = (sp_orig.scheme.lower(), (sp_orig.hostname or "").strip("[]").lower(), sp_orig.port or (443 if sp_orig.scheme.lower() == "https" else 80))
-            cur_origin = (sp_cur.scheme.lower(), (sp_cur.hostname or "").strip("[]").lower(), sp_cur.port or (443 if sp_cur.scheme.lower() == "https" else 80))
-            alt_hdrs = strip_cross_origin_headers(headers, cur_origin, orig_origin) if headers else None
+            alt_origin = (sp_alt.scheme.lower(), (sp_alt.hostname or "").strip("[]").lower(), sp_alt.port or (443 if sp_alt.scheme.lower() == "https" else 80))
+            alt_hdrs = strip_cross_origin_headers(headers, alt_origin, orig_origin) if headers else None
             alt = fetch_http(alt_url, timeout=min(timeout, 12.0), headers=alt_hdrs, proxy=proxy, private=private, use_cache=use_cache, follow_alt_md=False)
             if alt.ok() and alt.meta.get("edge_markdown"):
                 alt.meta["alternate_markdown_from"] = cur

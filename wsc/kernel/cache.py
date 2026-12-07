@@ -18,7 +18,7 @@ from hishel import CacheOptions, Headers, Request, Response, SqliteStorage
 from hishel._sync_rfc import handle_request_with_rfc
 from protego import Protego
 
-from wsc.kernel.config import STATE_DIR
+from wsc.kernel.config import STATE_DIR, sqlite_journal_mode
 from wsc.kernel.registry import is_module_enabled
 
 _STATE_LOCK = threading.RLock()
@@ -54,7 +54,7 @@ def _connect(path: Path) -> sqlite3.Connection:
             return conn
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(path), timeout=10.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA journal_mode={sqlite_journal_mode(path)}")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(
@@ -176,9 +176,13 @@ def check_robots_txt(
             else:
                 try:
                     raw = fetch_text(f"{origin}/robots.txt")
-                    rp = Protego.parse(raw) if raw else None
+                    if raw is None:
+                        # RFC 9309 §2.3.1.4: unreachable / 5xx => complete disallow
+                        rp = Protego.parse("User-agent: *\nDisallow: /\n")
+                    else:
+                        rp = Protego.parse(raw) if raw else None
                 except Exception:
-                    rp = None
+                    rp = Protego.parse("User-agent: *\nDisallow: /\n")
                 with _STATE_LOCK:
                     if len(_ROBOTS_CACHE) > 512:
                         _ROBOTS_CACHE.clear()

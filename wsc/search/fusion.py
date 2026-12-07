@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+import urllib.parse
 from typing import Any
 
 from wsc.gpu import get_sidecar
@@ -20,6 +21,21 @@ def _tokenize_for_rensa(text: str) -> list[str]:
     cjk = [c for c in low if "\u4e00" <= c <= "\u9fff"]
     toks.extend(cjk[i] + cjk[i + 1] for i in range(max(0, len(cjk) - 1)))
     return toks or cjk
+
+
+def _canon_url(raw: str) -> str:
+    """Lowercase scheme and host only; preserve case-sensitive path and query (e.g., YouTube/shortlink IDs)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        sp = urllib.parse.urlsplit(s)
+        if not sp.scheme or not sp.netloc:
+            return s.rstrip("/")
+        path = sp.path.rstrip("/") or "/"
+        return urllib.parse.urlunsplit((sp.scheme.lower(), sp.netloc.lower(), path, sp.query, ""))
+    except ValueError:
+        return s.rstrip("/")
 
 
 def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[dict[str, Any]]], *, k: float = 30.0) -> list[dict[str, Any]]:
@@ -38,7 +54,7 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
     for src, items in grouped.items():
         seen_in_src: set[str] = set()
         for local_rank, r in enumerate(items, 1):
-            u = str(r.get("url") or "").rstrip("/").lower()
+            u = _canon_url(str(r.get("url") or ""))
             if not u or u in seen_in_src:
                 continue
             seen_in_src.add(u)

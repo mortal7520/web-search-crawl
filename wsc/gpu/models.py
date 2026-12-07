@@ -26,7 +26,7 @@ _BLOCKED_FILE_TOKENS = (
 )
 
 _MODELS_CACHE_LOCK = threading.Lock()
-_MODELS_CACHE: tuple[str, int, dict[str, dict[str, str]]] | None = None
+_MODELS_CACHE: tuple[str, tuple[tuple[str, int], ...], dict[str, dict[str, str]]] | None = None
 
 
 def check_model_allowed(model_id: str) -> None:
@@ -51,17 +51,28 @@ def discover_models(models_dir: Path | None = None) -> dict[str, dict[str, str]]
         return {}
     try:
         root_key = str(root.resolve())
-        mtime = root.stat().st_mtime_ns
+        dir_mtimes: list[tuple[str, int]] = [(root_key, root.stat().st_mtime_ns)]
+        for sub in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            try:
+                if sub.is_dir():
+                    dir_mtimes.append((sub.name, sub.stat().st_mtime_ns))
+            except OSError:
+                continue
+        sig = tuple(dir_mtimes)
     except OSError:
         return {}
     with _MODELS_CACHE_LOCK:
-        if _MODELS_CACHE is not None and _MODELS_CACHE[0] == root_key and _MODELS_CACHE[1] == mtime:
+        if _MODELS_CACHE is not None and _MODELS_CACHE[0] == root_key and _MODELS_CACHE[1] == sig:
             return {k: dict(v) for k, v in _MODELS_CACHE[2].items()}
 
-    files = sorted(
-        (p for p in root.glob("**/*.gguf") if p.is_file() and p.stat().st_size > 1_000_000),
-        key=lambda p: p.name.lower(),
-    )
+    files: list[Path] = []
+    for p in root.glob("**/*.gguf"):
+        try:
+            if p.is_file() and p.stat().st_size > 1_000_000:
+                files.append(p)
+        except OSError:
+            continue
+    files.sort(key=lambda p: p.name.lower())
     out: dict[str, dict[str, str]] = {}
     for p in files:
         low = p.name.lower()
@@ -94,7 +105,7 @@ def discover_models(models_dir: Path | None = None) -> dict[str, dict[str, str]]
         out.setdefault("clean", dict(out["vision"]))
 
     with _MODELS_CACHE_LOCK:
-        _MODELS_CACHE = (root_key, mtime, {k: dict(v) for k, v in out.items()})
+        _MODELS_CACHE = (root_key, sig, {k: dict(v) for k, v in out.items()})
     return out
 
 

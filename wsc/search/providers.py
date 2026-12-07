@@ -173,6 +173,12 @@ def search_ddgs(query: str, limit: int) -> list[dict[str, Any]]:
         return []
 
 
+def _safe_cli_query(query: str) -> str:
+    """Prevent downstream CLIs from misparsing a leading '-' query as a CLI option flag."""
+    q = str(query or "").strip()
+    return f" {q}" if q.startswith("-") else q
+
+
 def search_openserp(query: str, limit: int, engine: str = "bing", cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
     """Invoke `openserp.exe` directly and parse its JSON object `{"results": [...]}` properly (fixes greedy regex bug)."""
     exe = find_bin("openserp.exe", "openserp")
@@ -180,7 +186,7 @@ def search_openserp(query: str, limit: int, engine: str = "bing", cancel_event: 
         return []
     try:
         rc, out_b, _ = run_cmd(
-            [exe, "search", engine, query, "--limit", str(limit), "--log_level", "error"],
+            [exe, "search", engine, _safe_cli_query(query), "--limit", str(limit), "--log_level", "error"],
             timeout=20.0,
             cancel_event=cancel_event,
         )
@@ -285,7 +291,7 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         return []
     try:
         rc, out_b, _ = run_cmd(
-            [exe, "search", "repos", query, "--limit", str(limit), "--json", "fullName,url,description,stargazersCount"],
+            [exe, "search", "repos", "--limit", str(limit), "--json", "fullName,url,description,stargazersCount", "--", query],
             timeout=15.0,
             cancel_event=cancel_event,
         )
@@ -321,7 +327,7 @@ def search_platform_cli(platform: str, query: str, limit: int, cancel_event: thr
         wrapper = SRC_ROOT / "scripts" / "twitter_wrapper.py"
         if safe_is_file(wrapper):
             try:
-                rc, out_b, _ = run_cmd([sys.executable, str(wrapper), "search", query, "--json"], timeout=25.0, cancel_event=cancel_event)
+                rc, out_b, _ = run_cmd([sys.executable, str(wrapper), "search", _safe_cli_query(query), "--json"], timeout=25.0, cancel_event=cancel_event)
                 if rc == 0:
                     data = json.loads(out_b.decode("utf-8", "replace"))
                     items = data if isinstance(data, list) else data.get("tweets") or data.get("items") or data.get("results") or []
@@ -332,7 +338,7 @@ def search_platform_cli(platform: str, query: str, limit: int, cancel_event: thr
     for plat_name, bins in (("xiaohongshu", ("xhs.exe", "xhs")), ("bilibili", ("bili.exe", "bili")), ("boss", ("boss.exe", "boss"))):
         if canon == plat_name and (exe := find_bin(*bins)) and not exe.lower().endswith((".cmd", ".bat")):
             try:
-                rc, out_b, _ = run_cmd([exe, "search", query, "--json"], timeout=25.0, cancel_event=cancel_event)
+                rc, out_b, _ = run_cmd([exe, "search", _safe_cli_query(query), "--json"], timeout=25.0, cancel_event=cancel_event)
                 if rc == 0:
                     data = json.loads(out_b.decode("utf-8", "replace"))
                     items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
@@ -347,7 +353,7 @@ def search_platform_cli(platform: str, query: str, limit: int, cancel_event: thr
         opencli_py = SRC_ROOT / "scripts" / "opencli_wrapper.py"
         if safe_is_file(opencli_py):
             try:
-                rc, out_b, _ = run_cmd([sys.executable, str(opencli_py), canon, "search", query, "-f", "json"], timeout=28.0, cancel_event=cancel_event)
+                rc, out_b, _ = run_cmd([sys.executable, str(opencli_py), canon, "search", _safe_cli_query(query), "-f", "json"], timeout=28.0, cancel_event=cancel_event)
                 if rc == 0:
                     data = json.loads(out_b.decode("utf-8", "replace"))
                     items = data if isinstance(data, list) else data.get("items") or data.get("results") or []

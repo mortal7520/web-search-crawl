@@ -281,17 +281,21 @@ def main(argv: list[str] | None = None) -> int:
 
         ms = MemoryStore()
         if args.action == "stats":
-            _dump(ms.stats())
-            return 0
+            res = ms.stats()
+            _dump(res)
+            return 0 if res.get("ok", True) else 1
         if args.action == "optimize":
-            _dump(ms.optimize())
-            return 0
+            res = ms.optimize()
+            _dump(res)
+            return 0 if res.get("ok", True) else 1
         if args.action == "search":
-            _dump(ms.search(args.arg or "", limit=args.limit, url_prefix=args.prefix))
-            return 0
+            res = ms.search(args.arg or "", limit=args.limit, url_prefix=args.prefix)
+            _dump(res)
+            return 0 if res.get("ok", True) else 1
         text = Path(args.arg).read_text(encoding="utf-8", errors="replace") if safe_is_file(args.arg) else (args.arg or sys.stdin.read())
-        _dump(ms.ingest(url=args.url or "local://manual", title=args.title, markdown=text))
-        return 0
+        res = ms.ingest(url=args.url or "local://manual", title=args.title, markdown=text)
+        _dump(res)
+        return 0 if res.get("ok", True) else 1
 
     if args.cmd == "tree":
         from wsc.store.docs_media import convert_document
@@ -302,16 +306,18 @@ def main(argv: list[str] | None = None) -> int:
             _dump({"ok": False, "error": f"file not found: {p}"})
             return 1
         md = convert_document(p).get("markdown", "") if p.suffix.lower() == ".pdf" else p.read_text(encoding="utf-8", errors="replace")
-        _dump(query_toc_tree(md, args.query, top_k=args.top_k, use_gpu_reasoner=args.gpu))
-        return 0
+        res = query_toc_tree(md, args.query, top_k=args.top_k, use_gpu_reasoner=args.gpu)
+        _dump(res)
+        return 0 if res.get("ok", True) else 1
 
     if args.cmd == "graph":
         from wsc.store.temporal_graph import TemporalGraph
 
         tg = TemporalGraph()
         if args.action == "add":
-            _dump(tg.add_fact(args.subject, args.predicate, args.object, source_url=args.url))
-            return 0
+            res = tg.add_fact(args.subject, args.predicate, args.object, source_url=args.url)
+            _dump(res)
+            return 0 if res.get("ok", True) else 1
         _dump({"ok": True, "facts": tg.query(subject=args.subject, predicate=args.predicate, include_history=args.history)})
         return 0
 
@@ -356,7 +362,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "warc":
         from wsc.kernel.archive import replay_url
 
-        _dump({"records": replay_url(args.path, target_url=args.url)})
+        if not safe_is_file(args.path):
+            _dump({"ok": False, "error": f"warc file not found: {args.path}", "records": []})
+            return 1
+        recs = replay_url(args.path, target_url=args.url)
+        _dump({"ok": True, "records": recs})
         return 0
 
     if args.cmd == "platforms":
