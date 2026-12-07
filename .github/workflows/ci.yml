@@ -7,7 +7,11 @@ on:
 
 jobs:
   python-oss-and-tach:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,24 +21,31 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-          pip install -e ./search/agent-reach
-      - name: Official Rust tach boundary & external dependency check
+          pip install -e ./search/agent-reach --no-deps
+      - name: Official Rust tach 6-layer boundary & external dependency check
         run: |
           tach check
           tach check-external
-      - name: Run pytest suite
+      - name: Run 6-layer pytest suite
         run: pytest -q
 
   go-cli:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
-      - name: Vet and build thin Go CLI
+          go-version-file: daemon/cli-go/go.mod
+      - name: Vet and build cross-platform Go CLI
         working-directory: daemon/cli-go
+        shell: bash
         run: |
           go vet ./...
-          go build -o wsc .
-          ./wsc --version
+          OUT="wsc"
+          if [ "$RUNNER_OS" = "Windows" ]; then OUT="wsc.exe"; fi
+          go build -o "$OUT" .
+          "./$OUT" --version

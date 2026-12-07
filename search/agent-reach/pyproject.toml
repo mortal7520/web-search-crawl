@@ -4,10 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-reach"
-version = "4.0.0"
-description = "Thin MCP/CLI facade delegating directly to WebSearchCrawl v4.0 OSS engines"
+version = "4.2.0"
+description = "Thin MCP/CLI facade delegating directly to WebSearchCrawl v4.2 6-layer OSS engines"
 license = "MIT"
 requires-python = ">=3.11"
+dependencies = ["web-search-crawl>=4.0.0"]
 
 [project.scripts]
 agent-reach = "agent_reach.cli:main"

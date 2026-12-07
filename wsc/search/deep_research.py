@@ -1,0 +1,242 @@
+"""L3 federated search orchestrator (cooperative cancellation without exit hangs, persistent SQLite cache, BanditRouter) & multi-round `deep_research()` (`schema_version=1|2`)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import os
+import queue
+import re
+import threading
+import time
+from typing import Any
+
+from wsc.fetch.router import fetch
+from wsc.kernel.cache import get_search_cache, set_search_cache
+from wsc.kernel.registry import is_module_enabled
+from wsc.search.bandit import BanditRouter
+from wsc.search.catalog import resolve_platform
+from wsc.search.fusion import fuse_and_deduplicate, rerank
+from wsc.search.providers import (
+    available_tier0_providers,
+    is_cjk_query,
+    search_ddgs,
+    search_mcporter,
+    search_openserp,
+    search_platform_cli,
+    search_tailnet_searxng,
+)
+
+_BANDIT = BanditRouter()
+
+
+def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
+    raw = f"{q.lower()}|{plat}|{int(limit)}|{','.join(engines)}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def federated_search(
+    query: str,
+    *,
+    platform: str = "web",
+    limit: int = 10,
+    engines: tuple[str, ...] = ("tier0", "ddgs", "mcporter", "exa", "openserp", "tailnet"),
+    cache_ttl: float = 120.0,
+) -> dict[str, Any]:
+    """Run parallel OSS + Tier-0 search with Bandit ordering, cooperative subprocess cancellation (zero exit hang), true Per-Source RRF, Rust `rensa`, and RTX Qwen3 rerank."""
+    if not is_module_enabled("search_oss"):
+        return {"ok": False, "error": "detached: search_oss disabled", "results": []}
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "error": "empty query", "results": []}
+
+    canon, meta = resolve_platform(platform)
+    ckey = _cache_key(q, canon, limit, engines)
+    use_disk_cache = cache_ttl > 0 and not os.environ.get("PYTEST_CURRENT_TEST")
+    if use_disk_cache and (cached := get_search_cache(ckey)):
+        return {**cached, "cached": True}
+
+    if canon != "web":
+        raw = search_platform_cli(canon, q, limit)
+        if not raw:
+            dom = str(meta.get("domain") or "")
+            site_q = f"site:{dom} {q}" if dom else q
+            raw = search_ddgs(site_q, limit)
+        deduped = fuse_and_deduplicate({canon: raw})
+        ranked, rr = rerank(q, deduped, top_k=limit)
+        res = {"ok": True, "query": q, "platform": canon, "reranker": rr, "count": len(ranked), "results": ranked}
+        if use_disk_cache and ranked:
+            set_search_cache(ckey, res, ttl=cache_ttl)
+        return res
+
+    cancel_ev = threading.Event()
+    task_map: dict[str, Any] = {}
+    if "tier0" in engines:
+        for tname, tfn in available_tier0_providers():
+            task_map[tname] = lambda _fn=tfn: _fn(q, limit)
+    if "ddgs" in engines:
+        task_map["ddgs"] = lambda: search_ddgs(q, limit)
+    if "mcporter" in engines:
+        task_map["mcporter:open-websearch"] = lambda: search_mcporter(q, limit, "open-websearch.search", cancel_event=cancel_ev)
+    if "exa" in engines:
+        task_map["mcporter:exa"] = lambda: search_mcporter(q, limit, "exa.web_search_exa", cancel_event=cancel_ev)
+    if "openserp" in engines:
+        task_map["openserp"] = lambda: search_openserp(q, limit, cancel_event=cancel_ev)
+    if "tailnet" in engines:
+        task_map["tailnet"] = lambda: search_tailnet_searxng(q, limit)
+
+    bucket = "zh" if is_cjk_query(q) else "en"
+    ordered_names = _BANDIT.rank_arms(list(task_map.keys()), bucket=bucket)
+
+    # Use daemon threads + Queue instead of ThreadPoolExecutor so early-exit NEVER blocks Python process exit!
+    done_q: queue.Queue[tuple[str, list[dict[str, Any]], float]] = queue.Queue()
+
+    def _worker(name: str, fn: Any) -> None:
+        t0 = time.perf_counter()
+        rows: list[dict[str, Any]] = []
+        try:
+            rows = fn() or []
+        except Exception:
+            rows = []
+        done_q.put((name, rows, time.perf_counter() - t0))
+
+    threads: list[threading.Thread] = []
+    for name in ordered_names:
+        t = threading.Thread(target=_worker, args=(name, task_map[name]), daemon=True)
+        t.start()
+        threads.append(t)
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    sources_used: list[str] = []
+    total_hits = 0
+    deadline = time.monotonic() + 14.0
+    remaining = len(threads)
+    while remaining > 0:
+        wait = deadline - time.monotonic()
+        if wait <= 0:
+            break
+        try:
+            name, rows, elapsed = done_q.get(timeout=wait)
+        except queue.Empty:
+            break
+        remaining -= 1
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            _BANDIT.record(name, bucket=bucket, rows=rows, elapsed_sec=elapsed)
+        if rows:
+            grouped[name] = rows
+            sources_used.append(name)
+            total_hits += len(rows)
+            if total_hits >= limit * 2 and len(sources_used) >= 2:
+                break
+    cancel_ev.set()
+
+    deduped = fuse_and_deduplicate(grouped)
+    ranked, rr = rerank(q, deduped, top_k=limit)
+    res = {
+        "ok": True,
+        "query": q,
+        "platform": "web",
+        "sources": sources_used,
+        "reranker": rr,
+        "count": len(ranked),
+        "results": ranked,
+    }
+    if use_disk_cache and ranked:
+        set_search_cache(ckey, res, ttl=cache_ttl)
+    return res
+
+
+def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> str:
+    """Derive a concrete Round-2 verification/contrast query without requiring an external LLM."""
+    base_toks = set(re.findall(r"[a-zA-Z0-9_-]{3,}|[\u4e00-\u9fff]{2,}", query.lower()))
+    extra: list[str] = []
+    for pg in fetched_pages:
+        title = str(pg.get("title") or "")
+        for tok in re.findall(r"[A-Za-z0-9_-]{4,}|[\u4e00-\u9fff]{2,4}", title):
+            if tok.lower() not in base_toks and tok not in extra:
+                extra.append(tok)
+                if len(extra) >= 2:
+                    break
+        if len(extra) >= 2:
+            break
+    if extra:
+        return f"{query} {' '.join(extra)} benchmark OR pitfalls"
+    return f"{query} official documentation OR benchmark"
+
+
+def deep_research(
+    query: str,
+    *,
+    limit: int = 6,
+    max_fetch: int = 4,
+    rounds: int = 2,
+    schema_version: int = 2,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Multi-round iterative deep_loop research (`schema_version=1|2`): search -> concurrent fetch -> follow-up round -> cited dossier."""
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "error": "empty query", "schema_version": schema_version}
+
+    n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
+    seen_urls: set[str] = set()
+    round_logs: list[dict[str, Any]] = []
+    all_pages: list[dict[str, Any]] = []
+    all_search_hits: list[dict[str, Any]] = []
+    cur_query = q
+
+    for ridx in range(1, n_rounds + 1):
+        sres = federated_search(cur_query, platform="web", limit=limit)
+        hits = list(sres.get("results") or [])
+        all_search_hits.extend(hits)
+        to_fetch: list[str] = []
+        per_round_cap = max(1, max_fetch if ridx == 1 else max(1, max_fetch // 2))
+        for h in hits:
+            u = str(h.get("url") or "")
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                to_fetch.append(u)
+                if len(to_fetch) >= per_round_cap:
+                    break
+        fetched: list[dict[str, Any]] = []
+        if to_fetch:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
+                for pg in ex.map(lambda u: fetch(u, timeout=timeout), to_fetch):
+                    d = pg.to_dict()
+                    d["markdown"] = (d.get("markdown") or "")[:6000]
+                    fetched.append(d)
+        all_pages.extend(fetched)
+        round_logs.append({
+            "round": ridx,
+            "query": cur_query,
+            "sources": sres.get("sources") or [],
+            "hits": len(hits),
+            "fetched": len(fetched),
+        })
+        if ridx < n_rounds:
+            cur_query = _derive_followup_query(q, fetched)
+
+    if int(schema_version) <= 1:
+        return {"ok": True, "schema_version": 1, "query": q, "search": {"count": len(all_search_hits), "results": all_search_hits[:limit]}, "fetched": all_pages}
+
+    citations = [
+        {
+            "index": i,
+            "url": p.get("url"),
+            "title": p.get("title"),
+            "engine": p.get("engine"),
+            "status": p.get("status"),
+            "chars": len(p.get("markdown") or ""),
+            "archive_ref": p.get("body_sha") or (p.get("meta") or {}).get("archive_ref", ""),
+        }
+        for i, p in enumerate(all_pages, 1)
+    ]
+    return {
+        "ok": True,
+        "schema_version": 2,
+        "query": q,
+        "rounds": round_logs,
+        "citations": citations,
+        "fetched": all_pages,
+        "search_hits": all_search_hits[: limit * 2],
+    }

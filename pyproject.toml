@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-search-crawl"
-version = "4.0.0"
-description = "Ultra-thin modular orchestrator over top open-source search, crawl, browser, LanceDB, and Vulkan GPU engines"
+version = "4.2.0"
+description = "Clean 6-layer modular orchestrator over top open-source search, crawl, browser, LanceDB, and Vulkan GPU engines"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "wreq>=0.13.0",
     "curl_cffi>=0.17.0",
-    "selectolax>=1.0.0",
+    "selectolax>=0.3.0",
     "html-to-markdown>=3.0.0",
     "trafilatura>=2.0.0",
     "scrapling>=0.5.0",
@@ -24,18 +24,21 @@ dependencies = [
     "flashrank>=0.2.0",
     "pdf_oxide>=0.3.0",
     "markitdown>=0.1.0",
-    "warcio>=1.8.0",
+    "warcio>=1.8.2",
     "hishel>=2.0.0",
     "protego>=0.5.0",
     "mcp>=2.0.0",
+    "anyio>=4.0.0",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "tach>=0.35.0"]
 antibot = ["cloakbrowser>=0.7.0", "camoufox>=0.5.0"]
+ocr = ["pypdfium2>=4.0.0"]
+full = ["cloakbrowser>=0.7.0", "camoufox>=0.5.0", "pypdfium2>=4.0.0"]
 
 [project.scripts]
-wsc-py = "wsc.cli:main"
+wsc-py = "wsc.surfaces.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["wsc*", "crawl*"]

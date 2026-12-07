@@ -1,0 +1,146 @@
+"""L2 unified SSRF-safe `fetch()` router: RFC 9309 robots.txt, RFC 9111 hishel cache, WAF challenge detection, domain affinity, single-truth archive blob, and Tailnet offload."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from wsc.fetch.browser_ego import fetch_ego
+from wsc.fetch.browsers_crawl import fetch_crawl4ai
+from wsc.fetch.browsers_fast import fetch_cf, fetch_obscura, fetch_pinchtab
+from wsc.fetch.browsers_stealth import fetch_camoufox, fetch_cloakbrowser, fetch_scrapling
+from wsc.fetch.distill import is_waf_challenge_shell
+from wsc.fetch.http import fetch_http, fetch_robots_raw, fetch_wreq
+from wsc.kernel.archive import store_markdown_blob
+from wsc.kernel.cache import check_robots_txt, get_preferred_engine, record_domain_affinity
+from wsc.kernel.models import Page
+from wsc.kernel.net_guard import NetGuardError, scrub_credentials, validate_public_url
+from wsc.kernel.registry import is_module_enabled
+from wsc.kernel.tailnet import tailnet_fetch_remote
+
+
+def _attach_archive_sha(page: Page, *, archive: bool) -> Page:
+    if archive and page.ok() and page.markdown and not os.environ.get("PYTEST_CURRENT_TEST"):
+        ref = store_markdown_blob(page.markdown)
+        if ref:
+            page.body_sha = ref
+            page.meta["archive_ref"] = ref
+    return page
+
+
+def fetch(
+    url: str,
+    *,
+    engine: str = "auto",
+    timeout: float = 35.0,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    stealth: bool = True,
+    private: bool = False,
+    use_cache: bool = True,
+    respect_robots: bool = False,
+    record_warc: Path | None = None,
+    archive: bool = True,
+    use_gpu_clean: bool = False,
+) -> Page:
+    """Unified SSRF-safe entry point with RFC 9111 cache, RFC 9309 robots.txt, domain affinity, explicit proxy/header enforcement, and WAF challenge escalation."""
+    try:
+        clean_url, _ = validate_public_url(url, allow_private=private)
+    except NetGuardError as exc:
+        return Page(url=scrub_credentials(url), engine=engine, error=scrub_credentials(f"{exc.state}: {exc.reason}"))
+
+    if respect_robots and not private:
+        rb = check_robots_txt(clean_url, lambda u: fetch_robots_raw(u, proxy=proxy, timeout=6.0))
+        if not rb.get("allowed", True):
+            return Page(url=clean_url, status=451, engine="robots_protego", error="disallowed_by_robots_txt", meta={"robots": rb})
+
+    eng = (engine or "auto").strip().lower()
+    has_auth = bool(headers and any(k.lower() in {"authorization", "cookie", "x-api-key", "x-auth-token"} for k in headers))
+    cache_ok = use_cache and is_module_enabled("cache_watch") and not private and not has_auth and not os.environ.get("PYTEST_CURRENT_TEST")
+
+    if eng == "wreq":
+        return _attach_archive_sha(fetch_wreq(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng in {"http", "primp"}:
+        return _attach_archive_sha(
+            fetch_http(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private, use_cache=cache_ok, record_warc=record_warc, use_gpu_clean=use_gpu_clean),
+            archive=archive,
+        )
+    if eng == "obscura":
+        return _attach_archive_sha(fetch_obscura(clean_url, timeout=timeout, stealth=stealth, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng in {"cf", "cf-browser-run"}:
+        return _attach_archive_sha(fetch_cf(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng == "scrapling":
+        return _attach_archive_sha(fetch_scrapling(clean_url, timeout=timeout, stealth=stealth, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng in {"crawl4ai", "c4ai"}:
+        return _attach_archive_sha(fetch_crawl4ai(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng in {"ego", "ego-lite"}:
+        return _attach_archive_sha(fetch_ego(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng == "pinchtab":
+        return _attach_archive_sha(fetch_pinchtab(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng in {"cloak", "cloakbrowser"}:
+        return _attach_archive_sha(fetch_cloakbrowser(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng == "camoufox":
+        return _attach_archive_sha(fetch_camoufox(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+
+    tried_pref = ""
+    if cache_ok and not headers and (pref := get_preferred_engine(clean_url)) in {"obscura", "cf-browser-run", "scrapling", "crawl4ai", "cloakbrowser"}:
+        tried_pref = "cf" if pref == "cf-browser-run" else pref
+        cand = fetch(
+            clean_url,
+            engine=pref,
+            timeout=timeout,
+            headers=headers,
+            proxy=proxy,
+            stealth=stealth,
+            private=private,
+            use_cache=False,
+            record_warc=record_warc,
+            archive=archive,
+        )
+        if cand.ok() and not is_waf_challenge_shell(cand.status, cand.html, cand.markdown):
+            cand.meta["domain_affinity_hit"] = pref
+            return cand
+
+    chain: list[dict[str, Any]] = []
+    p = fetch_http(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private, use_cache=cache_ok, record_warc=record_warc, use_gpu_clean=use_gpu_clean)
+    waf_blocked = is_waf_challenge_shell(p.status, p.html, p.markdown)
+    if p.ok() and not waf_blocked and len(p.markdown) >= 120:
+        return _attach_archive_sha(p, archive=archive)
+    chain.append({"engine": p.engine, "status": p.status, "error": p.error, "chars": len(p.markdown), "waf_shell": waf_blocked})
+
+    if not headers:
+        for name, fn in (
+            ("obscura", lambda: fetch_obscura(clean_url, timeout=timeout, stealth=stealth, proxy=proxy, private=private)),
+            ("cf", lambda: fetch_cf(clean_url, timeout=timeout, proxy=proxy, private=private)),
+            ("scrapling", lambda: fetch_scrapling(clean_url, timeout=timeout, stealth=stealth, proxy=proxy, private=private)),
+            ("crawl4ai", lambda: fetch_crawl4ai(clean_url, timeout=timeout, proxy=proxy, private=private)),
+            ("cloakbrowser", lambda: fetch_cloakbrowser(clean_url, timeout=timeout, proxy=proxy, private=private)),
+        ):
+            if name == tried_pref:
+                continue
+            cand = fn()
+            cand_waf = is_waf_challenge_shell(cand.status, cand.html, cand.markdown)
+            if cand.ok() and not cand_waf and ((not p.ok() or waf_blocked) or len(cand.markdown) >= len(p.markdown)):
+                cand.meta["fallback_chain"] = chain
+                if cache_ok:
+                    record_domain_affinity(clean_url, cand.engine.split(":", 1)[0])
+                return _attach_archive_sha(cand, archive=archive)
+            chain.append({"engine": name, "status": cand.status, "error": cand.error, "waf_shell": cand_waf})
+
+        # Optional Tailnet worker offload (e.g., jdcloud-win) when opted-in via WSC_TAILNET_WORKER_URL
+        if not private and not proxy and (remote := tailnet_fetch_remote(clean_url, timeout=min(timeout, 25.0))):
+            rp = Page(
+                url=str(remote.get("url") or clean_url),
+                status=int(remote.get("status") or 200),
+                engine="tailnet:remote_worker",
+                title=str(remote.get("title") or ""),
+                markdown=str(remote.get("markdown") or ""),
+                text=str(remote.get("markdown") or ""),
+                meta={"fallback_chain": chain, "offload": remote.get("offload", "")},
+            )
+            if rp.ok():
+                return _attach_archive_sha(rp, archive=archive)
+
+    p.meta["fallback_chain"] = chain
+    return _attach_archive_sha(p, archive=archive)

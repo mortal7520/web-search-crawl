@@ -1,4 +1,4 @@
-"""Governance & audit runner backed directly by official Rust `tach check` + `tach check-external`, strict SPDX/Trove License Firewall (0 GPL/AGPL/EPL/CC-BY-NC), and Spec-vs-Status receipts."""
+"""L4c Governance & Audit runner (`tach check` + `tach check-external`, strict SPDX License Firewall, module contract/tombstone verification, and out-of-tree Spec-vs-Status receipt)."""
 
 from __future__ import annotations
 
@@ -10,14 +10,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-from wsc.config import SRC_ROOT, STATUS_DIR, find_bin, load_modules, run_cmd
+from wsc.kernel.config import SRC_ROOT, STATUS_DIR, find_bin, run_cmd
+from wsc.kernel.registry import append_changelog, check_tombstones, load_modules
 
 _FORBIDDEN_LIC_RE = re.compile(
     r"\b(?:AGPL(?:v?[23]\+?|-[23](?:\.0)?)?|Affero\s+General\s+Public\s+License"
     r"|EPL(?:-[12](?:\.0)?)?|Eclipse\s+Public\s+License"
+    r"|EUPL(?:-[12](?:\.[0-2])?)?|OSL-3\.0|CPAL"
     r"|SSPL|CC-BY-NC|Commons\s+Clause|Business\s+Source\s+License)\b"
     r"|(?<!Lesser\s)\bGNU\s+General\s+Public\s+License\b"
-    r"|(?<!L)\bGPL(?:-[23](?:\.0)?|\s*v[23]\+?)\b",
+    r"|(?<!L)\bGPL(?:-[23](?:\.0)?|\s*v?[23]\+?)?\b",
     re.I,
 )
 _PERMISSIVE_RE = re.compile(
@@ -29,7 +31,7 @@ _QUARANTINED_OPT_IN = frozenset({"gallery-dl", "mutagen", "zendriver"})
 
 
 def is_license_compliant(expr: str) -> bool:
-    """Boolean SPDX/Trove check: blocks AGPLv3, EPL, bare GPL, and `OSI Approved | GPLv3` dual-classifier bypasses."""
+    """Boolean SPDX/Trove firewall blocking AGPL, GPL (including bare GPL), EPL, EUPL, OSL-3.0, CPAL, SSPL, and CC-BY-NC."""
     cleaned = (expr or "").replace("(", " ").replace(")", " ").strip()
     if not cleaned:
         return True
@@ -57,11 +59,11 @@ def _dist_license(meta: Any) -> str:
 
 
 def run_tach_check(repo: Path | None = None) -> dict[str, Any]:
-    """Run REAL official Rust `tach check` + `tach check-external` against `tach.toml`."""
+    """Run official Rust `tach check` + `tach check-external` against `tach.toml`."""
     root = repo or SRC_ROOT
     exe = find_bin("tach.exe", "tach")
     if not exe:
-        return {"ok": False, "tool": "tach", "error": "tach CLI not installed (uv pip install tach)"}
+        return {"ok": False, "tool": "tach", "error": "tach CLI not installed"}
     rc1, out1, err1 = run_cmd([exe, "check"], cwd=root, timeout=30.0)
     rc2, out2, err2 = run_cmd([exe, "check-external"], cwd=root, timeout=30.0)
     msg = "\n".join(
@@ -80,38 +82,56 @@ def run_license_audit() -> dict[str, Any]:
     """Audit installed Python packages against the strict zero-GPL/AGPL/EPL/CC-BY-NC License Firewall."""
     blocked: list[dict[str, str]] = []
     quarantined: list[dict[str, str]] = []
-    scanned = 0
+    unknown_count = 0
+    seen: set[tuple[str, str]] = set()
     for dist in importlib.metadata.distributions():
         meta = dist.metadata
         name = (meta.get("Name") or "").strip()
         if not name:
             continue
-        scanned += 1
         norm = name.lower().replace("_", "-")
+        if (norm, dist.version) in seen:
+            continue
+        seen.add((norm, dist.version))
         lic = _dist_license(meta)
+        if lic == "UNKNOWN":
+            unknown_count += 1
+            continue
         if not is_license_compliant(lic):
             rec = {"package": name, "version": dist.version, "license": lic}
             if norm in _QUARANTINED_OPT_IN:
                 quarantined.append(rec)
             else:
                 blocked.append(rec)
-    return {"ok": len(blocked) == 0, "scanned": scanned, "blocked": blocked, "quarantined_opt_in": quarantined}
+    return {
+        "ok": len(blocked) == 0,
+        "scanned": len(seen),
+        "unknown_metadata": unknown_count,
+        "blocked": blocked,
+        "quarantined_opt_in": quarantined,
+    }
 
 
-def run_full_audit(*, write_receipt: bool = True) -> dict[str, Any]:
-    """Run official `tach check` + `tach check-external` + SPDX license audit + out-of-tree Spec-vs-Status receipt."""
-    tach_res = run_tach_check()
+def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> dict[str, Any]:
+    """Run official `tach check` + `tach check-external` + SPDX firewall + module contracts + tombstones + out-of-tree receipt."""
+    root = repo or SRC_ROOT
+    tach_res = run_tach_check(root)
     lic_res = run_license_audit()
-    mods = load_modules()
-    spec_path = SRC_ROOT / "modules.toml"
+    mods = load_modules(repo_root=root)
+    resurrected = check_tombstones(repo_root=root)
+    missing_contracts = {k: v["missing_paths"] for k, v in mods.items() if v.get("state") == "MISSING_CONTRACT"}
+    spec_path = root / "modules.toml"
     spec_sha = hashlib.sha256(spec_path.read_bytes()).hexdigest()[:16] if spec_path.is_file() else ""
     report = {
-        "ok": bool(tach_res.get("ok")) and bool(lic_res.get("ok")),
-        "schema_version": "4.0",
+        "ok": bool(tach_res.get("ok")) and bool(lic_res.get("ok")) and not resurrected and not missing_contracts,
+        "schema_version": "4.2",
         "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "modules_spec_sha256": spec_sha,
-        "active_modules": sorted(k for k, v in mods.items() if v["enabled"]),
-        "detached_modules": sorted(k for k, v in mods.items() if not v["enabled"]),
+        "active_modules": sorted(k for k, v in mods.items() if v["state"] == "ACTIVE"),
+        "degraded_modules": sorted(k for k, v in mods.items() if v["state"] == "DEGRADED"),
+        "detached_modules": sorted(k for k, v in mods.items() if v["state"] == "DETACHED"),
+        "missing_contracts": missing_contracts,
+        "resurrected_tombstones": resurrected,
         "tach": tach_res,
         "licenses": lic_res,
     }
@@ -119,6 +139,7 @@ def run_full_audit(*, write_receipt: bool = True) -> dict[str, Any]:
         try:
             STATUS_DIR.mkdir(parents=True, exist_ok=True)
             (STATUS_DIR / "audit_receipt.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            append_changelog({"event": "audit", "ok": report["ok"], "spec_sha256": spec_sha})
         except OSError:
             pass
     return report

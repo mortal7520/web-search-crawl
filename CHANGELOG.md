@@ -2,6 +2,37 @@
 
 All notable changes to WebSearchCrawl are documented in this file.
 
+## [4.2.0] - 2026-12-07
+
+### Changed
+- **Clean 6-Layer Strict DAG Skeleton (`L0 -> L5`, enforced by Rust `tach`)**:
+  - Replaced flat `wsc/` files and the 1,061-line `wsc/fetch.py` monolith with single-responsibility packages: `wsc/kernel/` (L0: `config`, `net_guard`, `models`, `registry`, `cache`, `archive`, `tailnet`), `wsc/gpu/` (L1: `models`, `sidecar`), `wsc/fetch/` (L2: `distill`, `http`, `browsers_fast`, `browsers_crawl`, `browsers_stealth`, `browser_ego`, `shadow_api`, `router`), `wsc/search/` (L3: `catalog`, `providers`, `bandit`, `fusion`, `deep_research`), `wsc/store/` (L4a: `memory`, `tree_index`, `temporal_graph`, `docs_media`, `pipeline`), `wsc/desktop/` (L4b: `cua_vision`), `wsc/governance/` (L4c: `audit`), and `wsc/surfaces/` (L5: `cli`, `mcp_crawl`, `mcp_search`, `mcp_proxy.mjs`, `bench`).
+  - Upgraded `modules.toml` + `wsc/kernel/registry.py` with auto-derived `UsedBy` blast radius, transitive 4-state contracts (`ACTIVE`/`DEGRADED`/`DETACHED`/`MISSING_CONTRACT`), `required_paths`, `verify_cmd`, `upgrade_policy`, `kill_switch`, `[tombstones]`, and file-locked SHA-256 hash-chained `modules-changelog.jsonl`.
+- **Full 59-Platform Search, Tier-0 APIs, BanditRouter & Deep Research v2 (`wsc/search/`)**:
+  - Restored 59-platform declarative catalog + `route_url()`, optional `.env` Tier-0 APIs (`tavily`/`brave`/`serper`/`bocha`/`perplexity`/`jina`), 24h-decayed quality-weighted `BanditRouter`, true Per-Source RRF fusion, persistent SQLite search cache, and multi-round `deep_research(schema_version=2)`.
+- **Knowledge, OCR, Shadow API Replay & Tailnet Deployment**:
+  - Completed Shadow API loop (`HAR 1.2` + Scrapling `record_requests` -> SQLite `shadow_routes.db` -> `$0` pure HTTP replay).
+  - Added `PageIndex`-inspired hierarchical TOC tree retriever (`wsc/store/tree_index.py`), embedded SQLite bi-temporal graph (`wsc/store/temporal_graph.py`), RTX GPU OCR stage (`LightOnOCR-3` / `Qwen3-VL` loopback), and ready-to-deploy `deploy/jdcloud-win/` Tailnet CGNAT worker kit.
+- **Cross-Project & Dual-Platform Compatibility**:
+  - Kept semver `4.2.0` (`4.` prefix compatible with downstream monitors) and preserved live LanceDB `passages_v4` schema untouched.
+  - Added `wsc read <url>`, `crawl fetch --format markdown|json|html`, `agent-reach search <platform> <query>`, cross-platform `APP_ROOT` resolution (Windows/WSL/Linux), and dual-OS GitHub Actions CI (`ubuntu-latest` + `windows-latest`).
+
+### Fixed
+- **P0 Security & Protocol Fixes**:
+  - Eliminated Windows `.cmd` shell shim execution (BatBadBut / CVE-2024-24576) across `mcporter`, `opencli`, `twitter`, `defuddle`, `cf`, and `yt-dlp`.
+  - Fixed Scrapling pre-navigation SSRF routing by switching all 3 browser call sites from `page_action=` (post-load) to `page_setup=` (pre-navigation).
+  - Hardened `_fetch_wreq` with `redirect=Policy.none()`, per-hop `validate_public_url`, `strip_cross_origin_headers`, explicit `timeout`, and 8 MiB cap.
+  - Restored `Ego-Lite` fail-closed rejection of `proxy`/`headers`, moved auth token from process argv to `WSC_EGO_TOKEN` env, made missing `page.route` fail closed, and enforced explicit proxy handling across all engines.
+  - Fixed `mcp_proxy.mjs` idle-reap lifecycle bug by replaying cached `initialize` + `notifications/initialized` on lazy respawn, replacing `intentionalReap` with `WeakSet`, and killing process trees on Windows.
+  - Added process-level `fd=1` stdio isolation in `mcp_crawl` & `mcp_search` so third-party prints can never corrupt MCP JSON-RPC framing.
+  - Fixed RFC 8288 alternate markdown link check to block HTTPS->HTTP credential downgrade, set `ignore_https_errors=False` in Crawl4AI, stripped sensitive headers + added file locks in `warcio` archival, and prevented `CuaDriver` UIA queries from overwriting caller input screenshots.
+- **P1 Concurrency, Search, Memory & CLI Fixes**:
+  - Removed global `_LOCK` around blocking `hishel` network I/O and `robots.txt` fetches (using lock-free `hishel` + per-origin single-flight locking).
+  - Fixed `openserp` JSON object parsing, added Exa's required `objective` parameter, fixed true Per-Source RRF math, eliminated CLI exit hang on early-exit search threads, and moved `FlashRank` & `Crawl4AI` caches off C: drive.
+  - Fixed LanceDB `url_prefix` LIKE wildcard injection (`starts_with` + exact literal match), mixed-embedder FTS recall invisibility, and per-store mutation locking.
+  - Fixed Go `wsc.exe` CWD hijacking (now injects `PYTHONPATH` and preserves caller CWD) and cross-platform Python resolution; fixed `scripts/bootstrap.ps1` and Windows `WinError 123` on inline text in `wsc memory ingest`.
+  - Added Windows Job Object (`KILL_ON_JOB_CLOSE`) to `llama-server.exe` & `ego-browser`, batched `embed()` to prevent HTTP 400 ubatch overflow, fixed `discover_models()` non-commercial allowlist firewall, and protected in-flight GPU inference from idle reaping.
+
 ## [4.0.0] - 2026-12-06
 
 ### Changed

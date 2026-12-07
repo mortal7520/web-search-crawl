@@ -1,0 +1,357 @@
+"""L3 search providers: Tier-0 `.env` APIs (Tavily/Brave/Perplexity/Serper/Bocha/Jina/Valyu), `mcporter` (Node direct, fixed Exa `objective`), `openserp` (fixed JSON object parsing), `ddgs`, Tailnet `SearXNG`, and direct platform CLIs — ZERO `.cmd` shell execution."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import threading
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from wsc.kernel.config import APP_ROOT, SRC_ROOT, find_bin, find_node, read_runtime_secret, run_cmd, safe_is_file
+from wsc.kernel.net_guard import NetGuardError, scrub_credentials, validate_public_url
+from wsc.kernel.tailnet import resolve_tailnet_endpoint, tailnet_get_json
+from wsc.search.catalog import resolve_platform
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_CN_NOISE_DOMAINS = frozenset({
+    "baidu.com",
+    "zhidao.baidu.com",
+    "baijiahao.baidu.com",
+    "sohu.com",
+    "163.com",
+    "sina.com.cn",
+    "360doc.com",
+    "csdn.net",
+    "blog.csdn.net",
+    "cnblogs.com",
+    "jianshu.com",
+    "jb51.net",
+})
+
+
+def is_cjk_query(q: str) -> bool:
+    return bool(_CJK_RE.search(q or ""))
+
+
+def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform: str = "web") -> list[dict[str, Any]]:
+    is_cjk = is_cjk_query(query)
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        url = str(r.get("url") or r.get("href") or r.get("link") or "").strip()
+        if not url:
+            continue
+        try:
+            validate_public_url(url, allow_private=False, resolve_dns=False)
+        except NetGuardError:
+            continue
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host.endswith("bing.com") and "/ck/a" in url:
+            continue
+        if not is_cjk and platform == "web" and (host in _CN_NOISE_DOMAINS or any(host.endswith("." + d) for d in _CN_NOISE_DOMAINS)):
+            continue
+        title = str(r.get("title") or r.get("name") or "").strip()
+        snippet = str(r.get("snippet") or r.get("body") or r.get("content") or r.get("description") or r.get("summary") or "").strip()[:500]
+        out.append({"title": title, "url": scrub_credentials(url), "snippet": snippet, "source": source, "platform": platform})
+    return out
+
+
+def _http_json_post(url: str, payload: dict[str, Any], headers: dict[str, str], *, timeout: float = 12.0) -> Any:
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json", "Accept": "application/json", **headers}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+
+
+def _http_json_get(url: str, headers: dict[str, str], *, timeout: float = 12.0) -> Any:
+    req = urllib.request.Request(url, headers={"Accept": "application/json", **headers}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+
+
+# --- Tier-0 Optional .env Paid/API Providers (auto-enabled only when key exists in env or APP_ROOT/config/.env) ---
+
+def search_tavily(query: str, limit: int) -> list[dict[str, Any]]:
+    key = read_runtime_secret("TAVILY_API_KEY")
+    if not key:
+        return []
+    try:
+        data = _http_json_post("https://api.tavily.com/search", {"api_key": key, "query": query, "max_results": limit}, {})
+        return clean_rows(data.get("results") or [], query=query, source="tier0:tavily")
+    except Exception:
+        return []
+
+
+def search_brave(query: str, limit: int) -> list[dict[str, Any]]:
+    key = read_runtime_secret("BRAVE_API_KEY")
+    if not key:
+        return []
+    try:
+        qs = urllib.parse.urlencode({"q": query, "count": min(limit, 20)})
+        data = _http_json_get(f"https://api.search.brave.com/res/v1/web/search?{qs}", {"X-Subscription-Token": key})
+        items = ((data.get("web") or {}).get("results") or []) if isinstance(data, dict) else []
+        return clean_rows(items, query=query, source="tier0:brave")
+    except Exception:
+        return []
+
+
+def search_serper(query: str, limit: int) -> list[dict[str, Any]]:
+    key = read_runtime_secret("SERPER_API_KEY")
+    if not key:
+        return []
+    try:
+        data = _http_json_post("https://google.serper.dev/search", {"q": query, "num": min(limit, 20)}, {"X-API-KEY": key})
+        return clean_rows(data.get("organic") or [], query=query, source="tier0:serper")
+    except Exception:
+        return []
+
+
+def search_bocha(query: str, limit: int) -> list[dict[str, Any]]:
+    key = read_runtime_secret("BOCHA_API_KEY")
+    if not key:
+        return []
+    try:
+        data = _http_json_post("https://api.bochaai.com/v1/web-search", {"query": query, "count": min(limit, 20), "summary": True}, {"Authorization": f"Bearer {key}"})
+        items = (((data.get("data") or {}).get("webPages") or {}).get("value") or []) if isinstance(data, dict) else []
+        return clean_rows(items, query=query, source="tier0:bocha")
+    except Exception:
+        return []
+
+
+def search_perplexity(query: str, limit: int) -> list[dict[str, Any]]:
+    key = read_runtime_secret("PERPLEXITY_API_KEY")
+    if not key:
+        return []
+    try:
+        data = _http_json_post(
+            "https://api.perplexity.ai/search",
+            {"query": query, "max_results": min(limit, 20)},
+            {"Authorization": f"Bearer {key}"},
+        )
+        return clean_rows(data.get("results") or [], query=query, source="tier0:perplexity")
+    except Exception:
+        return []
+
+
+def search_jina(query: str, limit: int) -> list[dict[str, Any]]:
+    key = read_runtime_secret("JINA_API_KEY")
+    if not key:
+        return []
+    try:
+        qs = urllib.parse.urlencode({"q": query})
+        data = _http_json_get(f"https://s.jina.ai/?{qs}", {"Authorization": f"Bearer {key}"})
+        items = (data.get("data") or []) if isinstance(data, dict) else []
+        return clean_rows(items[:limit], query=query, source="tier0:jina")
+    except Exception:
+        return []
+
+
+def available_tier0_providers() -> list[tuple[str, Any]]:
+    cands = (
+        ("tier0:tavily", "TAVILY_API_KEY", search_tavily),
+        ("tier0:brave", "BRAVE_API_KEY", search_brave),
+        ("tier0:serper", "SERPER_API_KEY", search_serper),
+        ("tier0:bocha", "BOCHA_API_KEY", search_bocha),
+        ("tier0:perplexity", "PERPLEXITY_API_KEY", search_perplexity),
+        ("tier0:jina", "JINA_API_KEY", search_jina),
+    )
+    return [(name, fn) for name, env_k, fn in cands if read_runtime_secret(env_k)]
+
+
+# --- Free OSS Providers (Zero .cmd Shell Execution) ---
+
+def search_ddgs(query: str, limit: int) -> list[dict[str, Any]]:
+    try:
+        from ddgs import DDGS
+
+        raw = list(DDGS().text(query, max_results=max(1, min(limit, 20))))
+        return clean_rows(raw, query=query, source="ddgs")
+    except Exception:
+        return []
+
+
+def search_openserp(query: str, limit: int, engine: str = "bing", cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
+    """Invoke `openserp.exe` directly and parse its JSON object `{"results": [...]}` properly (fixes greedy regex bug)."""
+    exe = find_bin("openserp.exe", "openserp")
+    if not exe or exe.lower().endswith((".cmd", ".bat")):
+        return []
+    try:
+        rc, out_b, _ = run_cmd(
+            [exe, "search", engine, query, "--limit", str(limit), "--log_level", "error"],
+            timeout=20.0,
+            cancel_event=cancel_event,
+        )
+        if rc != 0:
+            return []
+        txt = out_b.decode("utf-8", errors="replace").strip()
+        items: list[dict[str, Any]] = []
+        try:
+            obj = json.loads(txt)
+            if isinstance(obj, dict) and isinstance(obj.get("results"), list):
+                items = [x for x in obj["results"] if isinstance(x, dict)]
+            elif isinstance(obj, list):
+                items = [x for x in obj if isinstance(x, dict)]
+        except ValueError:
+            # Handle occasional leading log line before JSON object
+            start = txt.find("{")
+            if start != -1:
+                obj = json.loads(txt[start:])
+                if isinstance(obj, dict) and isinstance(obj.get("results"), list):
+                    items = [x for x in obj["results"] if isinstance(x, dict)]
+        return clean_rows(items, query=query, source=f"openserp:{engine}")
+    except Exception:
+        return []
+
+
+def _mcporter_cmd() -> list[str] | None:
+    node = find_node()
+    cli_js = APP_ROOT / "node-tools" / "node_modules" / "mcporter" / "dist" / "cli.js"
+    if node and safe_is_file(cli_js):
+        return [str(node), str(cli_js)]
+    exe = find_bin("mcporter.exe", "mcporter")
+    if exe and not exe.lower().endswith((".cmd", ".bat")):
+        return [exe]
+    return None
+
+
+def search_mcporter(
+    query: str,
+    limit: int,
+    tool: str = "open-websearch.search",
+    cancel_event: threading.Event | None = None,
+) -> list[dict[str, Any]]:
+    """Invoke `mcporter` directly via `node cli.js` (no `.cmd` RCE!) and pass Exa's required `objective` parameter."""
+    base = _mcporter_cmd()
+    if not base:
+        return []
+    try:
+        if "open-websearch" in tool:
+            payload: dict[str, Any] = {"query": query, "limit": limit}
+        elif "web_search_exa" in tool:
+            payload = {
+                "query": query,
+                "numResults": limit,
+                "objective": f"Return authoritative, directly relevant documents and exact facts answering: {query}",
+            }
+        else:
+            payload = {"query": query, "numResults": limit}
+        rc, out_b, _ = run_cmd([*base, "call", tool, "--args", json.dumps(payload, ensure_ascii=False)], timeout=22.0, cancel_event=cancel_event)
+        if rc != 0:
+            return []
+        txt = out_b.decode("utf-8", errors="replace").strip()
+        rows: list[dict[str, Any]] = []
+        try:
+            obj = json.loads(txt)
+            items = obj.get("results") if isinstance(obj, dict) else obj
+            if isinstance(items, list):
+                rows = [x for x in items if isinstance(x, dict)]
+        except ValueError:
+            # Exa often formats results as structured markdown blocks (`Title: ...`, `URL: https://...`, `Text: ...`)
+            cur_title = ""
+            for line in txt.splitlines():
+                s = line.strip()
+                if s.lower().startswith("title:"):
+                    cur_title = s.split(":", 1)[1].strip()
+                elif m := re.search(r"https?://[^\s)\"'>]+", s):
+                    u = m.group(0).rstrip(".,;")
+                    rows.append({"title": cur_title or u, "url": u, "snippet": s[:300]})
+                    cur_title = ""
+                    if len(rows) >= limit:
+                        break
+        return clean_rows(rows, query=query, source=f"mcporter:{tool}")
+    except Exception:
+        return []
+
+
+def fetch_via_exa(urls: list[str], *, max_chars: int = 4000) -> str:
+    """Leverage Exa's free `web_fetch_exa` batch markdown reader directly via `node mcporter/dist/cli.js`."""
+    base = _mcporter_cmd()
+    if not base or not urls:
+        return ""
+    try:
+        payload = {"urls": urls[:5], "maxCharacters": int(max_chars)}
+        rc, out_b, _ = run_cmd([*base, "call", "exa.web_fetch_exa", "--args", json.dumps(payload)], timeout=25.0)
+        return out_b.decode("utf-8", errors="replace").strip() if rc == 0 else ""
+    except Exception:
+        return ""
+
+
+def search_github(query: str, limit: int, cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
+    exe = find_bin("gh.exe", "gh")
+    if not exe or exe.lower().endswith((".cmd", ".bat")):
+        return []
+    try:
+        rc, out_b, _ = run_cmd(
+            [exe, "search", "repos", query, "--limit", str(limit), "--json", "fullName,url,description,stargazersCount"],
+            timeout=15.0,
+            cancel_event=cancel_event,
+        )
+        if rc != 0:
+            return []
+        rows = [
+            {"title": r.get("fullName", ""), "url": r.get("url", ""), "snippet": f"[stars:{r.get('stargazersCount', 0)}] {r.get('description') or ''}"}
+            for r in json.loads(out_b.decode("utf-8", "replace"))
+        ]
+        return clean_rows(rows, query=query, source="gh_cli", platform="github")
+    except Exception:
+        return []
+
+
+def search_tailnet_searxng(query: str, limit: int) -> list[dict[str, Any]]:
+    base = resolve_tailnet_endpoint("WSC_TAILNET_SEARXNG_URL")
+    if not base:
+        return []
+    qs = urllib.parse.urlencode({"q": query, "format": "json"})
+    data = tailnet_get_json(f"{base}/search?{qs}", timeout=12.0)
+    if not data:
+        return []
+    return clean_rows((data.get("results") or [])[:limit], query=query, source="tailnet:searxng")
+
+
+def search_platform_cli(platform: str, query: str, limit: int, cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
+    """Delegate social/vertical search directly to native `.exe` or Python wrapper scripts (ZERO `.cmd` injection!)."""
+    canon, meta = resolve_platform(platform)
+    if canon == "github":
+        return search_github(query, limit, cancel_event=cancel_event)
+
+    if canon == "twitter":
+        wrapper = SRC_ROOT / "scripts" / "twitter_wrapper.py"
+        if safe_is_file(wrapper):
+            try:
+                rc, out_b, _ = run_cmd([sys.executable, str(wrapper), "search", query, "--json"], timeout=25.0, cancel_event=cancel_event)
+                if rc == 0:
+                    data = json.loads(out_b.decode("utf-8", "replace"))
+                    items = data if isinstance(data, list) else data.get("tweets") or data.get("items") or data.get("results") or []
+                    return clean_rows([x for x in items if isinstance(x, dict)][:limit], query=query, source="twitter_cli", platform=canon)
+            except Exception:
+                pass
+
+    for plat_name, bins in (("xiaohongshu", ("xhs.exe", "xhs")), ("bilibili", ("bili.exe", "bili")), ("boss", ("boss.exe", "boss"))):
+        if canon == plat_name and (exe := find_bin(*bins)) and not exe.lower().endswith((".cmd", ".bat")):
+            try:
+                rc, out_b, _ = run_cmd([exe, "search", query, "--json"], timeout=25.0, cancel_event=cancel_event)
+                if rc == 0:
+                    data = json.loads(out_b.decode("utf-8", "replace"))
+                    items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
+                    return clean_rows([x for x in items if isinstance(x, dict)][:limit], query=query, source=f"{plat_name}_cli", platform=canon)
+            except Exception:
+                pass
+
+    if meta.get("transport") == "mcporter_exa":
+        return search_mcporter(f"{canon} {query}", limit, tool="exa.web_search_exa", cancel_event=cancel_event)
+
+    if meta.get("transport") == "opencli" and canon != "linkedin":
+        opencli_py = SRC_ROOT / "scripts" / "opencli_wrapper.py"
+        if safe_is_file(opencli_py):
+            try:
+                rc, out_b, _ = run_cmd([sys.executable, str(opencli_py), canon, "search", query, "-f", "json"], timeout=28.0, cancel_event=cancel_event)
+                if rc == 0:
+                    data = json.loads(out_b.decode("utf-8", "replace"))
+                    items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
+                    return clean_rows([x for x in items if isinstance(x, dict)][:limit], query=query, source=f"opencli:{canon}", platform=canon)
+            except Exception:
+                pass
+    return []

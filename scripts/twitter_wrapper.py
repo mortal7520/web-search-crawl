@@ -39,7 +39,7 @@ def _build_env() -> dict[str, str]:
 def main(argv: list[str] | None = None) -> int:
     ensure_utf8_stdio()
     args = sys.argv[1:] if argv is None else argv
-    twitter_exe = VENV_DIR / "Scripts" / "twitter.exe"
+    twitter_exe = VENV_DIR / ("Scripts" if os.name == "nt" else "bin") / ("twitter.exe" if os.name == "nt" else "twitter")
     proc = subprocess.run([str(twitter_exe), *args], env=_build_env())
     return int(proc.returncode)
 

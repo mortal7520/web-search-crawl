@@ -1,10 +1,11 @@
-"""Hybrid semantic + BM25 memory deeply utilizing `LanceDB` native Rust `query_type='hybrid'` + `RRFReranker` + `BTree` scalar indexes + `optimize()` + RTX 5070 Ti `Qwen3`."""
+"""L4a Hybrid semantic + BM25 memory over LanceDB (`passages_v4` backward-compatible with live `D:\\money` data, zero LIKE wildcard injection, locked atomic upserts, deferred index rebuild, and cross-embedder FTS visibility)."""
 
 from __future__ import annotations
 
 import hashlib
 import math
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -13,8 +14,9 @@ import lancedb
 from lancedb.rerankers import RRFReranker
 import pyarrow as pa
 
-from wsc.config import MEMORY_DIR, is_module_enabled
 from wsc.gpu import get_sidecar
+from wsc.kernel.config import MEMORY_DIR
+from wsc.kernel.registry import is_module_enabled
 
 _VEC_DIM = 512
 _TABLE_NAME = "passages_v4"
@@ -27,6 +29,14 @@ _SCHEMA = pa.schema([
     pa.field("ts", pa.float64()),
     pa.field("vector", pa.list_(pa.float32(), _VEC_DIM)),
 ])
+_STORE_LOCKS_GUARD = threading.Lock()
+_STORE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _lock_for(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _STORE_LOCKS_GUARD:
+        return _STORE_LOCKS.setdefault(key, threading.RLock())
 
 
 def _l2_slice(vec: list[float], dim: int = _VEC_DIM) -> list[float]:
@@ -38,7 +48,6 @@ def _l2_slice(vec: list[float], dim: int = _VEC_DIM) -> list[float]:
 
 
 def _fallback_embed(text: str, dim: int = _VEC_DIM) -> list[float]:
-    """Deterministic fallback ONLY when local GPU sidecar is disabled or in offline unit tests."""
     low = (text or "").lower()
     toks = re.findall(r"[a-z0-9_]{2,}", low)
     cjk = [c for c in low if "\u4e00" <= c <= "\u9fff"]
@@ -53,7 +62,6 @@ def _fallback_embed(text: str, dim: int = _VEC_DIM) -> list[float]:
 
 
 def _chunk_text(text: str, *, max_chars: int = 1000, overlap: int = 120) -> list[str]:
-    """Chunk text without truncating long paragraphs (uses sliding stride with overlap)."""
     clean = (text or "").strip()
     if not clean:
         return []
@@ -83,17 +91,24 @@ def _chunk_text(text: str, *, max_chars: int = 1000, overlap: int = 120) -> list
     return chunks
 
 
+def _sql_quote(val: str) -> str:
+    return "'" + str(val).replace("'", "''") + "'"
+
+
 class MemoryStore:
-    """Deep LanceDB wrapper: native Tantivy CJK n-gram FTS + native `query_type='hybrid'` `RRFReranker` + `BTree` scalar indexes + `optimize()`."""
+    """Thread-safe LanceDB wrapper preserving `passages_v4` compatibility, preventing wildcard injection, and ensuring cross-embedder FTS recall."""
 
     def __init__(self, db_dir: str | Path | None = None) -> None:
         self.db_dir = Path(db_dir) if db_dir else MEMORY_DIR
         self.db_dir.mkdir(parents=True, exist_ok=True)
-        self.db = lancedb.connect(str(self.db_dir))
-        if _TABLE_NAME in self.db.list_tables().tables:
-            self.table = self.db.open_table(_TABLE_NAME)
-        else:
-            self.table = self.db.create_table(_TABLE_NAME, schema=_SCHEMA)
+        self._lock = _lock_for(self.db_dir)
+        self._dirty_writes = 0
+        with self._lock:
+            self.db = lancedb.connect(str(self.db_dir))
+            if _TABLE_NAME in self.db.list_tables().tables:
+                self.table = self.db.open_table(_TABLE_NAME)
+            else:
+                self.table = self.db.create_table(_TABLE_NAME, schema=_SCHEMA)
 
     def _embed(self, texts: list[str], *, is_query: bool = False) -> tuple[list[list[float]], str]:
         sc = get_sidecar("embed", timeout=20.0)
@@ -109,29 +124,31 @@ class MemoryStore:
 
     def rebuild_indexes(self) -> None:
         """Build native LanceDB Tantivy CJK n-gram FTS index and BTree scalar indexes on `url`/`embedder`."""
-        try:
-            self.table.create_index(
-                "text",
-                config=lancedb.index.FTS(base_tokenizer="ngram", ngram_min_length=2, ngram_max_length=3),
-                replace=True,
-            )
-        except Exception:
-            pass
-        for col in ("url", "embedder"):
+        with self._lock:
             try:
-                self.table.create_index(col, config=lancedb.index.BTree(), replace=True)
+                self.table.create_index(
+                    "text",
+                    config=lancedb.index.FTS(base_tokenizer="ngram", ngram_min_length=2, ngram_max_length=3),
+                    replace=True,
+                )
             except Exception:
                 pass
+            for col in ("url", "embedder"):
+                try:
+                    self.table.create_index(col, config=lancedb.index.BTree(), replace=True)
+                except Exception:
+                    pass
+            self._dirty_writes = 0
 
     rebuild_fts = rebuild_indexes
 
     def optimize(self) -> dict[str, Any]:
-        """Run native LanceDB fragment compaction & cleanup (`table.optimize()`)."""
-        try:
-            self.table.optimize()
-            return {"ok": True, "backend": "lancedb", "passages": self.table.count_rows()}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        with self._lock:
+            try:
+                self.table.optimize()
+                return {"ok": True, "backend": "lancedb", "passages": self.table.count_rows()}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
 
     def ingest(self, *, url: str, title: str = "", markdown: str = "", build_fts: bool = True) -> dict[str, Any]:
         if not is_module_enabled("memory_lancedb"):
@@ -154,15 +171,12 @@ class MemoryStore:
             }
             for idx, (chunk, vec) in enumerate(zip(chunks, vecs))
         ]
-        # Delete stale orphan chunks for this URL before inserting updated chunks
-        safe_url = url.replace("'", "''")
-        try:
-            self.table.delete(f"url = '{safe_url}'")
-        except Exception:
-            pass
-        self.table.add(rows)
-        if build_fts:
-            self.rebuild_indexes()
+        with self._lock:
+            self.table.delete(f"url = {_sql_quote(url)}")
+            self.table.add(rows)
+            self._dirty_writes += 1
+            if build_fts:
+                self.rebuild_indexes()
         return {"ok": True, "chunks": len(rows), "embedder": embedder, "backend": "lancedb"}
 
     def search(self, query: str, *, limit: int = 8, rerank: bool = True, url_prefix: str = "") -> dict[str, Any]:
@@ -174,39 +188,62 @@ class MemoryStore:
         qvecs, embedder = self._embed([query], is_query=True)
         qvec = qvecs[0]
         k = max(1, min(int(limit), 50))
-        fetch_k = max(20, min(k * 4, 50))
-        where_parts = [f"embedder = '{embedder}'"]
-        if url_prefix:
-            safe_pre = url_prefix.replace("'", "''")
-            where_parts.append(f"url LIKE '{safe_pre}%'")
-        where_clause = " AND ".join(where_parts)
+        fetch_k = max(20, min(k * 4, 60))
 
-        # Native LanceDB Rust hybrid search (ANN vector + Tantivy BM25 fused via native RRFReranker)
+        # Safe prefix filter without LIKE wildcard injection (`%` / `_` treated literally via starts_with + Python check).
+        prefix_sql = f"starts_with(url, {_sql_quote(url_prefix)})" if url_prefix else ""
+        emb_where = f"embedder = {_sql_quote(embedder)}"
+        hybrid_where = f"{emb_where} AND {prefix_sql}" if prefix_sql else emb_where
+
         fusion_mode = "lancedb_native_hybrid_rrf"
-        ordered: list[dict[str, Any]] = []
+        hybrid_rows: list[dict[str, Any]] = []
         try:
-            ordered = (
+            hybrid_rows = (
                 self.table.search(query_type="hybrid", vector_column_name="vector", fts_columns="text")
                 .vector(qvec)
                 .text(query)
-                .where(where_clause, prefilter=True)
+                .where(hybrid_where, prefilter=True)
                 .rerank(RRFReranker(K=30))
                 .limit(fetch_k)
                 .to_list()
             )
         except Exception:
-            ordered = []
+            hybrid_rows = []
 
-        # Fallback if table contains rows indexed under a different embedder space: run pure FTS
-        if not ordered:
+        # Always run cross-embedder FTS complement so rows indexed under another embedder space are NEVER hidden!
+        fts_rows: list[dict[str, Any]] = []
+        try:
+            q_fts = self.table.search(query, query_type="fts", fts_columns="text")
+            if prefix_sql:
+                q_fts = q_fts.where(prefix_sql, prefilter=True)
+            fts_rows = q_fts.limit(fetch_k).to_list()
+        except Exception:
+            fts_rows = []
+
+        # Merge hybrid + cross-embedder FTS without duplicates, enforcing exact literal `url_prefix` in Python too.
+        seen_ids: set[str] = set()
+        ordered: list[dict[str, Any]] = []
+        for row in (*hybrid_rows, *fts_rows):
+            rid = str(row.get("id") or "")
+            if url_prefix and not str(row.get("url") or "").startswith(url_prefix):
+                continue
+            if rid and rid not in seen_ids:
+                seen_ids.add(rid)
+                ordered.append(row)
+
+        if not hybrid_rows and fts_rows:
             fusion_mode = "lancedb_fts_fallback"
+        elif not ordered:
+            # Pure vector fallback if FTS index has not been built yet (e.g. after ingest(build_fts=False))
             try:
-                q_fts = self.table.search(query, query_type="fts", fts_columns="text")
-                if url_prefix:
-                    q_fts = q_fts.where(f"url LIKE '{url_prefix.replace(chr(39), chr(39)*2)}%'", prefilter=True)
-                ordered = q_fts.limit(fetch_k).to_list()
+                v_rows = self.table.search(qvec, vector_column_name="vector").where(hybrid_where, prefilter=True).limit(fetch_k).to_list()
+                for row in v_rows:
+                    if not url_prefix or str(row.get("url") or "").startswith(url_prefix):
+                        ordered.append(row)
+                if ordered:
+                    fusion_mode = "lancedb_vector_fallback"
             except Exception:
-                ordered = []
+                pass
 
         reranker_used = fusion_mode
         if rerank and len(ordered) > 1:

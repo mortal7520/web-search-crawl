@@ -1,9 +1,4 @@
-"""Local RTX 5070 Ti Vulkan `llama.cpp` sidecar manager (Qwen3-Embedding, Qwen3-Reranker, Qwen3-VL).
-
-Auto-discovers Apache-2.0 GGUF files in `D:\\Apps\\WebSearchCrawl\\models`, lazily starts
-`llama-server.exe` on Vulkan0 (`127.0.0.1`) with native `--sleep-idle-seconds`, enforces
-VRAM headroom, keeps HTTP Keep-Alive connections, and enforces strict loopback for vision.
-"""
+"""L1 Vulkan `llama.cpp` sidecar manager (`embed`, `rerank`, `vision`, `ocr`, `clean`, `chat_json`) with Job Object orphan guard, batched embed, ctx>=8192, VRAM eviction, and idle unload."""
 
 from __future__ import annotations
 
@@ -11,6 +6,7 @@ import atexit
 import base64
 import contextlib
 import http.client
+import ipaddress
 import json
 import os
 import subprocess
@@ -22,77 +18,13 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from wsc.config import MODELS_DIR, find_bin, free_port, is_module_enabled
-
-BLOCKED_NONCOMMERCIAL_MODELS = frozenset({
-    "jinaai/readerlm-v2",
-    "jinaai/jina-reranker-v2-base-multilingual",
-    "jinaai/jina-reranker-v3",
-    "numind/nuextract-2.0-4b",
-    "qwen/qwen2.5-vl-3b-instruct",
-})
+from wsc.gpu.models import check_model_allowed, discover_models, find_llama_server, free_vram_mib
+from wsc.kernel.config import attach_kill_on_close, free_port
+from wsc.kernel.registry import is_module_enabled
 
 _POOL_LOCK = threading.RLock()
 _MODE_LOCKS: dict[str, threading.Lock] = {}
 _POOL: dict[str, "VulkanSidecar"] = {}
-
-
-def find_llama_server() -> Path | None:
-    if env := os.environ.get("WSC_LLAMA_SERVER", "").strip():
-        p = Path(env)
-        return p if p.is_file() else None
-    hit = find_bin("llama-server.exe", "llama-server")
-    return Path(hit) if hit else None
-
-
-def discover_models(models_dir: Path | None = None) -> dict[str, dict[str, str]]:
-    root = models_dir or MODELS_DIR
-    if not root.is_dir():
-        return {}
-    files = sorted(
-        (p for p in root.glob("**/*.gguf") if p.is_file() and p.stat().st_size > 1_000_000),
-        key=lambda p: p.name.lower(),
-    )
-    out: dict[str, dict[str, str]] = {}
-    for p in files:
-        low = p.name.lower()
-        if "embedding" in low and "embed" not in out:
-            out["embed"] = {"model_path": str(p), "model_id": "Qwen/Qwen3-Embedding-0.6B-GGUF"}
-        elif "reranker" in low and "rerank" not in out:
-            out["rerank"] = {"model_path": str(p), "model_id": "Voodisss/Qwen3-Reranker-0.6B-GGUF-llama_cpp"}
-        elif "mmproj" not in low and ("qwen3vl" in low or "qwen3-vl" in low or "vl-" in low) and "vision" not in out:
-            mm = next((m for m in files if "mmproj" in m.name.lower() and ("vl" in m.name.lower() or "qwen3" in m.name.lower())), None)
-            if mm is not None:
-                out["vision"] = {"model_path": str(p), "mmproj_path": str(mm), "model_id": "Qwen/Qwen3-VL-4B-Instruct-GGUF"}
-    return out
-
-
-def free_vram_mib() -> int | None:
-    try:
-        p = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        if p.returncode == 0 and p.stdout.strip():
-            return int(p.stdout.strip().splitlines()[0].strip())
-    except Exception:
-        pass
-    return None
-
-
-def probe_vulkan() -> dict[str, Any]:
-    exe = find_llama_server()
-    if not exe:
-        return {"ready": False, "server_exe": "", "devices": [], "models": discover_models()}
-    try:
-        p = subprocess.run([str(exe), "--list-devices"], capture_output=True, text=True, timeout=10)
-        lines = [ln.strip() for ln in (p.stdout + "\n" + p.stderr).splitlines() if "Vulkan" in ln or "RTX" in ln]
-        return {"ready": p.returncode == 0, "server_exe": str(exe), "devices": lines[:4], "free_vram_mib": free_vram_mib(), "models": discover_models()}
-    except Exception as exc:
-        return {"ready": False, "server_exe": str(exe), "devices": [], "error": str(exc), "models": discover_models()}
 
 
 def _extract_first_json_object(raw: str) -> dict[str, Any] | None:
@@ -109,24 +41,36 @@ def _extract_first_json_object(raw: str) -> dict[str, Any] | None:
 
 
 class VulkanSidecar:
-    """Managed or external OpenAI-compatible `llama-server` client with HTTP Keep-Alive & idle VRAM unload."""
+    """OpenAI-compatible `llama-server` client with HTTP Keep-Alive, Job Object lifecycle, strict loopback vision/OCR, and idle VRAM unload."""
 
-    def __init__(self, *, base_url: str = "", timeout: float = 30.0, idle_unload_sec: float = 120.0) -> None:
+    def __init__(self, *, base_url: str = "", timeout: float = 30.0, idle_unload_sec: float = 120.0, pool_key: str = "") -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
         self.idle_unload_sec = max(15.0, float(idle_unload_sec))
+        self._pool_key = pool_key
         self._proc: subprocess.Popen | None = None
         self._err_file: Path | None = None
         self._lock = threading.RLock()
         self._http_lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
-        self._hp: tuple[str, int] | None = None
+        self._hp: tuple[str, str, int] | None = None
         self._last_used = time.monotonic()
+        self._in_flight = 0
 
     @staticmethod
     def check_model_allowed(model_id: str) -> None:
-        if (model_id or "").strip().lower() in BLOCKED_NONCOMMERCIAL_MODELS:
-            raise ValueError(f"Blocked non-commercial model: {model_id}")
+        check_model_allowed(model_id)
+
+    def _require_loopback(self, op: str) -> None:
+        host = (urllib.parse.urlsplit(self.base_url).hostname or "").strip("[]").lower()
+        if host == "localhost":
+            return
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return
+        except ValueError:
+            pass
+        raise ValueError(f"{op} requires a loopback endpoint (127.0.0.1)")
 
     def start(self, *, model_path: str, mode: str, model_id: str = "", mmproj_path: str | None = None, startup_timeout: float = 45.0) -> str:
         self.check_model_allowed(model_id)
@@ -137,7 +81,7 @@ class VulkanSidecar:
         if not mp.is_file():
             raise FileNotFoundError(f"GGUF model missing: {mp}")
         port = free_port("127.0.0.1")
-        ctx = 8192 if mode != "vision" else 4096
+        ctx = 8192
         cmd = [
             str(exe), "-m", str(mp), "--host", "127.0.0.1", "--port", str(port),
             "-c", str(ctx), "-ngl", "99", "--sleep-idle-seconds", str(int(self.idle_unload_sec)),
@@ -146,7 +90,7 @@ class VulkanSidecar:
             cmd.extend(["--embedding", "--pooling", "last", "-b", "4096", "-ub", "4096"])
         elif mode == "rerank":
             cmd.extend(["--reranking", "--pooling", "rank", "-b", "4096", "-ub", "4096"])
-        elif mode == "vision" and mmproj_path:
+        elif mode in {"vision", "ocr"} and mmproj_path:
             cmd.extend(["--mmproj", str(mmproj_path)])
 
         with self._lock:
@@ -157,6 +101,7 @@ class VulkanSidecar:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             try:
                 self._proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_fh, creationflags=flags)
+                attach_kill_on_close(self._proc)
             finally:
                 err_fh.close()
             self.base_url = f"http://127.0.0.1:{port}"
@@ -189,9 +134,18 @@ class VulkanSidecar:
             with self._lock:
                 if self._proc is None:
                     return
-                if time.monotonic() - self._last_used >= self.idle_unload_sec:
+                if self._in_flight == 0 and (time.monotonic() - self._last_used >= self.idle_unload_sec):
                     self._terminate_locked()
-                    return
+                    break
+        with self._http_lock:
+            if self._conn is not None:
+                with contextlib.suppress(Exception):
+                    self._conn.close()
+                self._conn = None
+        if self._pool_key:
+            with _POOL_LOCK:
+                if _POOL.get(self._pool_key) is self:
+                    _POOL.pop(self._pool_key, None)
 
     def _terminate_locked(self) -> None:
         if self._proc is not None:
@@ -219,6 +173,8 @@ class VulkanSidecar:
     def health(self) -> bool:
         if not self.base_url:
             return False
+        if self._proc is not None and self._proc.poll() is not None:
+            return False
         try:
             p = urllib.parse.urlsplit(self.base_url)
             conn = http.client.HTTPConnection(p.hostname or "127.0.0.1", p.port or 80, timeout=1.5)
@@ -238,46 +194,62 @@ class VulkanSidecar:
         self._last_used = time.monotonic()
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         p = urllib.parse.urlsplit(self.base_url)
-        host, port = p.hostname or "127.0.0.1", p.port or 80
+        scheme = (p.scheme or "http").lower()
+        host = p.hostname or "127.0.0.1"
+        port = p.port or (443 if scheme == "https" else 80)
         full_path = (p.path.rstrip("/") + path) if p.path else path
-        with self._http_lock:
-            for attempt in range(2):
-                if self._conn is None or self._hp != (host, port):
-                    if self._conn is not None:
-                        with contextlib.suppress(Exception):
+        with self._lock:
+            self._in_flight += 1
+        try:
+            with self._http_lock:
+                for attempt in range(2):
+                    if self._conn is None or self._hp != (scheme, host, port):
+                        if self._conn is not None:
+                            with contextlib.suppress(Exception):
+                                self._conn.close()
+                        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                        self._conn = cls(host, port, timeout=self.timeout)
+                        self._hp = (scheme, host, port)
+                    try:
+                        self._conn.request("POST", full_path, body=raw, headers={"Content-Type": "application/json", "Connection": "keep-alive"})
+                        resp = self._conn.getresponse()
+                        data = resp.read()
+                        if resp.status >= 400:
+                            raise urllib.error.HTTPError(f"{self.base_url}{path}", resp.status, resp.reason, resp.headers, None)
+                        if resp.will_close:
                             self._conn.close()
-                    self._conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
-                    self._hp = (host, port)
-                try:
-                    self._conn.request("POST", full_path, body=raw, headers={"Content-Type": "application/json", "Connection": "keep-alive"})
-                    resp = self._conn.getresponse()
-                    data = resp.read()
-                    if resp.status >= 400:
-                        raise urllib.error.HTTPError(f"{self.base_url}{path}", resp.status, resp.reason, resp.headers, None)
-                    if resp.will_close:
-                        self._conn.close()
+                            self._conn = None
+                        return json.loads(data.decode("utf-8"))
+                    except (http.client.HTTPException, OSError):
+                        if self._conn is not None:
+                            with contextlib.suppress(Exception):
+                                self._conn.close()
                         self._conn = None
-                    return json.loads(data.decode("utf-8"))
-                except (http.client.HTTPException, OSError):
-                    if self._conn is not None:
-                        with contextlib.suppress(Exception):
-                            self._conn.close()
-                    self._conn = None
-                    if attempt == 1:
-                        raise
-        raise RuntimeError("unreachable")
+                        if attempt == 1:
+                            raise
+            raise RuntimeError("unreachable")
+        finally:
+            with self._lock:
+                self._in_flight = max(0, self._in_flight - 1)
+                self._last_used = time.monotonic()
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(self, texts: list[str], *, batch_size: int = 12, max_chars: int = 3200) -> list[list[float]]:
+        """Batch-safe embeddings (prevents HTTP 400 ubatch overflow on long PDFs)."""
         if not texts:
             return []
-        res = self._post("/v1/embeddings", {"input": texts})
-        rows = sorted(res.get("data") or [], key=lambda r: int(r.get("index", 0)))
-        return [[float(v) for v in (r.get("embedding") or [])] for r in rows]
+        step = max(1, min(int(batch_size), 32))
+        all_vecs: list[list[float]] = []
+        for i in range(0, len(texts), step):
+            chunk = [(t or "")[:max_chars] for t in texts[i : i + step]]
+            res = self._post("/v1/embeddings", {"input": chunk})
+            rows = sorted(res.get("data") or [], key=lambda r: int(r.get("index", 0)))
+            all_vecs.extend([[float(v) for v in (r.get("embedding") or [])] for r in rows])
+        return all_vecs
 
     def rerank(self, query: str, documents: list[str], *, top_n: int | None = None) -> list[dict[str, Any]]:
         if not documents:
             return []
-        body: dict[str, Any] = {"query": query, "documents": documents}
+        body: dict[str, Any] = {"query": query[:1500], "documents": [d[:2000] for d in documents]}
         if top_n is not None:
             body["top_n"] = int(top_n)
         res = self._post("/v1/rerank", body)
@@ -285,11 +257,51 @@ class VulkanSidecar:
         out.sort(key=lambda x: x["score"], reverse=True)
         return out
 
+    def chat_text(self, prompt: str, *, max_tokens: int = 1024, temperature: float = 0.0) -> str:
+        res = self._post("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        })
+        return str(((res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+
+    def chat_json(self, prompt: str, *, max_tokens: int = 512) -> dict[str, Any] | None:
+        return _extract_first_json_object(self.chat_text(prompt, max_tokens=max_tokens, temperature=0.0))
+
+    def clean_html_markdown(self, dirty_html: str, *, max_tokens: int = 1536) -> str:
+        """Clean noisy/malformed HTML into concise Markdown locally on RTX GPU (Apache-2.0 model, ctx=8192)."""
+        snippet = (dirty_html or "").strip()[:12000]
+        if not snippet:
+            return ""
+        prompt = (
+            "Convert the following noisy HTML fragment into clean, faithful Markdown. "
+            "Preserve headings, tables, code blocks, and facts; omit navigation, ads, and cookie banners. "
+            "Output Markdown only.\n\n" + snippet
+        )
+        return self.chat_text(prompt, max_tokens=max_tokens, temperature=0.0)
+
+    def ocr_image(self, image_path: str | Path, *, max_tokens: int = 2048) -> str:
+        """Local loopback GPU OCR for complex scanned PDF pages, tables, and formulas."""
+        self._require_loopback("ocr_image")
+        b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+        mime = "image/jpeg" if str(image_path).lower().endswith((".jpg", ".jpeg")) else "image/png"
+        prompt = (
+            "Transcribe this document page into clean GitHub-Flavored Markdown. "
+            "Preserve tables as Markdown tables and math formulas as LaTeX ($...$ / $$...$$). Output Markdown only."
+        )
+        res = self._post("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+            ]}],
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+        })
+        return str(((res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+
     def locate_ui_element(self, image_path: str | Path, target: str, *, width: int, height: int) -> dict[str, Any]:
         """Strictly local loopback VLM click grounding using Qwen3-VL's native 0..1000 normalized coordinate space."""
-        host = (urllib.parse.urlsplit(self.base_url).hostname or "").lower()
-        if host not in {"127.0.0.1", "localhost", "::1"}:
-            raise ValueError("locate_ui_element requires a loopback endpoint (127.0.0.1)")
+        self._require_loopback("locate_ui_element")
         b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
         mime = "image/jpeg" if str(image_path).lower().endswith((".jpg", ".jpeg")) else "image/png"
         prompt = (
@@ -309,28 +321,37 @@ class VulkanSidecar:
         obj = _extract_first_json_object(raw)
         if not obj:
             return {"found": False, "x": 0, "y": 0, "confidence": 0.0, "reason": "unparseable_vlm_output"}
-        if "x_norm" in obj and "y_norm" in obj:
-            px = round(float(obj["x_norm"]) * int(width) / 1000.0)
-            py = round(float(obj["y_norm"]) * int(height) / 1000.0)
-        else:
-            px = round(float(obj.get("x") or 0))
-            py = round(float(obj.get("y") or 0))
+        found = bool(obj.get("found"))
+        try:
+            if not found:
+                px, py = 0, 0
+            elif obj.get("x_norm") is not None and obj.get("y_norm") is not None:
+                px = round(float(obj["x_norm"]) * int(width) / 1000.0)
+                py = round(float(obj["y_norm"]) * int(height) / 1000.0)
+            else:
+                px = round(float(obj.get("x") or 0))
+                py = round(float(obj.get("y") or 0))
+        except (TypeError, ValueError):
+            found, px, py = False, 0, 0
+        try:
+            conf = round(max(0.0, min(1.0, float(obj.get("confidence") or 0.0))), 3)
+        except (TypeError, ValueError):
+            conf = 0.0
         return {
-            "found": bool(obj.get("found")),
+            "found": found,
             "x": max(0, min(int(width) - 1, int(px))),
             "y": max(0, min(int(height) - 1, int(py))),
-            "confidence": round(max(0.0, min(1.0, float(obj.get("confidence") or 0.0))), 3),
+            "confidence": conf,
             "reason": str(obj.get("reason") or "")[:160],
         }
 
 
 def _evict_if_vram_tight(needed_mode: str) -> None:
-    """Keep RTX 5070 Ti comfortably below VRAM ceiling by evicting heavy vision server when headroom < 2 GiB."""
     free_mb = free_vram_mib()
-    if free_mb is not None and free_mb >= 2048:
+    if free_mb is None or free_mb >= 2048:
         return
     with _POOL_LOCK:
-        for k in ("vision", "rerank", "embed"):
+        for k in ("vision", "ocr", "clean", "rerank", "embed"):
             if k != needed_mode and k in _POOL:
                 with contextlib.suppress(Exception):
                     _POOL.pop(k).stop()
@@ -339,31 +360,40 @@ def _evict_if_vram_tight(needed_mode: str) -> None:
 
 
 def get_sidecar(mode: str, *, timeout: float = 30.0) -> VulkanSidecar | None:
-    m = mode.strip().lower()
-    env_key = {"embed": "WSC_LLAMA_EMBED_URL", "rerank": "WSC_LLAMA_RERANK_URL", "vision": "WSC_LLAMA_VISION_URL"}.get(m)
-    if env_key and (url := os.environ.get(env_key, "").strip()):
-        return VulkanSidecar(base_url=url, timeout=timeout)
     if not is_module_enabled("gpu_vulkan"):
         return None
+    m = mode.strip().lower()
+    env_key = {
+        "embed": "WSC_LLAMA_EMBED_URL",
+        "rerank": "WSC_LLAMA_RERANK_URL",
+        "vision": "WSC_LLAMA_VISION_URL",
+        "ocr": "WSC_LLAMA_OCR_URL",
+        "clean": "WSC_LLAMA_CLEAN_URL",
+    }.get(m)
+    if env_key and (url := os.environ.get(env_key, "").strip()):
+        return VulkanSidecar(base_url=url, timeout=timeout)
     auto = os.environ.get("WSC_GPU_AUTOSTART", "").strip().lower()
     if auto in {"0", "false", "no", "off"} or (os.environ.get("PYTEST_CURRENT_TEST") and auto != "1"):
         return None
-    spec = discover_models().get(m)
+    models = discover_models()
+    spec = models.get(m)
     if not spec or not find_llama_server():
         return None
+    vis_path = (models.get("vision") or {}).get("model_path")
+    pool_key = "vision" if (m in {"ocr", "clean"} and vis_path and vis_path == spec.get("model_path")) else m
     with _POOL_LOCK:
-        mlock = _MODE_LOCKS.setdefault(m, threading.Lock())
+        mlock = _MODE_LOCKS.setdefault(pool_key, threading.Lock())
     with mlock:
         with _POOL_LOCK:
-            cur = _POOL.get(m)
+            cur = _POOL.get(pool_key)
         if cur is not None and cur.health():
             cur._last_used = time.monotonic()
             return cur
-        _evict_if_vram_tight(m)
-        sc = VulkanSidecar(timeout=timeout)
-        sc.start(model_path=spec["model_path"], mode=m, model_id=spec["model_id"], mmproj_path=spec.get("mmproj_path"))
+        _evict_if_vram_tight(pool_key)
+        sc = VulkanSidecar(timeout=timeout, pool_key=pool_key)
+        sc.start(model_path=spec["model_path"], mode=pool_key, model_id=spec["model_id"], mmproj_path=spec.get("mmproj_path"))
         with _POOL_LOCK:
-            _POOL[m] = sc
+            _POOL[pool_key] = sc
         return sc
 
 

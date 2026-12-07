@@ -1,0 +1,413 @@
+"""L5 Unified CLI for WebSearchCrawl v4.2 (100% compatible with sibling callers: `wsc read <url>`, `crawl fetch --format markdown`, `agent-reach search <platform> <query>`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from wsc import __version__
+from wsc.kernel.config import ensure_utf8_stdio, find_bin, safe_is_file
+from wsc.kernel.registry import load_modules
+
+
+def _dump(obj: Any) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def _add_fetch_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("url")
+    p.add_argument("--engine", default="auto")
+    p.add_argument("--timeout", type=float, default=35.0)
+    p.add_argument("--proxy", default=None)
+    p.add_argument("--private", action="store_true")
+    p.add_argument("--no-cache", action="store_true")
+    p.add_argument("--respect-robots", action="store_true", help="Check RFC 9309 robots.txt via Scrapy protego")
+    p.add_argument("--gpu-clean", action="store_true", help="Use local RTX Vulkan GPU for noisy HTML cleaning fallback")
+    p.add_argument("--warc", default=None, help="Optional ISO 28500 .warc.gz output path")
+    p.add_argument("--format", "-f", default="markdown", choices=("markdown", "md", "json", "html", "text"))
+    p.add_argument("--json", action="store_true")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="wsc", description=f"WebSearchCrawl v{__version__} — 6-layer OSS-first orchestrator")
+    p.add_argument("--version", action="version", version=json.dumps({"version": __version__, "cli": "wsc-py"}))
+    sub = p.add_subparsers(dest="cmd")
+
+    _add_fetch_args(sub.add_parser("fetch", help="Fetch URL via auto|http|wreq|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox"))
+    _add_fetch_args(sub.add_parser("read", help="Alias for `fetch` (WriteHub & agent-reach compatibility)"))
+
+    pmap = sub.add_parser("map", help="Discover site URLs via Crawl4AI AsyncUrlSeeder (sitemap+cc + BM25, 0 browser)")
+    pmap.add_argument("domain")
+    pmap.add_argument("--source", default="sitemap+cc", choices=("sitemap", "cc", "sitemap+cc"))
+    pmap.add_argument("--pattern", default="*")
+    pmap.add_argument("--query", default="")
+    pmap.add_argument("--max-urls", type=int, default=100)
+
+    pbat = sub.add_parser("batch", help="Parallel RAM-bounded batch crawl via Crawl4AI MemoryAdaptiveDispatcher or Scrapling AsyncStealthySession")
+    pbat.add_argument("urls", nargs="+")
+    pbat.add_argument("--engine", default="crawl4ai", choices=("crawl4ai", "scrapling"))
+    pbat.add_argument("--query", default="")
+    pbat.add_argument("--concurrency", type=int, default=4)
+    pbat.add_argument("--ingest", action="store_true")
+
+    papi = sub.add_parser("apis", help="Discover or replay Shadow XHR/JSON APIs")
+    papi.add_argument("url")
+    papi.add_argument("--replay", action="store_true", help="Replay previously discovered GET JSON API over pure HTTP")
+
+    ps = sub.add_parser("site", help="Deep crawl a site via Crawl4AI (BFS / Best-First)")
+    ps.add_argument("url")
+    ps.add_argument("--depth", type=int, default=2)
+    ps.add_argument("--max-pages", type=int, default=20)
+    ps.add_argument("--query", default="")
+    ps.add_argument("--ingest", action="store_true")
+
+    pq = sub.add_parser("search", help="Federated 59-platform OSS + Tier-0 search (supports `search <query>` or `search <platform> <query>`)")
+    pq.add_argument("terms", nargs="+")
+    pq.add_argument("--platform", default="")
+    pq.add_argument("--limit", type=int, default=10)
+    pq.add_argument("--no-cache", action="store_true")
+
+    pr = sub.add_parser("research", help="Multi-round iterative deep_loop research (schema_version=2)")
+    pr.add_argument("query")
+    pr.add_argument("--limit", type=int, default=6)
+    pr.add_argument("--rounds", type=int, default=2)
+    pr.add_argument("--schema-version", type=int, default=2)
+
+    pd = sub.add_parser("doc", help="Convert PDF/Image/Office/Media via pdf_oxide / RTX GPU OCR / isolated Docling / markitdown / yt-dlp")
+    pd.add_argument("target")
+    pd.add_argument("--deep", action="store_true", help="Use isolated IBM Docling venv")
+    pd.add_argument("--ocr", action="store_true", help="Force local RTX GPU OCR (LightOnOCR-3 / Qwen3-VL)")
+
+    pe = sub.add_parser("extract", help="Extract CSS fields via Scrapling (adaptive SQLite pinned in STATE_DIR)")
+    pe.add_argument("url")
+    pe.add_argument("--css", required=True, help='JSON dict of {"field": "selector"}')
+    pe.add_argument("--adaptive", action="store_true")
+
+    pm = sub.add_parser("memory", help="LanceDB native hybrid + BTree + RTX 5070 Ti Qwen3 memory")
+    pm.add_argument("action", choices=("search", "ingest", "stats", "optimize"))
+    pm.add_argument("arg", nargs="?")
+    pm.add_argument("--url", default="")
+    pm.add_argument("--title", default="")
+    pm.add_argument("--prefix", default="")
+    pm.add_argument("--limit", type=int, default=8)
+
+    pt = sub.add_parser("tree", help="PageIndex hierarchical TOC tree query over a long Markdown/PDF file")
+    pt.add_argument("file")
+    pt.add_argument("query")
+    pt.add_argument("--top-k", type=int, default=3)
+    pt.add_argument("--gpu", action="store_true")
+
+    pg = sub.add_parser("graph", help="Embedded bi-temporal knowledge graph (`add`|`query`)")
+    pg.add_argument("action", choices=("add", "query"))
+    pg.add_argument("--subject", default="")
+    pg.add_argument("--predicate", default="")
+    pg.add_argument("--object", default="")
+    pg.add_argument("--url", default="")
+    pg.add_argument("--history", action="store_true")
+
+    pv = sub.add_parser("vision", help="CuaDriver live UIA + local RTX 5070 Ti Qwen3-VL click target resolver")
+    pv.add_argument("image")
+    pv.add_argument("target")
+    pv.add_argument("--app", default="")
+    pv.add_argument("--pid", type=int, default=None)
+    pv.add_argument("--width", type=int, default=1920)
+    pv.add_argument("--height", type=int, default=1080)
+
+    pwt = sub.add_parser("watch", help="Zero-token URL change monitor (ETag/304 + single-truth archive SHA-256 diff)")
+    pwt.add_argument("action", choices=("add", "list", "check"))
+    pwt.add_argument("url", nargs="?")
+    pwt.add_argument("--label", default="")
+
+    pw = sub.add_parser("warc", help="ISO 28500 WARC replay via official warcio")
+    pw.add_argument("path")
+    pw.add_argument("--url", default=None)
+
+    sub.add_parser("platforms", help="List all 59 declarative platforms and aliases")
+    sub.add_parser("modules", help="List declarative OSS modules, UsedBy blast radius, and 4-state contracts")
+    sub.add_parser("doctor", help="Inspect installed OSS binaries, Vulkan RTX GPU, models, CuaDriver, Tailnet")
+    sub.add_parser("audit", help="Run official Rust `tach check` + SPDX License Firewall + contract/tombstone gate")
+    sub.add_parser("bench", help="Run honest reproducible local micro-benchmarks with SHA-256 receipt")
+    return p
+
+
+def _watch_check_one(url: str) -> dict[str, Any]:
+    import contextlib
+    import sqlite3
+    from wsc.fetch.router import fetch
+    from wsc.kernel.archive import read_markdown_blob
+    from wsc.kernel.cache import _db_path, watch_update
+
+    hdrs: dict[str, str] = {}
+    db = _db_path()
+    if db.is_file():
+        try:
+            with contextlib.closing(sqlite3.connect(str(db), timeout=5.0)) as conn:
+                row = conn.execute("SELECT etag, last_modified FROM watches WHERE url = ?", (url,)).fetchone()
+                if row:
+                    if row[0]:
+                        hdrs["If-None-Match"] = str(row[0])
+                    if row[1]:
+                        hdrs["If-Modified-Since"] = str(row[1])
+        except Exception:
+            pass
+
+    pg = fetch(url, engine="auto", headers=hdrs or None, use_cache=False)
+    if pg.status == 304:
+        return {"ok": True, "url": url, "change_status": "same", "changed": False, "not_modified_304": True}
+    if not pg.ok():
+        return {"url": url, "ok": False, "error": pg.error}
+    upd = watch_update(
+        url,
+        markdown=pg.markdown,
+        etag=str(pg.meta.get("etag") or ""),
+        last_modified=str(pg.meta.get("last_modified") or ""),
+        archive_ref=pg.body_sha or str(pg.meta.get("archive_ref") or ""),
+        resolve_archive=read_markdown_blob,
+    )
+    return {"ok": True, **upd}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if not args.cmd:
+        parser.print_help()
+        return 0
+
+    if args.cmd in {"fetch", "read"}:
+        from wsc.fetch.router import fetch
+
+        page = fetch(
+            args.url,
+            engine=args.engine,
+            timeout=args.timeout,
+            proxy=args.proxy,
+            private=args.private,
+            use_cache=not args.no_cache,
+            respect_robots=args.respect_robots,
+            record_warc=Path(args.warc) if args.warc else None,
+            use_gpu_clean=args.gpu_clean,
+        )
+        fmt = "json" if args.json else args.format
+        if fmt == "json":
+            _dump(page.to_dict())
+        elif fmt == "html":
+            print(page.html if page.ok() else f"ERROR ({page.engine}): {page.error}")
+        else:
+            print(page.markdown if page.ok() else f"ERROR ({page.engine}): {page.error}")
+        return 0 if page.ok() else 1
+
+    if args.cmd == "map":
+        from wsc.fetch.browsers_crawl import map_site
+
+        res = map_site(args.domain, source=args.source, pattern=args.pattern, query=args.query, max_urls=args.max_urls)
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "batch":
+        if args.engine == "scrapling":
+            from wsc.fetch.browsers_stealth import fetch_batch_stealth
+
+            res = fetch_batch_stealth(args.urls, max_pages=args.concurrency)
+        else:
+            from wsc.store.pipeline import crawl_batch
+
+            res = crawl_batch(args.urls, query=args.query, max_concurrency=args.concurrency, ingest_memory=args.ingest)
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "apis":
+        from wsc.fetch.shadow_api import discover_shadow_apis, replay_shadow_api
+
+        res = replay_shadow_api(args.url) if args.replay else discover_shadow_apis(args.url)
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "site":
+        from wsc.store.pipeline import crawl_site
+
+        res = crawl_site(args.url, max_depth=args.depth, max_pages=args.max_pages, query=args.query, ingest_memory=args.ingest)
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "search":
+        from wsc.search.catalog import PLATFORM_ALIASES, PLATFORM_CATALOG
+        from wsc.search.deep_research import federated_search
+
+        plat = (args.platform or "").strip().lower()
+        terms = list(args.terms)
+        if not plat and len(terms) >= 2 and (terms[0].lower() in PLATFORM_CATALOG or terms[0].lower() in PLATFORM_ALIASES):
+            plat = terms[0].lower()
+            query_str = " ".join(terms[1:])
+        else:
+            plat = plat or "web"
+            query_str = " ".join(terms)
+        res = federated_search(query_str, platform=plat, limit=args.limit, cache_ttl=0.0 if args.no_cache else 120.0)
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "research":
+        from wsc.search.deep_research import deep_research
+
+        res = deep_research(args.query, limit=args.limit, rounds=args.rounds, schema_version=args.schema_version)
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "doc":
+        from wsc.store.docs_media import convert_document, fetch_media_meta
+
+        t = str(args.target)
+        res = fetch_media_meta(t) if t.startswith(("http://", "https://")) else convert_document(t, deep=args.deep, ocr=args.ocr)
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "extract":
+        from wsc.fetch.distill import extract_css
+        from wsc.fetch.router import fetch
+
+        page = fetch(args.url)
+        if not page.ok():
+            _dump({"ok": False, "error": page.error})
+            return 1
+        _dump({"ok": True, "url": page.url, "fields": extract_css(page.html, selectors=json.loads(args.css), url=page.url, adaptive=args.adaptive)})
+        return 0
+
+    if args.cmd == "memory":
+        from wsc.store.memory import MemoryStore
+
+        ms = MemoryStore()
+        if args.action == "stats":
+            _dump(ms.stats())
+            return 0
+        if args.action == "optimize":
+            _dump(ms.optimize())
+            return 0
+        if args.action == "search":
+            _dump(ms.search(args.arg or "", limit=args.limit, url_prefix=args.prefix))
+            return 0
+        text = Path(args.arg).read_text(encoding="utf-8", errors="replace") if safe_is_file(args.arg) else (args.arg or sys.stdin.read())
+        _dump(ms.ingest(url=args.url or "local://manual", title=args.title, markdown=text))
+        return 0
+
+    if args.cmd == "tree":
+        from wsc.store.docs_media import convert_document
+        from wsc.store.tree_index import query_toc_tree
+
+        p = Path(args.file)
+        if not safe_is_file(p):
+            _dump({"ok": False, "error": f"file not found: {p}"})
+            return 1
+        md = convert_document(p).get("markdown", "") if p.suffix.lower() == ".pdf" else p.read_text(encoding="utf-8", errors="replace")
+        _dump(query_toc_tree(md, args.query, top_k=args.top_k, use_gpu_reasoner=args.gpu))
+        return 0
+
+    if args.cmd == "graph":
+        from wsc.store.temporal_graph import TemporalGraph
+
+        tg = TemporalGraph()
+        if args.action == "add":
+            _dump(tg.add_fact(args.subject, args.predicate, args.object, source_url=args.url))
+            return 0
+        _dump({"ok": True, "facts": tg.query(subject=args.subject, predicate=args.predicate, include_history=args.history)})
+        return 0
+
+    if args.cmd == "vision":
+        from wsc.desktop.cua_vision import resolve_click_target
+
+        res = resolve_click_target(
+            uia_match=None,
+            screenshot_path=args.image if args.image and args.image != "-" else None,
+            target_description=args.target,
+            width=args.width,
+            height=args.height,
+            app=args.app,
+            pid=args.pid,
+        )
+        _dump(res)
+        return 0 if res.get("found") else 1
+
+    if args.cmd == "watch":
+        from wsc.kernel.cache import watch_add, watch_list
+        from wsc.kernel.net_guard import NetGuardError, validate_public_url
+
+        if args.action == "list":
+            _dump({"ok": True, "watches": watch_list()})
+            return 0
+        if args.action == "add":
+            if not args.url:
+                _dump({"ok": False, "error": "url required"})
+                return 2
+            try:
+                clean_u, _ = validate_public_url(args.url, allow_private=False, resolve_dns=False)
+            except NetGuardError as exc:
+                _dump({"ok": False, "error": exc.reason})
+                return 2
+            _dump(watch_add(clean_u, label=args.label))
+            return 0
+        targets = [args.url] if args.url else [w["url"] for w in watch_list()]
+        results = [_watch_check_one(u) for u in targets]
+        _dump({"ok": True, "checked": len(results), "results": results})
+        return 0
+
+    if args.cmd == "warc":
+        from wsc.kernel.archive import replay_url
+
+        _dump({"records": replay_url(args.path, target_url=args.url)})
+        return 0
+
+    if args.cmd == "platforms":
+        from wsc.search.catalog import list_all_platforms
+
+        _dump(list_all_platforms())
+        return 0
+
+    if args.cmd == "modules":
+        _dump(load_modules())
+        return 0
+
+    if args.cmd == "doctor":
+        from wsc.desktop.cua_vision import find_cua_driver
+        from wsc.gpu import probe_vulkan
+        from wsc.kernel.tailnet import probe_tailnet_peers
+
+        _dump({
+            "version": __version__,
+            "modules": {k: {"state": v["state"], "used_by": v.get("used_by", [])} for k, v in load_modules().items()},
+            "binaries": {
+                "obscura": find_bin("obscura.exe", "obscura"),
+                "pinchtab": find_bin("pinchtab.exe", "pinchtab"),
+                "openserp": find_bin("openserp.exe", "openserp"),
+                "cf": find_bin("cf.exe", "cf"),
+                "ego_browser": find_bin("ego-browser.exe", "ego-browser", extra=(Path.home() / ".local/share/ego/active_version_dir/ego-browser.exe",)),
+                "cua_driver": find_cua_driver(),
+                "tach": find_bin("tach.exe", "tach"),
+                "gh": find_bin("gh.exe", "gh"),
+                "yt_dlp": find_bin("yt-dlp.exe", "yt-dlp"),
+            },
+            "gpu": probe_vulkan(),
+            "tailnet_peers": probe_tailnet_peers(),
+        })
+        return 0
+
+    if args.cmd == "audit":
+        from wsc.governance.audit import run_full_audit
+
+        res = run_full_audit()
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "bench":
+        from wsc.surfaces.bench import run_honest_bench
+
+        _dump(run_honest_bench())
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

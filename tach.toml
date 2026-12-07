@@ -1,96 +1,90 @@
-# Official Rust `tach` architectural boundary rules (run: `tach check`)
+# Official Rust `tach` architectural boundary rules for WebSearchCrawl v4.2 (6-layer strict DAG, zero cycles)
 source_roots = ["."]
 exclude = [
     "tests",
     "scripts",
     "daemon",
-    "search",
+    "deploy",
+    "search/agent-reach",
     "docs",
     ".git",
 ]
 exact = true
 
 [external]
-exclude = ["cloakbrowser", "camoufox"]
+exclude = ["cloakbrowser", "camoufox", "pypdfium2"]
+
+# --- L0 Kernel (zero upward imports) ---
+[[modules]]
+path = "wsc.kernel"
+depends_on = []
 
 [[modules]]
 path = "wsc.config"
-depends_on = []
-
-[[modules]]
-path = "wsc.cache"
-depends_on = ["wsc.config"]
+depends_on = ["wsc.kernel"]
 
 [[modules]]
 path = "wsc.net_guard"
-depends_on = []
+depends_on = ["wsc.kernel"]
 
 [[modules]]
-path = "wsc.gpu"
-depends_on = ["wsc.config"]
+path = "wsc.cache"
+depends_on = ["wsc.kernel"]
 
 [[modules]]
 path = "wsc.warc"
-depends_on = ["wsc.net_guard", "wsc.config"]
+depends_on = ["wsc.kernel"]
 
+# --- L1 Local GPU (depends only on L0) ---
+[[modules]]
+path = "wsc.gpu"
+depends_on = ["wsc.kernel"]
+
+# --- L2 Fetch & Browsers (depends only on L0, L1) ---
 [[modules]]
 path = "wsc.fetch"
-depends_on = ["wsc.cache", "wsc.config", "wsc.net_guard", "wsc.warc"]
+depends_on = ["wsc.kernel", "wsc.gpu"]
 
-[[modules]]
-path = "wsc.extract"
-depends_on = ["wsc.config", "wsc.net_guard"]
-
-[[modules]]
-path = "wsc.memory"
-depends_on = ["wsc.config", "wsc.gpu"]
-
-[[modules]]
-path = "wsc.crawl_site"
-depends_on = ["wsc.config", "wsc.net_guard", "wsc.fetch", "wsc.memory"]
-
+# --- L3 Search & 59-Platform Federation (depends only on L0, L1, L2) ---
 [[modules]]
 path = "wsc.search"
-depends_on = ["wsc.config", "wsc.net_guard", "wsc.gpu"]
+depends_on = ["wsc.kernel", "wsc.gpu", "wsc.fetch"]
 
+# --- L4a Store & Knowledge (depends only on L0, L1, L2) ---
+[[modules]]
+path = "wsc.store"
+depends_on = ["wsc.kernel", "wsc.gpu", "wsc.fetch"]
+
+# --- L4b Desktop UIA & Vision (depends only on L0, L1) ---
 [[modules]]
 path = "wsc.desktop"
-depends_on = ["wsc.config", "wsc.gpu"]
+depends_on = ["wsc.kernel", "wsc.gpu"]
 
+# --- L4c Governance & Audit (depends ONLY on L0) ---
 [[modules]]
-path = "wsc.audit"
-depends_on = ["wsc.config"]
+path = "wsc.governance"
+depends_on = ["wsc.kernel"]
+
+# --- L5 Surfaces (thin CLI / MCP / bench entrypoints) ---
+[[modules]]
+path = "wsc.surfaces"
+depends_on = [
+    "wsc.kernel",
+    "wsc.gpu",
+    "wsc.fetch",
+    "wsc.search",
+    "wsc.store",
+    "wsc.desktop",
+    "wsc.governance",
+]
 
 [[modules]]
 path = "wsc.cli"
-depends_on = [
-    "wsc.cache",
-    "wsc.config",
-    "wsc.gpu",
-    "wsc.fetch",
-    "wsc.crawl_site",
-    "wsc.extract",
-    "wsc.memory",
-    "wsc.search",
-    "wsc.desktop",
-    "wsc.warc",
-    "wsc.audit",
-]
+depends_on = ["wsc.surfaces"]
 
 [[modules]]
 path = "wsc.mcp_server"
-depends_on = [
-    "wsc.cache",
-    "wsc.fetch",
-    "wsc.crawl_site",
-    "wsc.extract",
-    "wsc.memory",
-    "wsc.search",
-    "wsc.desktop",
-    "wsc.audit",
-    "wsc.gpu",
-    "wsc.config",
-]
+depends_on = ["wsc.surfaces"]
 
 [[modules]]
 path = "crawl"

@@ -1,14 +1,114 @@
-"""Deep site mapping, RAM-bounded batch crawling, and deep crawling powered by `Crawl4AI` (`AsyncUrlSeeder`, `MemoryAdaptiveDispatcher`, `BM25ContentFilter`, `FilterChain`, `CacheMode`)."""
+"""L2 Crawl4AI adapter (`AsyncWebCrawler`, `AsyncUrlSeeder`, `MemoryAdaptiveDispatcher`, `FilterChain`, `BM25ContentFilter`, `TableExtraction`) — pure L2 fetch-only, D:-resident cache, `ignore_https_errors=False`, non-blocking deduplicated SSRF route hooks."""
 
 from __future__ import annotations
 
+import time
 import urllib.parse
+import weakref
 from typing import Any
 
-from wsc.config import is_module_enabled
-from wsc.fetch import Page, fetch, html_to_md, run_async
-from wsc.memory import MemoryStore
-from wsc.net_guard import NetGuardError, is_safe_subresource_url, scrub_credentials, validate_public_url
+from wsc.fetch.distill import html_to_md
+from wsc.fetch.http import fetch_http
+from wsc.kernel.config import find_chrome, run_async
+from wsc.kernel.models import Page
+from wsc.kernel.net_guard import NetGuardError, async_is_safe_subresource_url, scrub_credentials, validate_public_url
+from wsc.kernel.registry import is_module_enabled
+
+
+def _make_browser_config(*, proxy: str | None = None) -> Any:
+    from crawl4ai import BrowserConfig
+
+    chan = "chrome" if find_chrome() else "chromium"
+    kw: dict[str, Any] = {
+        "headless": True,
+        "chrome_channel": chan,
+        "channel": chan,
+        "memory_saving_mode": True,
+        "text_mode": True,
+        "ignore_https_errors": False,
+        "verbose": False,
+    }
+    if proxy:
+        kw["proxy"] = proxy
+    return BrowserConfig(**kw)
+
+
+def _attach_ssrf_hook(crawler: Any, *, private: bool) -> None:
+    if private or not hasattr(crawler.crawler_strategy, "set_hook"):
+        return
+    guarded_pages: weakref.WeakSet[Any] = weakref.WeakSet()
+
+    async def _before_goto(page: Any, context: Any, url: str = "", **kw: Any) -> Any:
+        if page not in guarded_pages:
+            guarded_pages.add(page)
+
+            async def _route_handler(rt: Any) -> None:
+                if await async_is_safe_subresource_url(rt.request.url, allow_private=False):
+                    await rt.continue_()
+                else:
+                    await rt.abort("blockedbyclient")
+
+            await page.route("**/*", _route_handler)
+        return page
+
+    crawler.crawler_strategy.set_hook("before_goto", _before_goto)
+
+
+def fetch_crawl4ai(
+    url: str,
+    *,
+    timeout: float = 35.0,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    private: bool = False,
+) -> Page:
+    t0 = time.perf_counter()
+    p = Page(url=url, engine="crawl4ai")
+    if not is_module_enabled("browser_crawl4ai"):
+        p.error = "detached: browser_crawl4ai disabled"
+        return p
+    if headers:
+        p.error = "rejected: crawl4ai browser mode does not forward arbitrary caller headers"
+        return p
+
+    async def _run() -> Any:
+        from crawl4ai import AsyncWebCrawler, CrawlerRunConfig
+        from crawl4ai.content_filter_strategy import PruningContentFilter
+        from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+
+        bcfg = _make_browser_config(proxy=proxy)
+        md_gen = DefaultMarkdownGenerator(content_filter=PruningContentFilter())
+        rcfg = CrawlerRunConfig(page_timeout=int(timeout * 1000), markdown_generator=md_gen, verbose=False)
+        async with AsyncWebCrawler(config=bcfg) as crawler:
+            _attach_ssrf_hook(crawler, private=private)
+            return await crawler.arun(url=url, config=rcfg)
+
+    try:
+        res = run_async(_run())
+        final_url = str(getattr(res, "url", url) or url)
+        validate_public_url(final_url, allow_private=private)
+        p.url = final_url
+        p.status = int(getattr(res, "status_code", 200) or 200)
+        if not getattr(res, "success", False):
+            p.error = str(getattr(res, "error_message", "crawl4ai failed"))[:240]
+        else:
+            p.html = str(getattr(res, "html", "") or "")
+            md_obj = getattr(res, "markdown", "")
+            p.markdown = str(getattr(md_obj, "fit_markdown", "") or getattr(md_obj, "raw_markdown", "") or md_obj or "").strip()
+            p.text = p.markdown
+            p.title, fallback_md, p.links = html_to_md(p.html, final_url)
+            if not p.markdown:
+                p.markdown = fallback_md
+                p.text = fallback_md
+            tables = getattr(res, "tables", None)
+            if tables:
+                p.meta["tables_count"] = len(tables)
+        if p.status >= 400 and not p.error:
+            p.error = f"HTTP {p.status}"
+    except Exception as exc:
+        p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
+    p.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return p
 
 
 def map_site(
@@ -21,7 +121,7 @@ def map_site(
     extract_head: bool = False,
     private: bool = False,
 ) -> dict[str, Any]:
-    """Firecrawl `/map` equivalent powered by Crawl4AI `AsyncUrlSeeder` (sitemaps + Common Crawl + BM25 scoring, 0 browser launch)."""
+    """Firecrawl `/map` equivalent powered by Crawl4AI `AsyncUrlSeeder` (sitemap + Common Crawl + BM25, 0 browser)."""
     if not is_module_enabled("browser_crawl4ai"):
         return {"ok": False, "error": "detached: browser_crawl4ai disabled", "urls": []}
     raw = domain_or_url.strip()
@@ -71,17 +171,42 @@ def map_site(
         return {"ok": False, "engine": "crawl4ai:AsyncUrlSeeder", "domain": domain, "error": scrub_credentials(str(exc)), "urls": []}
 
 
-def crawl_batch(
+def _format_results(raw_results: list[Any], *, engine: str, private: bool) -> dict[str, Any]:
+    pages: list[dict[str, Any]] = []
+    for r in raw_results:
+        u = str(getattr(r, "url", "") or "")
+        try:
+            validate_public_url(u, allow_private=private, resolve_dns=True)
+        except NetGuardError:
+            continue
+        html = str(getattr(r, "html", "") or "")
+        md_obj = getattr(r, "markdown", "")
+        md = str(getattr(md_obj, "fit_markdown", "") or getattr(md_obj, "raw_markdown", "") or md_obj or "").strip()
+        title, fallback_md, links = html_to_md(html, u)
+        if not md:
+            md = fallback_md
+        st = int(getattr(r, "status_code", 200) or 200)
+        err = "" if getattr(r, "success", True) else str(getattr(r, "error_message", ""))[:200]
+        if not err and st >= 400:
+            err = f"HTTP {st}"
+        pg = Page(url=u, status=st, engine=engine, title=title, markdown=md, text=md, links=links, error=err)
+        if tables := getattr(r, "tables", None):
+            pg.meta["tables"] = tables[:10]
+        pages.append(pg.to_dict())
+    return {"ok": True, "engine": engine, "count": len(pages), "pages": pages}
+
+
+def crawl_batch_pages(
     urls: list[str],
     *,
     query: str = "",
     max_concurrency: int = 6,
     memory_threshold: float = 75.0,
     use_cache: bool = True,
-    ingest_memory: bool = False,
+    proxy: str | None = None,
     private: bool = False,
 ) -> dict[str, Any]:
-    """RAM-bounded parallel batch crawl using Crawl4AI `MemoryAdaptiveDispatcher` + streaming `arun_many` (prevents Chromium OOM)."""
+    """RAM-bounded parallel batch crawl using Crawl4AI `MemoryAdaptiveDispatcher` (pure L2, no store import)."""
     if not is_module_enabled("browser_crawl4ai"):
         return {"ok": False, "error": "detached: browser_crawl4ai disabled", "pages": []}
     clean_urls: list[str] = []
@@ -95,11 +220,11 @@ def crawl_batch(
         return {"ok": False, "error": "no valid public URLs", "pages": []}
 
     async def _run_many() -> list[Any]:
-        from crawl4ai import AsyncWebCrawler, BM25ContentFilter, BrowserConfig, CacheMode, CrawlerRunConfig, MemoryAdaptiveDispatcher
+        from crawl4ai import AsyncWebCrawler, BM25ContentFilter, CacheMode, CrawlerRunConfig, MemoryAdaptiveDispatcher
         from crawl4ai.content_filter_strategy import PruningContentFilter
         from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
-        bcfg = BrowserConfig(headless=True, chrome_channel="chrome", channel="chrome", memory_saving_mode=True, text_mode=True, verbose=False)
+        bcfg = _make_browser_config(proxy=proxy)
         cfilter = BM25ContentFilter(user_query=query.strip()) if query.strip() else PruningContentFilter(threshold=0.48)
         rcfg = CrawlerRunConfig(
             markdown_generator=DefaultMarkdownGenerator(content_filter=cfilter),
@@ -113,12 +238,7 @@ def crawl_batch(
         )
         out: list[Any] = []
         async with AsyncWebCrawler(config=bcfg) as crawler:
-            if not private and hasattr(crawler.crawler_strategy, "set_hook"):
-                async def _before_goto(page: Any, context: Any, url: str = "", **kw: Any) -> Any:
-                    await page.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
-                    return page
-
-                crawler.crawler_strategy.set_hook("before_goto", _before_goto)
+            _attach_ssrf_hook(crawler, private=private)
             stream = await crawler.arun_many(urls=clean_urls, config=rcfg, dispatcher=dispatcher)
             if hasattr(stream, "__aiter__"):
                 async for item in stream:
@@ -127,52 +247,10 @@ def crawl_batch(
                 out.extend(stream)
         return out
 
-    raw_results = run_async(_run_many())
-    return _format_crawl4ai_results(raw_results, engine="crawl4ai:arun_many", ingest_memory=ingest_memory, private=private)
+    return _format_results(run_async(_run_many()), engine="crawl4ai:arun_many", private=private)
 
 
-def _format_crawl4ai_results(
-    raw_results: list[Any],
-    *,
-    engine: str,
-    ingest_memory: bool,
-    private: bool,
-) -> dict[str, Any]:
-    pages: list[dict[str, Any]] = []
-    mem = MemoryStore() if ingest_memory else None
-    ingested_any = False
-    for r in raw_results:
-        u = str(getattr(r, "url", "") or "")
-        try:
-            validate_public_url(u, allow_private=private, resolve_dns=True)
-        except NetGuardError:
-            continue
-        html = str(getattr(r, "html", "") or "")
-        md_obj = getattr(r, "markdown", "")
-        md = str(getattr(md_obj, "fit_markdown", "") or getattr(md_obj, "raw_markdown", "") or md_obj or "").strip()
-        title, fallback_md, links = html_to_md(html, u)
-        if not md:
-            md = fallback_md
-        pg = Page(
-            url=u,
-            status=int(getattr(r, "status_code", 200) or 200),
-            engine=engine,
-            title=title,
-            markdown=md,
-            text=md,
-            links=links,
-            error="" if getattr(r, "success", True) else str(getattr(r, "error_message", ""))[:200],
-        )
-        if mem and pg.ok():
-            mem.ingest(url=pg.url, title=pg.title, markdown=pg.markdown, build_fts=False)
-            ingested_any = True
-        pages.append(pg.to_dict())
-    if mem and ingested_any:
-        mem.rebuild_indexes()
-    return {"ok": True, "engine": engine, "count": len(pages), "pages": pages}
-
-
-def crawl_site(
+def crawl_site_pages(
     start_url: str,
     *,
     max_depth: int = 2,
@@ -180,12 +258,12 @@ def crawl_site(
     query: str = "",
     url_patterns: list[str] | None = None,
     include_external: bool = False,
-    ingest_memory: bool = False,
     check_llms_txt: bool = True,
     use_cache: bool = True,
+    proxy: str | None = None,
     private: bool = False,
 ) -> dict[str, Any]:
-    """Deep-crawl a site: checks `/llms.txt` fast-path first, then Crawl4AI deep strategies with `FilterChain` + `BM25ContentFilter` + `CacheMode`."""
+    """Deep-crawl a site via Crawl4AI BFS / Best-First + `FilterChain` + `BM25ContentFilter` (pure L2, no store import)."""
     if not is_module_enabled("browser_crawl4ai"):
         return {"ok": False, "error": "detached: browser_crawl4ai disabled", "pages": []}
     try:
@@ -197,12 +275,12 @@ def crawl_site(
     llms_txt = ""
     if check_llms_txt:
         llms_url = f"{sp.scheme}://{sp.netloc}/llms.txt"
-        cand = fetch(llms_url, engine="http", timeout=6.0, private=private)
+        cand = fetch_http(llms_url, timeout=6.0, proxy=proxy, private=private, use_cache=use_cache, follow_alt_md=False)
         if cand.ok() and "#" in cand.markdown and len(cand.markdown) >= 40:
             llms_txt = cand.markdown[:12000]
 
     async def _run() -> list[Any]:
-        from crawl4ai import AsyncWebCrawler, BM25ContentFilter, BrowserConfig, CacheMode, CrawlerRunConfig
+        from crawl4ai import AsyncWebCrawler, BM25ContentFilter, CacheMode, CrawlerRunConfig
         from crawl4ai.content_filter_strategy import PruningContentFilter
         from crawl4ai.deep_crawling import BFSDeepCrawlStrategy, BestFirstCrawlingStrategy
         from crawl4ai.deep_crawling.filters import ContentTypeFilter, DomainFilter, FilterChain, URLPatternFilter
@@ -235,7 +313,7 @@ def crawl_site(
             )
             cfilter = PruningContentFilter(threshold=0.48)
 
-        bcfg = BrowserConfig(headless=True, chrome_channel="chrome", channel="chrome", memory_saving_mode=True, text_mode=True, verbose=False)
+        bcfg = _make_browser_config(proxy=proxy)
         rcfg = CrawlerRunConfig(
             deep_crawl_strategy=strategy,
             markdown_generator=DefaultMarkdownGenerator(content_filter=cfilter),
@@ -243,17 +321,11 @@ def crawl_site(
             verbose=False,
         )
         async with AsyncWebCrawler(config=bcfg) as crawler:
-            if not private and hasattr(crawler.crawler_strategy, "set_hook"):
-                async def _before_goto(page: Any, context: Any, url: str = "", **kw: Any) -> Any:
-                    await page.route("**/*", lambda rt: rt.continue_() if is_safe_subresource_url(rt.request.url) else rt.abort("blockedbyclient"))
-                    return page
-
-                crawler.crawler_strategy.set_hook("before_goto", _before_goto)
+            _attach_ssrf_hook(crawler, private=private)
             res = await crawler.arun(url=clean_url, config=rcfg)
             return res if isinstance(res, list) else [res]
 
-    raw_results = run_async(_run())
-    formatted = _format_crawl4ai_results(raw_results, engine="crawl4ai:deep", ingest_memory=ingest_memory, private=private)
+    formatted = _format_results(run_async(_run()), engine="crawl4ai:deep", private=private)
     return {
         **formatted,
         "start_url": clean_url,

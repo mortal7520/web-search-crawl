@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/mortal7520/web-search-crawl/releases/tag/v4.0.0"><img alt="Release v4.0.0" src="https://img.shields.io/badge/release-v4.0.0-0284c7?style=flat"></a>
+  <a href="https://github.com/mortal7520/web-search-crawl/releases/tag/v4.2.0"><img alt="Release v4.2.0" src="https://img.shields.io/badge/release-v4.2.0-0284c7?style=flat"></a>
   <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-059669?style=flat"></a>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat">
   <img alt="Go 1.22+" src="https://img.shields.io/badge/go-1.22%2B-00add8?style=flat">
@@ -21,7 +21,7 @@
 
 ---
 
-**WebSearchCrawl v4.0** 是一个专为 AI Agent 打造的 **`5,043` 行**（相比 v3 的 `68,906` 行精简 `92.7%`）极简可插拔编排薄壳。它不再手写爬虫、缓存或向量检索轮子，而是深度串联成熟的顶级开源项目，对外提供统一 Go 命令行（`wsc`）、声明式模块开关（[`modules.toml`](./modules.toml)）以及两套官方 MCP 服务（`crawl-kit` 12 个工具与 `agent-reach` 7 个工具）。
+**WebSearchCrawl v4.2** 是一个专为 AI Agent 打造的**清晰六层单向 DAG 可插拔编排底座**（`L0 Kernel -> L1 GPU -> L2 Fetch -> L3 Search -> L4 Store/Desktop/Governance -> L5 Surfaces`，由官方 Rust [`tach`](./tach.toml) 强校验零逆向依赖）。它不再重复造轮子，而是深度串联成熟开源项目，对外提供跨平台 Go 命令行（`wsc`）、声明式模块注册表（[`modules.toml`](./modules.toml)，含自动推导 `UsedBy` 爆炸半径、四态契约与 `[tombstones]`）以及两套 `fd=1` 隔离的官方 MCP v2 服务（`crawl-kit` 12 工具与 `agent-reach` 7 工具覆盖 59 平台）。
 
 旧版 v3 完整归档在标签 [`v3-legacy-archive`](https://github.com/mortal7520/web-search-crawl/releases/tag/v3-legacy-archive)。
 
@@ -29,15 +29,32 @@
 
 ```mermaid
 flowchart TD
-    Clients["AI Agent (Claude Code, Codex, Antigravity, Cursor) / CLI"] --> Entry["Go 薄壳 CLI (wsc) + 官方 MCPServer (12 + 7 工具) + mcp_proxy.mjs"]
-    Entry --> Guard["wsc.net_guard (SSRF / DNS 钉扎 / 跨源去敏感头) + wsc.cache (hishel RFC 9111 + protego RFC 9309)"]
-    Guard --> Fast["高速 HTTP 与清洗: curl_cffi H2 连接池, Rust wreq, selectolax (KaTeX), html-to-markdown, trafilatura"]
-    Guard --> Crawl["映射、批抓与浏览器: Crawl4AI (AsyncUrlSeeder, MemoryAdaptiveDispatcher), Scrapling (AsyncStealthySession, 网络录制), Obscura, cf browser-run, CloakBrowser, Ego-Lite"]
-    Guard --> Search["多引擎联邦搜索: ddgs, mcporter, openserp, opencli, Rust rensa 去重, FlashRank / Qwen3-Reranker"]
-    Fast --> Store["存储与本地 GPU: LanceDB 原生混合检索 (RRFReranker + 中文 FTS + BTree) + Vulkan llama.cpp (Qwen3 向量/重排/视觉) + warcio"]
-    Crawl --> Store
-    Search --> Store
-    Entry --> Gov["架构与合规门禁: 官方 Rust tach (check + check-external) + SPDX 许可证防火墙"]
+    L5["L5 Surfaces 接入面: Go CLI (wsc) / wsc.surfaces.{cli, mcp_crawl, mcp_search, mcp_proxy.mjs, bench}"]
+    L4A["L4a Store 存储与知识: LanceDB 混合记忆 (passages_v4) / PageIndex 目录树 / 时序图谱 / 四级文档媒体"]
+    L4B["L4b Desktop 桌面: CuaDriver UIA 优先 (0 GPU) + 本地回环 RTX Qwen3-VL"]
+    L4C["L4c Governance 治理: 官方 Rust tach (check + check-external) + SPDX 许可证防火墙"]
+    L3["L3 Search 搜索: 59 平台目录 / .env Tier-0 API / BanditRouter / 真分源 RRF + rensa / 多轮深搜 v2"]
+    L2["L2 Fetch 采集: 清洗 (KaTeX + 按类型分流) / curl_cffi + wreq / Obscura + CF / Crawl4AI / Scrapling (page_setup) / CloakBrowser / Ego-Lite / 影子 API 回放"]
+    L1["L1 GPU 显卡: Vulkan llama.cpp (Qwen3 向量/重排/视觉 + LightOnOCR-3, Job Object 防孤儿)"]
+    L0["L0 Kernel 内核: 跨平台配置 / SSRF 防护 / 注册表 (UsedBy + 四态) / 无锁 hishel + protego / warcio 单一归档 / Tailnet"]
+
+    L5 --> L4A
+    L5 --> L4B
+    L5 --> L4C
+    L5 --> L3
+    L5 --> L2
+    L4A --> L2
+    L4A --> L1
+    L4A --> L0
+    L4B --> L1
+    L4B --> L0
+    L4C --> L0
+    L3 --> L2
+    L3 --> L1
+    L3 --> L0
+    L2 --> L1
+    L2 --> L0
+    L1 --> L0
 ```
 
 ## 本机实测数据

@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/mortal7520/web-search-crawl/releases/tag/v4.0.0"><img alt="Release v4.0.0" src="https://img.shields.io/badge/release-v4.0.0-0284c7?style=flat"></a>
+  <a href="https://github.com/mortal7520/web-search-crawl/releases/tag/v4.2.0"><img alt="Release v4.2.0" src="https://img.shields.io/badge/release-v4.2.0-0284c7?style=flat"></a>
   <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-059669?style=flat"></a>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat">
   <img alt="Go 1.22+" src="https://img.shields.io/badge/go-1.22%2B-00add8?style=flat">
@@ -21,7 +21,7 @@
 
 ---
 
-**WebSearchCrawl v4.0** is a `5,043` LOC (`-92.7%` vs v3's `68,906` LOC) modular orchestration shell for AI agents. Instead of maintaining custom scrapers, caches, or vector stores, it wires maintained open-source engines behind one native Go CLI (`wsc`), one declarative module switchboard ([`modules.toml`](./modules.toml)), and two official MCP servers (`crawl-kit` with 12 tools and `agent-reach` with 7 tools).
+**WebSearchCrawl v4.2** is a clean, strictly layered 6-layer modular orchestration shell for AI agents (`L0 Kernel -> L1 GPU -> L2 Fetch -> L3 Search -> L4 Store/Desktop/Governance -> L5 Surfaces`, enforced by official Rust [`tach`](./tach.toml)). Instead of maintaining custom scrapers, caches, or vector stores, it wires maintained open-source engines behind one cross-platform native Go CLI (`wsc`), one declarative module registry ([`modules.toml`](./modules.toml) with auto-derived `UsedBy` blast radius, 4-state contracts, and `[tombstones]`), and two `fd=1`-isolated official MCP v2 servers (`crawl-kit` with 12 tools and `agent-reach` with 7 tools covering 59 platforms).
 
 Legacy v3 remains untouched at git tag [`v3-legacy-archive`](https://github.com/mortal7520/web-search-crawl/releases/tag/v3-legacy-archive).
 
@@ -29,15 +29,32 @@ Legacy v3 remains untouched at git tag [`v3-legacy-archive`](https://github.com/
 
 ```mermaid
 flowchart TD
-    Clients["AI Agents (Claude Code, Codex, Antigravity, Cursor) / CLI"] --> Entry["Go Thin CLI (wsc) + Official MCPServer (12 + 7 Tools) + mcp_proxy.mjs"]
-    Entry --> Guard["wsc.net_guard (SSRF, DNS Pin, Header Strip) + wsc.cache (hishel RFC 9111 + protego RFC 9309)"]
-    Guard --> Fast["HTTP & Distill: curl_cffi H2, Rust wreq, selectolax (KaTeX), html-to-markdown, trafilatura"]
-    Guard --> Crawl["Crawl, Map & Stealth: Crawl4AI (AsyncUrlSeeder, MemoryAdaptiveDispatcher), Scrapling (AsyncStealthySession, Network Recorder), Obscura, cf browser-run, CloakBrowser, Ego-Lite"]
-    Guard --> Search["Federated Search: ddgs, mcporter, openserp, opencli, Rust rensa dedup, FlashRank / Qwen3-Reranker"]
-    Fast --> Store["Storage & Local GPU: LanceDB Native Hybrid (RRFReranker + CJK FTS + BTree) + Vulkan llama.cpp (Qwen3 Embed / Rerank / VL) + warcio"]
-    Crawl --> Store
-    Search --> Store
-    Entry --> Gov["Governance: Official Rust tach (check + check-external) + SPDX License Firewall"]
+    L5["L5 Surfaces: Go CLI (wsc) / wsc.surfaces.{cli, mcp_crawl, mcp_search, mcp_proxy.mjs, bench}"]
+    L4A["L4a Store & Knowledge: LanceDB Hybrid (passages_v4) / PageIndex TOC Tree / TemporalGraph / 4-Stage Docs & Media"]
+    L4B["L4b Desktop: CuaDriver UIA First (0 GPU) + Loopback RTX Qwen3-VL"]
+    L4C["L4c Governance: Official Rust tach (check + check-external) + SPDX License Firewall"]
+    L3["L3 Search: 59-Platform Catalog / Tier-0 .env APIs / BanditRouter / True Per-Source RRF + rensa / Deep Research v2"]
+    L2["L2 Fetch: Distill (KaTeX + Content-Type) / curl_cffi + wreq / Obscura + CF / Crawl4AI / Scrapling (page_setup) / CloakBrowser / Ego-Lite / Shadow API Replay"]
+    L1["L1 GPU: Vulkan llama.cpp Sidecar (Qwen3 Embed/Rerank/VL + LightOnOCR-3, Job Object, Batched Embed)"]
+    L0["L0 Kernel: Portable Config / SSRF NetGuard / Registry (UsedBy + 4-State) / Lock-Free hishel + protego / warcio Archive / Tailnet"]
+
+    L5 --> L4A
+    L5 --> L4B
+    L5 --> L4C
+    L5 --> L3
+    L5 --> L2
+    L4A --> L2
+    L4A --> L1
+    L4A --> L0
+    L4B --> L1
+    L4B --> L0
+    L4C --> L0
+    L3 --> L2
+    L3 --> L1
+    L3 --> L0
+    L2 --> L1
+    L2 --> L0
+    L1 --> L0
 ```
 
 ## Measured Benchmarks

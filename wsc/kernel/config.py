@@ -1,0 +1,394 @@
+"""L0 runtime paths (Windows/WSL/Linux portable), binary discovery, file lock, Windows Job Object, bounded subprocess, and secret-safe env."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import contextlib
+import ctypes
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+
+def _default_app_root() -> Path:
+    if env := os.environ.get("WSC_APP_ROOT", "").strip():
+        return Path(env)
+    if os.name == "nt":
+        d_apps = Path(r"D:\Apps\WebSearchCrawl")
+        if d_apps.parent.exists() or Path("D:\\").exists():
+            return d_apps
+        local_app = os.environ.get("LOCALAPPDATA")
+        return (Path(local_app) / "WebSearchCrawl") if local_app else (Path.home() / ".web-search-crawl")
+    wsl_d = Path("/mnt/d/Apps/WebSearchCrawl")
+    if wsl_d.exists():
+        return wsl_d
+    return Path.home() / ".local" / "share" / "web-search-crawl"
+
+
+SRC_ROOT = Path(__file__).resolve().parent.parent.parent
+APP_ROOT = _default_app_root()
+BIN_DIR = APP_ROOT / "bin"
+VENV_DIR = APP_ROOT / "venv"
+STATE_DIR = APP_ROOT / "state"
+CONFIG_DIR = APP_ROOT / "config"
+CACHE_DIR = APP_ROOT / "cache"
+MODELS_DIR = Path(os.environ.get("WSC_MODELS_DIR") or (APP_ROOT / "models"))
+MEMORY_DIR = Path(os.environ.get("WSC_MEMORY_DIR") or (APP_ROOT / "memory_lancedb"))
+ARCHIVE_DIR = Path(os.environ.get("WSC_ARCHIVE_DIR") or (APP_ROOT / "archive"))
+STATUS_DIR = APP_ROOT / "status"
+OUT_DIR = APP_ROOT / "out"
+OVERLAY_PATH = APP_ROOT / "local" / "overlay.toml"
+FLASHRANK_CACHE_DIR = CACHE_DIR / "flashrank"
+CRAWL4AI_CACHE_DIR = CACHE_DIR / "crawl4ai"
+
+# Keep third-party browser & crawler caches off C: drive and consistent across CLI/MCP/Python.
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(APP_ROOT / "browsers" / "playwright"))
+os.environ.setdefault("MCPORTER_CONFIG", str(CONFIG_DIR / "mcporter.json"))
+os.environ.setdefault("PINCHTAB_CONFIG", str(CONFIG_DIR / "pinchtab.json"))
+os.environ.setdefault("CLOAKBROWSER_CACHE_DIR", str(APP_ROOT / "browsers" / "cloakbrowser"))
+os.environ.setdefault("CRAWL4_AI_BASE_DIRECTORY", str(CRAWL4AI_CACHE_DIR))
+os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
+
+_ENV_CACHE_LOCK = threading.Lock()
+_ENV_CACHE: tuple[int, dict[str, str]] | None = None
+_SECRET_HOOKS: list[Callable[[str], None]] = []
+_JOB_HANDLE: int | None = None
+_JOB_LOCK = threading.Lock()
+
+
+def register_secret_redactor(hook: Callable[[str], None]) -> None:
+    if hook not in _SECRET_HOOKS:
+        _SECRET_HOOKS.append(hook)
+
+
+def ensure_utf8_stdio() -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            with contextlib.suppress(Exception):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def safe_is_file(candidate: str | Path | None) -> bool:
+    """Windows-safe Path.is_file() that never raises WinError 123 on inline text strings."""
+    if not candidate:
+        return False
+    s = str(candidate)
+    if len(s) > 400 or "\n" in s or "\r" in s:
+        return False
+    try:
+        return Path(s).is_file()
+    except OSError:
+        return False
+
+
+def run_async(coro: Any) -> Any:
+    """Safely run an async coroutine whether or not an event loop is already active."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        return ex.submit(asyncio.run, coro).result()
+
+
+def free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+def find_bin(*names: str, extra: tuple[Path, ...] = ()) -> str | None:
+    for p in extra:
+        if safe_is_file(p):
+            return str(p)
+    py_scripts = Path(sys.executable).resolve().parent
+    venv_scripts = VENV_DIR / ("Scripts" if os.name == "nt" else "bin")
+    bases = (BIN_DIR, BIN_DIR / "obscura", BIN_DIR / "llama", py_scripts, venv_scripts)
+    for name in names:
+        for base in bases:
+            cand = base / name
+            if safe_is_file(cand):
+                return str(cand)
+        if hit := shutil.which(name):
+            return hit
+    return None
+
+
+def find_node() -> Path | None:
+    extras = (Path(r"C:\Program Files\nodejs\node.exe"),) if os.name == "nt" else ()
+    hit = find_bin("node.exe", "node", extra=extras) if os.name == "nt" else find_bin("node")
+    return Path(hit) if hit else None
+
+
+def find_chrome() -> Path | None:
+    if os.name == "nt":
+        extras = (
+            Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            Path.home() / r"AppData\Local\Google\Chrome\Application\chrome.exe",
+        )
+        hit = find_bin("chrome.exe", "chrome", extra=extras)
+    else:
+        hit = find_bin("google-chrome", "chromium", "chromium-browser", "chrome")
+    return Path(hit) if hit else None
+
+
+def find_opencli_js() -> Path | None:
+    base = APP_ROOT / "node-tools" / "node_modules" / "@jackwener" / "opencli"
+    for cand in (base / "dist" / "src" / "main.js", base / "dist" / "main.js", base / "dist" / "cli.js"):
+        if safe_is_file(cand):
+            return cand
+    return None
+
+
+def _load_dotenv_cached() -> dict[str, str]:
+    global _ENV_CACHE
+    env_file = CONFIG_DIR / ".env"
+    try:
+        mtime = env_file.stat().st_mtime_ns
+    except OSError:
+        return {}
+    with _ENV_CACHE_LOCK:
+        if _ENV_CACHE is not None and _ENV_CACHE[0] == mtime:
+            return _ENV_CACHE[1]
+    parsed: dict[str, str] = {}
+    try:
+        for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            if s.startswith("export "):
+                s = s[7:].strip()
+            k, v = s.split("=", 1)
+            key = k.strip()
+            val = v.strip()
+            if val and val[0] in ("'", '"') and len(val) >= 2 and val[-1] == val[0]:
+                val = val[1:-1]
+            elif " #" in val:
+                val = val.split(" #", 1)[0].strip()
+            if key and val:
+                parsed[key] = val
+    except OSError:
+        return {}
+    with _ENV_CACHE_LOCK:
+        _ENV_CACHE = (mtime, parsed)
+    return parsed
+
+
+def read_runtime_secret(key: str) -> str:
+    """Read an API key from process env or `APP_ROOT/config/.env` in-memory only (auto-registers redaction)."""
+    val = os.environ.get(key, "").strip() or _load_dotenv_cached().get(key, "")
+    if val and len(val) >= 8:
+        for hook in _SECRET_HOOKS:
+            with contextlib.suppress(Exception):
+                hook(val)
+    return val
+
+
+def attach_kill_on_close(proc: subprocess.Popen) -> bool:
+    """Bind a child process to a Windows Job Object (`KILL_ON_JOB_CLOSE`) so crashes never leave zombie GPUs/browsers."""
+    global _JOB_HANDLE
+    if os.name != "nt" or proc.poll() is not None:
+        return False
+    try:
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        with _JOB_LOCK:
+            if _JOB_HANDLE is None:
+                k32.CreateJobObjectW.restype = wintypes.HANDLE
+                k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+                hjob = k32.CreateJobObjectW(None, None)
+                if not hjob:
+                    return False
+
+                class _IO_COUNTERS(ctypes.Structure):
+                    _fields_ = [(f, ctypes.c_uint64) for f in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount", "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+                class _BASIC_LIMIT(ctypes.Structure):
+                    _fields_ = [
+                        ("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD),
+                    ]
+
+                class _EXT_LIMIT(ctypes.Structure):
+                    _fields_ = [
+                        ("BasicLimitInformation", _BASIC_LIMIT),
+                        ("IoInfo", _IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t),
+                    ]
+
+                info = _EXT_LIMIT()
+                info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+                k32.SetInformationJobObject.restype = wintypes.BOOL
+                if not k32.SetInformationJobObject(hjob, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                    k32.CloseHandle(hjob)
+                    return False
+                _JOB_HANDLE = int(hjob)
+
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            hproc = int(getattr(proc, "_handle", 0) or 0)
+            if hproc:
+                return bool(k32.AssignProcessToJobObject(wintypes.HANDLE(_JOB_HANDLE), wintypes.HANDLE(hproc)))
+    except Exception:
+        return False
+    return False
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: str | Path, *, timeout: float = 15.0):
+    """Cross-platform advisory file lock (`msvcrt` on Windows, `fcntl` on POSIX/WSL)."""
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fh = lp.open("a+b")
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    locked = False
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out acquiring lock {lp}")
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            fh.close()
+
+
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(os.getpgid(proc.pid), 9)
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=3.0)
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    timeout: float = 45.0,
+    max_stdout: int = 8 * 1024 * 1024,
+    stdin_bytes: bytes | None = None,
+    cwd: str | Path | None = None,
+    env: dict[str, str] | None = None,
+    cancel_event: threading.Event | None = None,
+    allow_shell_shim: bool = False,
+) -> tuple[int, bytes, bytes]:
+    """Run subprocess with hard timeout, BatBadBut `.cmd`/`.bat` defense, optional cancel_event, output byte caps, and process-tree cleanup."""
+    if os.name == "nt" and not allow_shell_shim and cmd and str(cmd[0]).strip().lower().endswith((".cmd", ".bat")):
+        raise ValueError(f"Refusing to execute Windows shell shim (.cmd/.bat): {cmd[0]}")
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    popen_kw: dict[str, Any] = {}
+    if os.name != "nt":
+        popen_kw["start_new_session"] = True
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        creationflags=creationflags,
+        **popen_kw,
+    )
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(pipe: Any, dst: list[bytes], cap: int) -> None:
+        total = 0
+        try:
+            while chunk := pipe.read(65536):
+                if total < cap:
+                    dst.append(chunk[: cap - total])
+                    total += len(chunk)
+        finally:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, max_stdout), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, 256 * 1024), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        if stdin_bytes is not None and proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.write(stdin_bytes)
+                proc.stdin.close()
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if cancel_event is not None and cancel_event.is_set():
+                kill_process_tree(proc)
+                raise TimeoutError(f"command cancelled: {cmd[0]}")
+            step = min(rem, 0.2) if cancel_event is not None else rem
+            try:
+                proc.wait(timeout=step)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_event is None:
+                    raise
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc)
+        raise TimeoutError(f"command timed out after {timeout:.1f}s: {cmd[0]}")
+    finally:
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+    return int(proc.returncode or 0), b"".join(out_chunks), b"".join(err_chunks)

@@ -1,0 +1,172 @@
+"""L2 fast browser & edge offload adapters (`obscura` Rust native, Cloudflare `cf` CLI/REST without `.cmd` injection, and serialized `pinchtab`)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from wsc.fetch.distill import html_to_md
+from wsc.kernel.config import find_bin, find_node, run_cmd, safe_is_file
+from wsc.kernel.models import Page
+from wsc.kernel.net_guard import scrub_credentials
+from wsc.kernel.registry import is_module_enabled
+
+_PINCHTAB_LOCK = threading.Lock()
+
+
+def fetch_obscura(
+    url: str,
+    *,
+    timeout: float = 35.0,
+    stealth: bool = True,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    private: bool = False,
+) -> Page:
+    t0 = time.perf_counter()
+    p = Page(url=url, engine="obscura")
+    if not is_module_enabled("browser_obscura"):
+        p.error = "detached: browser_obscura disabled"
+        return p
+    if headers:
+        p.error = "rejected: obscura CLI does not support custom caller headers"
+        return p
+    exe = find_bin("obscura.exe", "obscura")
+    if not exe:
+        p.error = "obscura binary not installed"
+        return p
+    cmd = [exe, "fetch", url, "--dump", "html", "-q", "--timeout", str(int(max(5, timeout)))]
+    if stealth:
+        cmd.append("--stealth")
+    if proxy:
+        cmd.extend(["--proxy", proxy])
+    if private:
+        cmd.append("--allow-private-network")
+    try:
+        rc, out_b, err_b = run_cmd(cmd, timeout=timeout + 15.0)
+        body = out_b.decode("utf-8", errors="replace")
+        p.status = 200 if rc == 0 else 0
+        if rc != 0:
+            p.error = (err_b.decode("utf-8", errors="replace").strip().splitlines() or ["obscura failed"])[-1][:240]
+        else:
+            p.html = body
+            p.title, p.markdown, p.links = html_to_md(body, url)
+            p.text = p.markdown
+            p.meta["runtime"] = "rust_native_obscura"
+    except Exception as exc:
+        p.error = scrub_credentials(str(exc))
+    p.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return p
+
+
+def fetch_cf(
+    url: str,
+    *,
+    timeout: float = 35.0,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    private: bool = False,
+) -> Page:
+    t0 = time.perf_counter()
+    p = Page(url=url, engine="cf-browser-run")
+    if private or headers or proxy:
+        p.error = "rejected: cf-browser-run only supports public URLs without caller headers or proxy"
+        return p
+    if not is_module_enabled("browser_cf"):
+        p.error = "detached: browser_cf disabled (enable in local/overlay.toml)"
+        return p
+    acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    tok = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if acct and tok:
+        req = urllib.request.Request(
+            f"https://api.cloudflare.com/client/v4/accounts/{acct}/browser-rendering/markdown",
+            data=json.dumps({"url": url}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                obj = json.loads(r.read().decode("utf-8", errors="replace"))
+            if not obj.get("success"):
+                p.error = f"cf_api_error: {(obj.get('errors') or [])[:1]}"
+            else:
+                txt = str(obj.get("result") or "").strip()
+                p.status, p.markdown, p.text = 200, txt, txt
+                p.meta.update({"offload": "cloudflare_rest", "local_ram_mb": 0})
+        except Exception as exc:
+            p.error = scrub_credentials(str(exc))
+    elif cf_bin := find_bin("cf.exe", "cf"):
+        # Never execute `.cmd` shims on Windows with untrusted URLs (CVE-2024-24576); unwrap npm `.cmd` to `[node, cf_js]`.
+        cf_cmd: list[str] | None = None
+        if cf_bin.lower().endswith((".cmd", ".bat")):
+            cf_js = Path(cf_bin).resolve().parent / "node_modules" / "cf" / "bin" / "cf"
+            node = find_node()
+            if node and safe_is_file(cf_js):
+                cf_cmd = [str(node), str(cf_js)]
+            else:
+                p.error = "rejected: cf resolved to shell shim without direct JS entry; install native cf or set CLOUDFLARE_API_TOKEN"
+        else:
+            cf_cmd = [cf_bin]
+        if cf_cmd is not None:
+            try:
+                rc, out_b, err_b = run_cmd([*cf_cmd, "browser-run", "quick-action", "markdown", "--url", url, "-q"], timeout=timeout)
+                out = out_b.decode("utf-8", errors="replace").strip()
+                if rc != 0:
+                    p.error = (err_b.decode("utf-8", errors="replace").strip() or out)[:240]
+                else:
+                    if out.startswith('"') and out.endswith('"'):
+                        with contextlib.suppress(ValueError):
+                            out = str(json.loads(out))
+                    p.status, p.markdown, p.text = 200, out.strip(), out.strip()
+                    p.meta.update({"offload": "cloudflare_cli", "local_ram_mb": 0})
+            except Exception as exc:
+                p.error = scrub_credentials(str(exc))
+    else:
+        p.error = "unconfigured: install native `cf` binary or set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN"
+    p.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return p
+
+
+def fetch_pinchtab(
+    url: str,
+    *,
+    timeout: float = 35.0,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    private: bool = False,
+) -> Page:
+    t0 = time.perf_counter()
+    p = Page(url=url, engine="pinchtab")
+    if not is_module_enabled("browser_pinchtab"):
+        p.error = "detached: browser_pinchtab disabled"
+        return p
+    if headers or proxy:
+        p.error = "rejected: pinchtab does not support custom proxy or caller headers"
+        return p
+    exe = find_bin("pinchtab.exe", "pinchtab")
+    if not exe:
+        p.error = "pinchtab binary not found"
+        return p
+    try:
+        with _PINCHTAB_LOCK:
+            rc, _, err_b = run_cmd([exe, "nav", url], timeout=timeout)
+            if rc == 0:
+                rc2, txt_b, err2_b = run_cmd([exe, "text"], timeout=15.0)
+                if rc2 == 0:
+                    txt = txt_b.decode("utf-8", errors="replace").strip()
+                    p.status, p.markdown, p.text = 200, txt, txt
+                    p.elapsed_ms = (time.perf_counter() - t0) * 1000
+                    return p
+                p.error = (err2_b.decode("utf-8", errors="replace").strip() or f"pinchtab text rc={rc2}")[:240]
+            else:
+                p.error = (err_b.decode("utf-8", errors="replace").strip() or f"pinchtab nav rc={rc} (start `pinchtab server` first)")[:240]
+    except Exception as exc:
+        p.error = scrub_credentials(str(exc))
+    p.elapsed_ms = (time.perf_counter() - t0) * 1000
+    return p

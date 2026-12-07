@@ -1,102 +1,263 @@
-# WebSearchCrawl v4.0 — Declarative OSS Module Switchboard (Spec only; live status goes to APP_ROOT/status/)
-# Toggle `enabled = false` or set WSC_DISABLE_MODULES=<id> for zero-break detachment.
-schema_version = "4.0"
+# WebSearchCrawl v4.2 — Single Declarative OSS Module Registry (Spec Only)
+# Live runtime status and hash-chained changelogs go strictly out-of-tree under APP_ROOT/status/.
+# Detach any module via `enabled = false`, `local/overlay.toml`, or `WSC_DISABLE_MODULES=<id>`.
+schema_version = "4.2"
 
 [overlay]
 local_file = "local/overlay.toml"
 
-[modules.http_wreq]
-slot = "http"
-upstream = "wreq (Rust HTTP/2+3) + primp + curl_cffi"
-license = "Apache-2.0 / MIT"
+[tombstones]
+# Retired legacy monolith paths that must never resurrect
+forbidden_paths = [
+    "core/capsule_registry.py",
+    "browser/browser_layer.py",
+    "recon/gh_recon.py",
+    "wsc/gpu.py",
+]
+
+[modules.kernel_core]
+slot = "kernel"
+upstream = "Python 3.11+ stdlib + hishel 2.1 + protego 0.7"
+upstream_url = "https://github.com/karpetrosyan/hishel"
+version = "4.2.0"
+license = "MIT / BSD-3-Clause"
 enabled = true
-
-[modules.distill_rust]
-slot = "distiller"
-upstream = "html-to-markdown (Rust) + trafilatura + defuddle"
-license = "MIT / Apache-2.0"
-enabled = true
-
-[modules.browser_obscura]
-slot = "browser_fast"
-upstream = "h4ckf0r0day/obscura v0.2.8 (Rust headless stealth)"
-license = "Apache-2.0"
-enabled = true
-
-[modules.browser_cf]
-slot = "edge_offload"
-upstream = "Cloudflare cf browser-run (0 MB local RAM)"
-license = "Cloudflare CLI"
-enabled = false
-
-[modules.browser_crawl4ai]
-slot = "crawler"
-upstream = "unclecode/crawl4ai 0.9.6"
-license = "Apache-2.0"
-enabled = true
-
-[modules.browser_scrapling]
-slot = "stealth_extract"
-upstream = "D4Vinci/Scrapling 0.5.2"
-license = "BSD-3-Clause"
-enabled = true
-
-[modules.browser_ego]
-slot = "browser_space"
-upstream = "Ego-Lite local Chromium TaskSpaces"
-license = "Local Host App"
-enabled = false
-
-[modules.browser_pinchtab]
-slot = "browser_a11y"
-upstream = "PinchTab native Go CDP/a11y CLI"
-license = "MIT"
-enabled = true
-
-[modules.browser_antibot]
-slot = "browser_antibot"
-upstream = "CloakBrowser (Chromium 158 Pro) + Camoufox (anti-detect Firefox)"
-license = "MIT / Apache-2.0"
-enabled = true
+depends_on = []
+required_paths = ["wsc/kernel/config.py", "wsc/kernel/net_guard.py", "wsc/kernel/registry.py", "wsc/kernel/cache.py"]
+verify_cmd = "pytest -q tests/test_kernel_and_gpu.py"
+upgrade_policy = "minor-pin"
+kill_switch = "core_required"
 
 [modules.cache_watch]
 slot = "cache_watch"
 upstream = "karpetrosyan/hishel 2.1 (RFC 9111 HTTP cache) + scrapy/protego 0.7 (RFC 9309 robots.txt) + domain affinity + zero-token watch"
+upstream_url = "https://github.com/karpetrosyan/hishel"
+version = "2.1.0"
 license = "BSD-3-Clause"
 enabled = true
-
-[modules.memory_lancedb]
-slot = "memory"
-upstream = "lancedb/lancedb 0.42.1 (Rust Arrow + Tantivy BM25 + ANN)"
-license = "Apache-2.0"
-enabled = true
+depends_on = ["kernel_core"]
+required_paths = ["wsc/kernel/cache.py"]
+verify_cmd = "pytest -q tests/test_kernel_and_gpu.py -k cache"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=cache_watch"
 
 [modules.gpu_vulkan]
 slot = "local_gpu"
-upstream = "ggml-org/llama.cpp Vulkan + Qwen3-Embedding/Reranker/VL"
+upstream = "ggml-org/llama.cpp Vulkan + Qwen3-Embedding/Reranker/VL + LightOnOCR-3"
+upstream_url = "https://github.com/ggml-org/llama.cpp"
+version = "b12921"
 license = "MIT / Apache-2.0"
 enabled = true
+depends_on = ["kernel_core"]
+required_paths = ["wsc/gpu/sidecar.py", "wsc/gpu/models.py"]
+verify_cmd = "pytest -q tests/test_kernel_and_gpu.py -k gpu"
+upgrade_policy = "manual-vulkan-verify"
+kill_switch = "WSC_GPU_DISABLED=1"
+
+[modules.http_wreq]
+slot = "http"
+upstream = "curl_cffi + wreq (Rust HTTP/2+3) + apify/crawlee SessionPool"
+upstream_url = "https://github.com/apify/crawlee-python"
+version = "1.11.5"
+license = "Apache-2.0 / MIT"
+enabled = true
+depends_on = ["kernel_core", "cache_watch"]
+required_paths = ["wsc/fetch/http.py", "wsc/fetch/router.py"]
+verify_cmd = "pytest -q tests/test_fetch_and_security.py"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=http_wreq"
+
+[modules.distill_rust]
+slot = "distiller"
+upstream = "selectolax + html-to-markdown (Rust) + trafilatura + defuddle"
+upstream_url = "https://github.com/Goldziher/html-to-markdown"
+version = "3.23.5"
+license = "MIT / Apache-2.0"
+enabled = true
+depends_on = ["kernel_core"]
+required_paths = ["wsc/fetch/distill.py"]
+verify_cmd = "pytest -q tests/test_fetch_and_security.py -k distill"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=distill_rust"
+
+[modules.browser_obscura]
+slot = "browser_fast"
+upstream = "h4ckf0r0day/obscura v0.2.8 (Rust headless stealth)"
+upstream_url = "https://github.com/h4ckf0r0day/obscura"
+version = "0.2.8"
+license = "Apache-2.0"
+enabled = true
+depends_on = ["kernel_core", "distill_rust"]
+required_paths = ["wsc/fetch/browsers_fast.py"]
+verify_cmd = "pytest -q tests/test_fetch_and_security.py -k detach"
+upgrade_policy = "manual-binary-sha256"
+kill_switch = "WSC_DISABLE_MODULES=browser_obscura"
+
+[modules.browser_cf]
+slot = "edge_offload"
+upstream = "Cloudflare cf browser-run (0 MB local RAM)"
+upstream_url = "https://developers.cloudflare.com/browser-rendering/"
+version = "cli-beta"
+license = "Cloudflare CLI"
+enabled = false
+depends_on = ["kernel_core"]
+required_paths = ["wsc/fetch/browsers_fast.py"]
+verify_cmd = "pytest -q tests/test_fetch_and_security.py -k cf"
+upgrade_policy = "opt-in-overlay"
+kill_switch = "WSC_CF_OFFLOAD_DISABLED=1"
+
+[modules.browser_crawl4ai]
+slot = "crawler"
+upstream = "unclecode/crawl4ai 0.9.6"
+upstream_url = "https://github.com/unclecode/crawl4ai"
+version = "0.9.6"
+license = "Apache-2.0"
+enabled = true
+depends_on = ["kernel_core", "distill_rust"]
+required_paths = ["wsc/fetch/browsers_crawl.py"]
+verify_cmd = "pytest -q tests/test_fetch_and_security.py -k crawl4ai"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=browser_crawl4ai"
+
+[modules.browser_scrapling]
+slot = "stealth_extract"
+upstream = "D4Vinci/Scrapling 0.5.2"
+upstream_url = "https://github.com/D4Vinci/Scrapling"
+version = "0.5.2"
+license = "BSD-3-Clause"
+enabled = true
+depends_on = ["kernel_core", "distill_rust"]
+required_paths = ["wsc/fetch/browsers_stealth.py", "wsc/fetch/shadow_api.py"]
+verify_cmd = "pytest -q tests/test_fetch_and_security.py -k scrapling"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=browser_scrapling"
+
+[modules.browser_ego]
+slot = "browser_space"
+upstream = "Ego-Lite local Chromium TaskSpaces"
+upstream_url = "local://D:/Apps/EgoLite"
+version = "0.6.4"
+license = "Local Host App"
+enabled = false
+depends_on = ["kernel_core", "distill_rust"]
+required_paths = ["wsc/fetch/browser_ego.py"]
+verify_cmd = "pytest -q tests/test_ego_lite_engine.py"
+upgrade_policy = "opt-in-overlay"
+kill_switch = "EGO_LITE_DISABLED=1"
+
+[modules.browser_pinchtab]
+slot = "browser_a11y"
+upstream = "PinchTab native Go CDP/a11y CLI"
+upstream_url = "https://github.com/pinchtab/pinchtab"
+version = "latest"
+license = "MIT"
+enabled = true
+depends_on = ["kernel_core"]
+required_paths = ["wsc/fetch/browsers_fast.py"]
+verify_cmd = "pytest -q tests/test_fetch_and_security.py -k pinchtab"
+upgrade_policy = "manual-binary-sha256"
+kill_switch = "WSC_DISABLE_MODULES=browser_pinchtab"
+
+[modules.browser_antibot]
+slot = "browser_antibot"
+upstream = "CloakBrowser (Chromium 158 Pro) + Camoufox (anti-detect Firefox)"
+upstream_url = "https://github.com/CloakBrowser/cloakbrowser"
+version = "0.7.3"
+license = "MIT / Apache-2.0"
+enabled = true
+depends_on = ["kernel_core", "distill_rust"]
+required_paths = ["wsc/fetch/browsers_stealth.py"]
+verify_cmd = "pytest -q tests/test_fetch_and_security.py -k antibot"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=browser_antibot"
 
 [modules.search_oss]
 slot = "search"
-upstream = "ddgs + openserp + mcporter + opencli + rensa + FlashRank"
+upstream = "59-platform catalog + Tier-0 .env APIs + ddgs + openserp + mcporter + opencli + rensa + BanditRouter + FlashRank"
+upstream_url = "https://github.com/deedy5/ddgs"
+version = "9.16.1"
 license = "MIT / Apache-2.0"
 enabled = true
+depends_on = ["kernel_core", "cache_watch", "gpu_vulkan", "http_wreq"]
+required_paths = ["wsc/search/catalog.py", "wsc/search/providers.py", "wsc/search/bandit.py", "wsc/search/fusion.py", "wsc/search/deep_research.py"]
+verify_cmd = "pytest -q tests/test_search_and_bandit.py"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=search_oss"
 
-[modules.desktop_cua]
-slot = "desktop_vision"
-upstream = "CuaDriver UIA + local RTX Qwen3-VL loopback + Tailscale peer probe"
-license = "MIT / Apache-2.0"
-enabled = false
+[modules.warc_io]
+slot = "archive"
+upstream = "webrecorder/warcio 1.8.2 (ISO 28500 single-truth archive)"
+upstream_url = "https://github.com/webrecorder/warcio"
+version = "1.8.2"
+license = "Apache-2.0"
+enabled = true
+depends_on = ["kernel_core"]
+required_paths = ["wsc/kernel/archive.py"]
+verify_cmd = "pytest -q tests/test_store_and_knowledge.py -k archive"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=warc_io"
+
+[modules.memory_lancedb]
+slot = "memory"
+upstream = "lancedb/lancedb 0.42.1 (Rust Arrow + Tantivy BM25 + ANN) + PageIndex (MIT) + Temporal Graph"
+upstream_url = "https://github.com/lancedb/lancedb"
+version = "0.42.1"
+license = "Apache-2.0 / MIT"
+enabled = true
+depends_on = ["kernel_core", "gpu_vulkan", "warc_io"]
+required_paths = ["wsc/store/memory.py", "wsc/store/tree_index.py", "wsc/store/temporal_graph.py"]
+verify_cmd = "pytest -q tests/test_store_and_knowledge.py"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=memory_lancedb"
 
 [modules.doc_rust]
 slot = "doc_media"
-upstream = "pdf_oxide (Rust) + isolated IBM Docling venv + markitdown + yt-dlp"
-license = "MIT / Apache-2.0"
+upstream = "pdf_oxide (Rust) + RTX GPU LightOnOCR-3 + isolated IBM Docling venv + markitdown + yt-dlp"
+upstream_url = "https://github.com/microsoft/markitdown"
+version = "0.3.78"
+license = "MIT / Apache-2.0 / Unlicense"
 enabled = true
+depends_on = ["kernel_core", "gpu_vulkan"]
+required_paths = ["wsc/store/docs_media.py"]
+verify_cmd = "pytest -q tests/test_store_and_knowledge.py -k doc"
+upgrade_policy = "minor-pin"
+kill_switch = "WSC_DISABLE_MODULES=doc_rust"
 
-[modules.warc_io]
-slot = "warc"
-upstream = "webrecorder/warcio 1.8.2"
-license = "Apache-2.0"
+[modules.desktop_cua]
+slot = "desktop_vision"
+upstream = "CuaDriver UIA + local RTX Qwen3-VL loopback"
+upstream_url = "local://D:/Apps/CuaDriver"
+version = "0.73.1"
+license = "MIT / Apache-2.0"
+enabled = false
+depends_on = ["kernel_core", "gpu_vulkan"]
+required_paths = ["wsc/desktop/cua_vision.py"]
+verify_cmd = "pytest -q tests/test_desktop_and_governance.py -k cua"
+upgrade_policy = "opt-in-overlay"
+kill_switch = "CUA_DRIVER_DISABLED=1"
+
+[modules.desktop_tailnet]
+slot = "tailnet_offload"
+upstream = "Tailscale CGNAT peers (jdcloud-win / netcore-n60pro / muse)"
+upstream_url = "https://tailscale.com/"
+version = "1.104.7"
+license = "BSD-3-Clause"
+enabled = false
+depends_on = ["kernel_core"]
+required_paths = ["wsc/kernel/tailnet.py"]
+verify_cmd = "pytest -q tests/test_desktop_and_governance.py -k tailnet"
+upgrade_policy = "opt-in-overlay"
+kill_switch = "WSC_DISABLE_MODULES=desktop_tailnet"
+
+[modules.governance]
+slot = "governance"
+upstream = "gauge-sh/tach 0.35.3 + SPDX License Firewall + honest bench"
+upstream_url = "https://github.com/gauge-sh/tach"
+version = "0.35.3"
+license = "MIT"
 enabled = true
+depends_on = ["kernel_core"]
+required_paths = ["wsc/governance/audit.py", "wsc/surfaces/bench.py"]
+verify_cmd = "pytest -q tests/test_desktop_and_governance.py -k audit"
+upgrade_policy = "minor-pin"
+kill_switch = "core_required"

@@ -42,7 +42,14 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         self._validator(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_sp = urllib.parse.urlsplit(req.full_url)
+            new_sp = urllib.parse.urlsplit(new_req.full_url)
+            if (old_sp.scheme.lower(), old_sp.netloc.lower()) != (new_sp.scheme.lower(), new_sp.netloc.lower()):
+                for hdr in ("Authorization", "Mcp-Session-Id", "Cookie", "X-API-Key"):
+                    new_req.remove_header(hdr)
+        return new_req
 
 
 def _iter_sse_payloads(resp) -> list[dict[str, Any]]:
@@ -167,7 +174,7 @@ class RemoteMCPBridge:
                 if "text/event-stream" in ctype:
                     responses = _iter_sse_payloads(resp)
                 else:
-                    body = resp.read().decode("utf-8", errors="replace").strip()
+                    body = resp.read(16 * 1024 * 1024).decode("utf-8", errors="replace").strip()
                     if not body:
                         return []
                     parsed = json.loads(body)
