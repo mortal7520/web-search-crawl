@@ -2,6 +2,20 @@
 
 All notable changes to WebSearchCrawl are documented in this file.
 
+## [4.0.0] - 2026-12-06
+
+### Changed
+- **Radical OSS-First Rewrite (`68,906 -> 5,043 LOC`, `-92.7%`)**: Archived legacy v3 at tag `v3-legacy-archive` (`a1588fd`) and replaced custom engine wrappers with a lean, detachable orchestration shell (`wsc/`, `modules.toml`, `tach.toml`, `provenance.json`).
+- **Official RFC 9111 Cache & RFC 9309 `robots.txt` (`wsc/cache.py`, `wsc/fetch.py`)**: Replaced hand-rolled SQLite HTTP cache with `hishel` 2.1 (`BSD-3-Clause`, Sans-IO `handle_request_with_rfc` + `SqliteStorage`, live `695 ms -> 1.5 ms` cache hit) and Scrapy `protego` 0.7 (`BSD-3-Clause`, `--respect-robots`), respecting `Cache-Control`, `Vary`, `ETag`/`304`, and `Content-Signal: ai-input=no`.
+- **Deep `Crawl4AI` 0.9.6 & `Scrapling` 0.5.2 Utilization (`wsc/crawl_site.py`, `wsc/fetch.py`)**:
+  - Added `wsc map` / `crawl_map` via `Crawl4AI` `AsyncUrlSeeder` (`sitemap+cc` + BM25 scoring, zero browser launch).
+  - Added `wsc batch` / `crawl_batch` via `Crawl4AI` `MemoryAdaptiveDispatcher` + streaming `arun_many` and `Scrapling` `AsyncStealthySession` tab pooling (`real_chrome=True`, `pierce_shadow=True`, `block_ads=True`).
+  - Added `wsc apis` / `crawl_discover_apis` via `Scrapling` `StealthySession(record_requests=True)` network capture.
+  - Enabled `BM25ContentFilter`, `FilterChain` (`DomainFilter`, `ContentTypeFilter`, `URLPatternFilter`), and `CacheMode` on site crawls.
+- **Native `LanceDB` 0.42.1 Hybrid Memory & Local RTX Vulkan GPU (`wsc/memory.py`, `wsc/gpu.py`)**: Replaced hand-written Python RRF with native Rust `query_type="hybrid"` + `RRFReranker`, Tantivy CJK `ngram(2,3)` FTS, `BTree` scalar indexes, and `table.optimize()` (`wsc memory optimize`), backed by local Vulkan `llama.cpp` running Apache-2.0 `Qwen3-Embedding-0.6B`, `Qwen3-Reranker-0.6B`, and loopback-only `Qwen3-VL-4B-Instruct` with automatic idle VRAM unload.
+- **Local Assets & Firecrawl Production Patterns (`wsc/fetch.py`, `wsc/extract.py`, `wsc/desktop.py`)**: Persistent Rust `wreq` client, Firecrawl two-pass HTML fallback, KaTeX LaTeX preservation, Edge Markdown + RFC 8288 alternate Link follow, `Ego-Lite` `page.snapshot` fallback, `CloakBrowser` Chromium 158 Pro & `Camoufox` opt-in anti-bot slots, isolated `IBM Docling` venv (`wsc doc --deep`), live `CuaDriver` UIA-first resolution (`0` GPU), and zero-token `wsc watch` (`new`/`same`/`changed` + diff).
+- **Governance & MCP (`wsc/audit.py`, `wsc/mcp_server.py`, `tach.toml`)**: Enforced module boundaries and external dependency declarations with official Rust `tach` (`tach check` + `tach check-external`), strict SPDX License Firewall (blocking GPL/AGPL/EPL/CC-BY-NC), and official `mcp` v2 `MCPServer` (`crawl-kit` 12 tools + `agent-reach` 7 tools) plus zero-copy `wsc/mcp_proxy.mjs`.
+
 ## [3.0.0] - 2026-12-02
 
 ### Added

@@ -1,47 +1,164 @@
-# WebSearchCrawl v4.0
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-light.svg">
+    <img alt="WebSearchCrawl v4.0" src="./docs/assets/hero-dark.svg" width="100%">
+  </picture>
+</p>
 
-[![CI](https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml/badge.svg)](https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6?style=flat)](./LICENSE)
+<p align="center">
+  <a href="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/mortal7520/web-search-crawl/releases/tag/v4.0.0"><img alt="Release v4.0.0" src="https://img.shields.io/badge/release-v4.0.0-0284c7?style=flat"></a>
+  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-059669?style=flat"></a>
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat">
+  <img alt="Go 1.22+" src="https://img.shields.io/badge/go-1.22%2B-00add8?style=flat">
+  <a href="./tach.toml"><img alt="tach enforced" src="https://img.shields.io/badge/boundaries-tach_enforced-18181b?style=flat"></a>
+</p>
 
-**English** | [简体中文](./README.zh-CN.md)
+<p align="center">
+  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-Ultra-thin, modular, detachable orchestration shell (`~5,000 LOC`, cut `-92.7%` from v3's `68,906 LOC`) deeply wiring top open-source web search, crawling, RFC 9111 caching, browser pooling, LanceDB hybrid memory, and local GPU projects behind one unified CLI and official `MCPServer`.
+---
 
-## Open-Source Engines Under the Hood
+**WebSearchCrawl v4.0** is a `5,043` LOC (`-92.7%` vs v3's `68,906` LOC) modular orchestration shell for AI agents. Instead of maintaining custom scrapers, caches, or vector stores, it wires maintained open-source engines behind one native Go CLI (`wsc`), one declarative module switchboard ([`modules.toml`](./modules.toml)), and two official MCP servers (`crawl-kit` with 12 tools and `agent-reach` with 7 tools).
 
-| Capability | Open-Source Engines & Deep Features | License |
-| :--- | :--- | :--- |
-| **HTTP / RFC 9111 / Distill** | `curl_cffi` (H2 pool), `wreq` (persistent Rust HTTP/2+3), `hishel` 2.1 (RFC 9111 SQLite HTTP cache), `protego` 0.7 (Scrapy RFC 9309 `robots.txt`), `selectolax` (KaTeX LaTeX preservation), `html-to-markdown` (Rust + Firecrawl two-pass fallback), `trafilatura`, `defuddle`, Edge Markdown + `Content-Signal` | MIT / Apache-2.0 / BSD-3 |
-| **Headless, Anti-Bot & Edge** | `Obscura` v0.2.8 (Rust), Cloudflare `cf browser-run` (`0 MB` local RAM), `Crawl4AI` 0.9.6 (`AsyncUrlSeeder` `/map`, `MemoryAdaptiveDispatcher` `arun_many`, `BM25ContentFilter`, `FilterChain`, `CacheMode`), `Scrapling` 0.5.2 (`AsyncStealthySession` tab pool, `StealthySession(record_requests=True)` Shadow API discovery, `pierce_shadow`, `adaptive=True`), `CloakBrowser` (Chromium 158 Pro), `Camoufox`, `Ego-Lite` (warm parallel TaskSpaces + `page.snapshot`), `PinchTab` | Apache-2.0 / BSD-3 / MIT |
-| **Hybrid Memory** | `LanceDB` 0.42.1 (native Rust `query_type="hybrid"` + `RRFReranker`, Tantivy CJK n-gram FTS, `BTree` scalar indexes, `optimize()` compaction) + RTX Vulkan `Qwen3-Embedding-0.6B` & `Qwen3-Reranker-0.6B` | Apache-2.0 |
-| **Federated Search** | `ddgs`, `mcporter` (`open-websearch` / `exa`), `openserp`, `opencli` (171 site adapters), `gh`/`twitter`/`xhs`/`bili`, Rust `rensa` MinHash dedup, `Qwen3-Reranker` / `FlashRank` | MIT / Apache-2.0 |
-| **Docs & Media** | `pdf_oxide` (Rust PDF), isolated `IBM Docling` venv (`--deep`), `markitdown`, `yt-dlp` | MIT / Unlicense |
-| **Local Desktop Vision** | Live `CuaDriver` UIA query first (`0` GPU) + local loopback RTX Vulkan `Qwen3-VL-4B-Instruct` (`0..1000` normalized click grounding, zero cloud upload) + Tailscale peer probe | MIT / Apache-2.0 |
-| **Watch / WARC / Governance** | Zero-token change monitor (`new`/`same`/`changed` + unified diff), `warcio` 1.8.2 (ISO 28500), `mcp` 2.3.0 `MCPServer`, `wsc/mcp_proxy.mjs`, official Rust `tach` (`check` + `check-external`), SPDX License Firewall | Apache-2.0 / MIT |
+Legacy v3 remains untouched at git tag [`v3-legacy-archive`](https://github.com/mortal7520/web-search-crawl/releases/tag/v3-legacy-archive).
 
-## Quick Usage
+## Architecture
 
-```powershell
-# Unified Go thin CLI (or `python -m wsc.cli`)
-wsc fetch https://example.org --engine auto          # auto|http|wreq|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox
-wsc map docs.lancedb.com --source sitemap --max-urls 50   # Crawl4AI AsyncUrlSeeder (/map, 0 browser)
-wsc batch https://a.org https://b.org --engine crawl4ai   # Crawl4AI MemoryAdaptiveDispatcher or Scrapling AsyncStealthySession pool
-wsc apis https://app.example.org                     # Scrapling StealthySession(record_requests=True) Shadow API discovery
-wsc site https://docs.example.org --depth 2 --ingest # Crawl4AI FilterChain + BM25ContentFilter -> LanceDB
-wsc search "LanceDB Rust hybrid search"              # ddgs + mcporter + openserp + rensa + RTX Qwen3 rerank
-wsc doc report.pdf --deep                            # Rust pdf_oxide / isolated IBM Docling (--deep) / markitdown / yt-dlp
-wsc memory search "容器内存溢出退出码137"               # LanceDB native hybrid RRFReranker + RTX Qwen3 cross-lingual retrieval
-wsc memory optimize                                  # LanceDB native table.optimize() compaction
-wsc watch add https://docs.example.org --label Docs  # Zero-token SHA-256 + diff change monitor
-wsc vision screen.png "Save" --app Notepad           # Live CuaDriver UIA first (0 GPU), else local RTX Qwen3-VL-4B
-wsc modules                                          # Inspect ACTIVE / DETACHED slots (modules.toml + local/overlay.toml)
-wsc audit                                            # Official Rust `tach check` + `tach check-external` + SPDX gate
+```mermaid
+flowchart TD
+    Clients["AI Agents (Claude Code, Codex, Antigravity, Cursor) / CLI"] --> Entry["Go Thin CLI (wsc) + Official MCPServer (12 + 7 Tools) + mcp_proxy.mjs"]
+    Entry --> Guard["wsc.net_guard (SSRF, DNS Pin, Header Strip) + wsc.cache (hishel RFC 9111 + protego RFC 9309)"]
+    Guard --> Fast["HTTP & Distill: curl_cffi H2, Rust wreq, selectolax (KaTeX), html-to-markdown, trafilatura"]
+    Guard --> Crawl["Crawl, Map & Stealth: Crawl4AI (AsyncUrlSeeder, MemoryAdaptiveDispatcher), Scrapling (AsyncStealthySession, Network Recorder), Obscura, cf browser-run, CloakBrowser, Ego-Lite"]
+    Guard --> Search["Federated Search: ddgs, mcporter, openserp, opencli, Rust rensa dedup, FlashRank / Qwen3-Reranker"]
+    Fast --> Store["Storage & Local GPU: LanceDB Native Hybrid (RRFReranker + CJK FTS + BTree) + Vulkan llama.cpp (Qwen3 Embed / Rerank / VL) + warcio"]
+    Crawl --> Store
+    Search --> Store
+    Entry --> Gov["Governance: Official Rust tach (check + check-external) + SPDX License Firewall"]
 ```
 
-## Architecture Governance & Verification
+## Measured Benchmarks
+
+All figures below were measured on Windows 11 (NVIDIA RTX 5070 Ti Laptop GPU 12 GB via Vulkan, Python 3.12, `wsc` v4.0.0):
+
+| Workload | Engine / Path | Measured Result |
+| :--- | :--- | :--- |
+| RFC 9111 HTTP cache hit | `curl_cffi` H2 -> `hishel` 2.1 SQLite | `695.0 ms` cold -> **`1.5 ms`** cache hit (`463x`) |
+| Rust HTTP/2+3 & Native Stealth | `wreq` 0.13 / `Obscura` v0.2.8 | `679 ms` (`wreq`) / `1,312 ms` (`obscura`) |
+| Zero-RAM Edge Markdown | Cloudflare `cf browser-run` | `3,662 ms`, **`0 MB`** local RAM |
+| Zero-browser site URL mapping | `Crawl4AI` `AsyncUrlSeeder` (`sitemap`) | `8` URLs from `docs.lancedb.com` in `6.2 s` |
+| RAM-bounded batch crawl | `Crawl4AI` `MemoryAdaptiveDispatcher` | 2 sites streaming `[200, 200]` in `3.36 s` |
+| Pooled stealth browser tabs | `Scrapling` `AsyncStealthySession(max_pages=2)` | 2 sites `[200, 200]` in `4.99 s`, 1 shared browser |
+| Shadow API network discovery | `Scrapling` `StealthySession(record_requests=True)` | Captured `application/json` endpoint in `2.79 s` |
+| Cross-lingual hybrid retrieval | `LanceDB` 0.42.1 + RTX `Qwen3-Embedding` / `Reranker` | Chinese query -> English K8s doc `#1` (`score=0.829833`) |
+| Local loopback desktop vision | `CuaDriver` UIA first -> RTX `Qwen3-VL-4B` (`0..1000`) | UIA `4` live windows (`0` GPU); VLM bullseye `conf=0.98` |
+| Idle GPU memory cleanup | `llama-server.exe --sleep-idle-seconds 120` | `8,347 MiB` active -> **`997 MiB`** idle (`7.35 GB` freed) |
+
+## Open-Source Engines
+
+Every capability slot delegates to maintained upstream projects. See [`UPSTREAM-REUSE.md`](./UPSTREAM-REUSE.md) and [`provenance.json`](./provenance.json) for pinned versions and SPDX metadata.
+
+| Slot | Upstream Projects & Features Used | License |
+| :--- | :--- | :--- |
+| **HTTP, Cache & Robots** | [`curl_cffi`](https://github.com/lexiforest/curl_cffi) (H2 pool), [`wreq`](https://github.com/0x676e67/wreq-python) (persistent Rust client), [`hishel`](https://github.com/karpetrosyan/hishel) 2.1 (RFC 9111 SQLite cache), [`protego`](https://github.com/scrapy/protego) 0.7 (RFC 9309 `robots.txt`) | MIT / Apache-2.0 / BSD-3 |
+| **HTML Distill & Edge** | [`selectolax`](https://github.com/rushter/selectolax) (KaTeX LaTeX preservation), [`html-to-markdown`](https://github.com/Goldziher/html-to-markdown) (Rust + two-pass fallback), [`trafilatura`](https://github.com/adbar/trafilatura), [`defuddle`](https://github.com/kepano/defuddle), Edge Markdown & `Content-Signal` | MIT / Apache-2.0 |
+| **Crawl, Map & Stealth** | [`Crawl4AI`](https://github.com/unclecode/crawl4ai) 0.9.6 (`AsyncUrlSeeder`, `MemoryAdaptiveDispatcher`, `BM25ContentFilter`, `FilterChain`, `CacheMode`), [`Scrapling`](https://github.com/D4Vinci/Scrapling) 0.5.2 (`AsyncStealthySession`, `record_requests`, `pierce_shadow`, `adaptive`), [`Obscura`](https://github.com/h4ckf0r0day/obscura) v0.2.8, Cloudflare `cf browser-run`, [`CloakBrowser`](https://github.com/CloakHQ/CloakBrowser), [`Camoufox`](https://github.com/daijro/camoufox), `Ego-Lite`, [`PinchTab`](https://github.com/pinchtab/pinchtab) | Apache-2.0 / BSD-3 / MIT |
+| **Hybrid Memory** | [`LanceDB`](https://github.com/lancedb/lancedb) 0.42.1 (native Rust `query_type="hybrid"`, `RRFReranker`, Tantivy CJK n-gram FTS, `BTree` scalar indexes, `optimize()`) | Apache-2.0 |
+| **Local Vulkan GPU** | [`llama.cpp`](https://github.com/ggml-org/llama.cpp) Vulkan sidecar running `Qwen3-Embedding-0.6B`, `Qwen3-Reranker-0.6B`, and loopback-only `Qwen3-VL-4B-Instruct` | MIT / Apache-2.0 |
+| **Federated Search** | [`ddgs`](https://github.com/deedy5/ddgs), [`mcporter`](https://github.com/openclaw/mcporter) (`open-websearch` / `exa`), [`openserp`](https://github.com/karust/openserp), [`opencli`](https://github.com/jackwener/opencli), [`rensa`](https://github.com/beowolx/rensa) (Rust MinHash LSH), [`FlashRank`](https://github.com/PrithivirajDamodaran/FlashRank) | MIT / Apache-2.0 |
+| **Docs & Media** | [`pdf_oxide`](https://github.com/yfedoseev/pdf_oxide) (Rust PDF), isolated [`IBM Docling`](https://github.com/docling-project/docling) venv (`--deep`), [`markitdown`](https://github.com/microsoft/markitdown), [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) | MIT / Unlicense |
+| **Archival, MCP & Audit** | [`warcio`](https://github.com/webrecorder/warcio) 1.8.2 (ISO 28500), [`mcp`](https://github.com/modelcontextprotocol/python-sdk) 2.3.0 `MCPServer`, [`tach`](https://github.com/gauge-sh/tach) 0.35.3 (`check` + `check-external`), SPDX License Firewall | Apache-2.0 / MIT |
+
+## Installation
+
+```powershell
+git clone https://github.com/mortal7520/web-search-crawl.git
+cd web-search-crawl
+
+# Core OSS stack + dev tools (pytest, tach)
+pip install -e ".[dev]"
+pip install -e ./search/agent-reach
+
+# Optional anti-bot browser drivers (CloakBrowser, Camoufox)
+pip install -e ".[antibot]"
+
+# Optional native Go thin CLI
+cd daemon/cli-go && go build -o wsc.exe .
+```
+
+Set `WSC_APP_ROOT` to relocate caches, LanceDB tables, `hishel` SQLite storage, models, and `local/overlay.toml` outside the repository.
+
+## CLI Quickstart
+
+```powershell
+# Single-page fetch with automatic fallback and RFC 9111 caching
+wsc fetch https://example.org --engine auto
+wsc fetch https://example.org --engine obscura --respect-robots --warc capture.warc.gz
+
+# Site URL discovery (0 browser) and RAM-bounded batch crawling
+wsc map docs.lancedb.com --source sitemap --max-urls 50
+wsc batch https://example.org https://example.com --engine crawl4ai --concurrency 4
+wsc batch https://example.org https://example.com --engine scrapling --concurrency 2
+
+# Shadow XHR/JSON API discovery and deep crawling
+wsc apis https://app.example.org
+wsc site https://docs.example.org --depth 2 --query "hybrid search" --ingest
+
+# Federated search, document conversion, memory, change watch, and vision
+wsc search "LanceDB Rust hybrid search" --limit 5
+wsc doc report.pdf --deep
+wsc memory search "容器内存溢出退出码137"
+wsc memory optimize
+wsc watch add https://docs.example.org --label Docs
+wsc watch check
+wsc vision screen.png "Save" --app Notepad
+
+# Module switchboard, diagnostics, and architecture/license gates
+wsc modules
+wsc doctor
+wsc audit
+```
+
+## MCP Integration
+
+WebSearchCrawl ships two official `mcp` v2 servers plus a zero-copy subsetting proxy ([`wsc/mcp_proxy.mjs`](./wsc/mcp_proxy.mjs)):
+
+| Server | Entrypoint | Exposed Tools |
+| :--- | :--- | :--- |
+| **`crawl-kit`** | `python -m crawl.mcp_server` | `crawl_fetch`, `crawl_site`, `crawl_map`, `crawl_batch`, `crawl_discover_apis`, `crawl_search`, `crawl_doc`, `crawl_memory_search`, `crawl_memory_ingest`, `crawl_watch`, `crawl_vision_locate`, `crawl_doctor` |
+| **`agent-reach`** | `python -m agent_reach.integrations.mcp_server` | `search`, `federated_search`, `read_url`, `research`, `list_platforms`, `route_url`, `get_status` |
+
+To expose only the 6 core tools (`crawl_fetch`, `crawl_site`, `crawl_search`, `crawl_doc`, `crawl_memory_search`, `crawl_doctor`) and reap idle children automatically:
+
+```powershell
+node wsc/mcp_proxy.mjs --profile core --idle-ms 180000 -- python -m crawl.mcp_server
+```
+
+## Modular Detachment & Governance
+
+Every module slot is declared in [`modules.toml`](./modules.toml). Machine-local opt-ins (`browser_cf`, `browser_ego`, `desktop_cua`) live in `WSC_APP_ROOT/local/overlay.toml` so git diffs stay clean. Disable any slot at runtime without breaking health checks or tests:
+
+```powershell
+$env:WSC_DISABLE_MODULES = "browser_obscura,browser_cf,gpu_vulkan"
+wsc modules
+```
+
+Run the full verification gate locally:
 
 ```powershell
 tach check
 tach check-external
 pytest -v
 ```
+
+## Security & Compliance
+
+- **SSRF and DNS Rebinding Defense**: `wsc.net_guard` blocks private, loopback, link-local, CGNAT, and cloud metadata IPs, pins resolved IPs per hop (`CurlOpt.RESOLVE`), strips sensitive headers across origins, and attaches `page.route` subresource guards to browser engines.
+- **No CAPTCHA Bypass**: This project does not solve or bypass CAPTCHAs, paywalls, or access controls. `Content-Signal: ai-input=no` and `X-Robots-Tag: noai/noindex` force RFC 9111 `no-store`.
+- **Loopback-Only Vision**: Local VLM click grounding (`Qwen3-VL-4B-Instruct`) rejects non-loopback endpoints so desktop screenshots never leave the host.
+- **SPDX License Firewall**: `wsc audit` enforces permissive licenses across core runtime packages (`0` GPL/AGPL/EPL/CC-BY-NC).
+
+See [`SECURITY.md`](./SECURITY.md), [`CONTRIBUTING.md`](./CONTRIBUTING.md), [`CHANGELOG.md`](./CHANGELOG.md), and [`UPSTREAM-REUSE.md`](./UPSTREAM-REUSE.md).
