@@ -81,6 +81,8 @@ def load_modules(
     ckey = (str(root), str(spec_path), _mtime_sig(spec_path), str(ov_path), _mtime_sig(ov_path), env_sig)
     with _MOD_CACHE_LOCK:
         if _MOD_CACHE is not None and _MOD_CACHE[0] == ckey:
+            global _LAST_SPEC_ERROR
+            _LAST_SPEC_ERROR = ""
             return {k: dict(v) for k, v in _MOD_CACHE[1].items()}
 
     data = load_spec_raw(spec_path)
@@ -157,8 +159,9 @@ def load_modules(
                         cfg["has_missing_dep"] = has_missing
                         changed = True
 
-    with _MOD_CACHE_LOCK:
-        _MOD_CACHE = (ckey, {k: dict(v) for k, v in out.items()})
+    if not _LAST_SPEC_ERROR:
+        with _MOD_CACHE_LOCK:
+            _MOD_CACHE = (ckey, {k: dict(v) for k, v in out.items()})
     return out
 
 

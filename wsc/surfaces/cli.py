@@ -26,6 +26,7 @@ def _add_fetch_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-cache", action="store_true")
     p.add_argument("--respect-robots", action="store_true", help="Check RFC 9309 robots.txt via Scrapy protego")
     p.add_argument("--gpu-clean", action="store_true", help="Use local RTX Vulkan GPU for noisy HTML cleaning fallback")
+    p.add_argument("--shadow", action="store_true", help="Try cached $0 pure-HTTP Shadow API replay before HTML/browser")
     p.add_argument("--warc", default=None, help="Optional ISO 28500 .warc.gz output path")
     p.add_argument("--format", "-f", default="markdown", choices=("markdown", "md", "json", "html", "text"))
     p.add_argument("--json", action="store_true")
@@ -36,15 +37,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=json.dumps({"version": __version__, "cli": "wsc-py"}))
     sub = p.add_subparsers(dest="cmd")
 
-    _add_fetch_args(sub.add_parser("fetch", help="Fetch URL via auto|http|wreq|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox"))
+    _add_fetch_args(sub.add_parser("fetch", help="Fetch URL via auto|http|wreq|shadow|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox"))
     _add_fetch_args(sub.add_parser("read", help="Alias for `fetch` (WriteHub & agent-reach compatibility)"))
 
-    pmap = sub.add_parser("map", help="Discover site URLs via Crawl4AI AsyncUrlSeeder (sitemap+cc + BM25, 0 browser)")
+    pmap = sub.add_parser("map", help="Discover site URLs via Crawl4AI AsyncUrlSeeder + /llms.txt (0 browser)")
     pmap.add_argument("domain")
-    pmap.add_argument("--source", default="sitemap+cc", choices=("sitemap", "cc", "sitemap+cc"))
+    pmap.add_argument("--source", default="sitemap+cc", choices=("sitemap", "cc", "sitemap+cc", "llms", "sitemap+cc+llms"))
     pmap.add_argument("--pattern", default="*")
     pmap.add_argument("--query", default="")
     pmap.add_argument("--max-urls", type=int, default=100)
+
+    pllms = sub.add_parser("llms", help="Discover /llms.txt, /llms-full.txt, and same-origin doc shards over pure HTTP")
+    pllms.add_argument("domain")
+    pllms.add_argument("--max-shards", type=int, default=8)
 
     pbat = sub.add_parser("batch", help="Parallel RAM-bounded batch crawl via Crawl4AI MemoryAdaptiveDispatcher or Scrapling AsyncStealthySession")
     pbat.add_argument("urls", nargs="+")
@@ -81,9 +86,11 @@ def _build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--deep", action="store_true", help="Use isolated IBM Docling venv")
     pd.add_argument("--ocr", action="store_true", help="Force local RTX GPU OCR (LightOnOCR-3 / Qwen3-VL)")
 
-    pe = sub.add_parser("extract", help="Extract CSS fields via Scrapling (adaptive SQLite pinned in STATE_DIR)")
+    pe = sub.add_parser("extract", help="Extract CSS fields (flat or row-scoped) and/or HTML tables via Scrapling & Lexbor")
     pe.add_argument("url")
-    pe.add_argument("--css", required=True, help='JSON dict of {"field": "selector"}')
+    pe.add_argument("--css", default="", help='JSON dict of {"field": "selector"}')
+    pe.add_argument("--base-selector", default="", help="Optional repeating row container CSS selector for aligned records")
+    pe.add_argument("--tables", action="store_true", help="Extract structured HTML tables and GFM Markdown")
     pe.add_argument("--adaptive", action="store_true")
 
     pm = sub.add_parser("memory", help="LanceDB native hybrid + BTree + RTX 5070 Ti Qwen3 memory")
@@ -121,14 +128,26 @@ def _build_parser() -> argparse.ArgumentParser:
     pwt.add_argument("url", nargs="?")
     pwt.add_argument("--label", default="")
 
-    pw = sub.add_parser("warc", help="ISO 28500 WARC replay via official warcio")
+    pw = sub.add_parser("warc", help="ISO 28500 WARC replay and offline golden-contract verification via official warcio")
     pw.add_argument("path")
     pw.add_argument("--url", default=None)
+    pw.add_argument("--contract", action="store_true", help="Run offline golden-fixture contract verification")
+    pw.add_argument("--expect-status", type=int, default=200)
+    pw.add_argument("--require", action="append", default=[], help="Required substring in response body (repeatable)")
+    pw.add_argument("--forbid", action="append", default=[], help="Forbidden substring in response body (repeatable)")
+    pw.add_argument("--min-chars", type=int, default=1)
+
+    pdmn = sub.add_parser("daemon", help="Manage warm loopback daemon for sub-50ms hot Go CLI execution (120s idle auto-exit)")
+    pdmn.add_argument("action", choices=("start", "stop", "status", "serve"))
+    pdmn.add_argument("--idle-sec", type=float, default=120.0)
+    pdmn.add_argument("--port", type=int, default=0)
+    pdmn.add_argument("--state-file", default="")
 
     sub.add_parser("platforms", help="List all 59 declarative platforms and aliases")
     sub.add_parser("modules", help="List declarative OSS modules, UsedBy blast radius, and 4-state contracts")
     sub.add_parser("doctor", help="Inspect installed OSS binaries, Vulkan RTX GPU, models, CuaDriver, Tailnet")
-    sub.add_parser("audit", help="Run official Rust `tach check` + SPDX License Firewall + contract/tombstone gate")
+    sub.add_parser("audit", help="Run official Rust `tach check` + SPDX License Firewall + provenance.json + contract/tombstone gate")
+    sub.add_parser("canary", help="Run live 3-bucket canary drift triage (NETWORK_OR_WAF | SELECTOR_DOM | SCHEMA_CONTRACT)")
     sub.add_parser("bench", help="Run honest reproducible local micro-benchmarks with SHA-256 receipt")
     return p
 
@@ -191,6 +210,7 @@ def main(argv: list[str] | None = None) -> int:
             respect_robots=args.respect_robots,
             record_warc=Path(args.warc) if args.warc else None,
             use_gpu_clean=args.gpu_clean,
+            use_shadow_api=args.shadow,
         )
         fmt = "json" if args.json else args.format
         if fmt == "json":
@@ -208,6 +228,13 @@ def main(argv: list[str] | None = None) -> int:
         _dump(res)
         return 0 if res.get("ok") else 1
 
+    if args.cmd == "llms":
+        from wsc.fetch.http import discover_llms_txt
+
+        res = discover_llms_txt(args.domain, max_shards=args.max_shards)
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
     if args.cmd == "batch":
         if args.engine == "scrapling":
             from wsc.fetch.browsers_stealth import fetch_batch_stealth
@@ -221,9 +248,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "apis":
-        from wsc.fetch.shadow_api import discover_shadow_apis, replay_shadow_api
+        from wsc.fetch.shadow_api import compile_har_routes, discover_shadow_apis, replay_shadow_api
 
-        res = replay_shadow_api(args.url) if args.replay else discover_shadow_apis(args.url)
+        if not args.replay and safe_is_file(args.url) and str(args.url).lower().endswith(".har"):
+            routes = compile_har_routes(args.url, save=True)
+            res = {"ok": True, "engine": "shadow_api:har_compiler", "har_file": str(args.url), "count": len(routes), "apis": routes}
+        else:
+            res = replay_shadow_api(args.url) if args.replay else discover_shadow_apis(args.url)
         _dump(res)
         return 0 if res.get("ok") else 1
 
@@ -266,14 +297,36 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "extract":
-        from wsc.fetch.distill import extract_css
+        from wsc.fetch.distill import extract_css, extract_tables
         from wsc.fetch.router import fetch
 
+        if not args.css and not args.tables:
+            _dump({"ok": False, "error": "provide --css JSON and/or --tables"})
+            return 2
         page = fetch(args.url)
         if not page.ok():
             _dump({"ok": False, "error": page.error})
             return 1
-        _dump({"ok": True, "url": page.url, "fields": extract_css(page.html, selectors=json.loads(args.css), url=page.url, adaptive=args.adaptive)})
+        out: dict[str, Any] = {"ok": True, "url": page.url}
+        if args.css:
+            try:
+                sel_obj = json.loads(args.css)
+            except ValueError as exc:
+                _dump({"ok": False, "error": f"invalid --css JSON: {exc}"})
+                return 2
+            if not isinstance(sel_obj, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in sel_obj.items()):
+                _dump({"ok": False, "error": '--css must be a JSON object mapping {"field": "selector"}'})
+                return 2
+            out["fields"] = extract_css(
+                page.html,
+                selectors=sel_obj,
+                url=page.url,
+                adaptive=args.adaptive,
+                base_selector=args.base_selector,
+            )
+        if args.tables:
+            out["tables"] = extract_tables(page.html)
+        _dump(out)
         return 0
 
     if args.cmd == "memory":
@@ -360,6 +413,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "warc":
+        if args.contract:
+            from wsc.governance.contracts import run_warc_contract
+
+            res = run_warc_contract(
+                args.path,
+                target_url=args.url,
+                expected_status=args.expect_status,
+                require_substrings=args.require,
+                forbid_substrings=args.forbid,
+                min_chars=args.min_chars,
+            )
+            _dump(res)
+            return 0 if res.get("ok") else 1
         from wsc.kernel.archive import replay_url
 
         if not safe_is_file(args.path):
@@ -368,6 +434,21 @@ def main(argv: list[str] | None = None) -> int:
         recs = replay_url(args.path, target_url=args.url)
         _dump({"ok": True, "records": recs})
         return 0
+
+    if args.cmd == "daemon":
+        from wsc.surfaces.daemon import daemon_status, serve_daemon, start_daemon_bg, stop_daemon
+
+        sfile = Path(args.state_file) if args.state_file else None
+        if args.action == "serve":
+            return serve_daemon(port=args.port, idle_sec=args.idle_sec, state_file=sfile)
+        if args.action == "start":
+            res = start_daemon_bg(idle_sec=args.idle_sec, port=args.port, state_file=sfile)
+        elif args.action == "stop":
+            res = stop_daemon(state_file=sfile)
+        else:
+            res = daemon_status(state_file=sfile)
+        _dump(res)
+        return 0 if res.get("ok") else 1
 
     if args.cmd == "platforms":
         from wsc.search.catalog import list_all_platforms
@@ -407,6 +488,13 @@ def main(argv: list[str] | None = None) -> int:
         from wsc.governance.audit import run_full_audit
 
         res = run_full_audit()
+        _dump(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "canary":
+        from wsc.surfaces.canary import run_canary
+
+        res = run_canary()
         _dump(res)
         return 0 if res.get("ok") else 1
 

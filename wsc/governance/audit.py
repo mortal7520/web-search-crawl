@@ -113,22 +113,100 @@ def run_license_audit() -> dict[str, Any]:
     }
 
 
+def run_provenance_audit(repo: Path | None = None) -> dict[str, Any]:
+    """Validate `provenance.json` schema, pinned engine upstreams, and strict `spdx_allowlist` compliance."""
+    root = repo or SRC_ROOT
+    p = root / "provenance.json"
+    if not p.is_file():
+        return {"ok": False, "error": "provenance.json missing", "engines": 0, "violations": []}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"invalid provenance.json: {exc}", "engines": 0, "violations": []}
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "provenance.json root must be object", "engines": 0, "violations": []}
+
+    violations: list[dict[str, str]] = []
+    allowlist_raw = data.get("spdx_allowlist")
+    allowed_set: set[str] = set()
+    if not isinstance(allowlist_raw, list) or not allowlist_raw:
+        violations.append({"scope": "spdx_allowlist", "issue": "missing or empty spdx_allowlist"})
+    else:
+        for lic in allowlist_raw:
+            tok = str(lic or "").strip()
+            if not tok:
+                violations.append({"scope": "spdx_allowlist", "issue": "empty license entry in spdx_allowlist"})
+            elif not is_license_compliant(tok):
+                violations.append({"scope": "spdx_allowlist", "issue": f"forbidden license in allowlist: {tok}"})
+            else:
+                allowed_set.add(tok.lower())
+
+    engines = data.get("oss_engines")
+    if not isinstance(engines, list) or not engines:
+        violations.append({"scope": "oss_engines", "issue": "missing or empty oss_engines"})
+        engines = []
+    for entry in engines:
+        if not isinstance(entry, dict):
+            violations.append({"scope": "oss_engines", "issue": "non-object entry"})
+            continue
+        mod = str(entry.get("module") or "").strip()
+        spdx = str(entry.get("spdx") or "").strip()
+        upstream = entry.get("upstream")
+        if not mod or not spdx:
+            violations.append({"scope": mod or "unknown", "issue": "missing module or spdx"})
+            continue
+        if not isinstance(upstream, list) or not any(str(u).strip() for u in upstream):
+            violations.append({"scope": mod, "issue": "missing or empty upstream list"})
+        if not is_license_compliant(spdx):
+            violations.append({"scope": mod, "issue": f"forbidden SPDX expression: {spdx}"})
+        elif allowed_set:
+            tokens = [t.strip("() ").lower() for t in re.split(r"\s+(?:AND|OR|\|)\s+", spdx, flags=re.I) if t.strip("() ")]
+            disallowed = [t for t in tokens if t not in allowed_set]
+            if disallowed:
+                violations.append({"scope": mod, "issue": f"SPDX tokens outside spdx_allowlist: {disallowed}"})
+
+    schema = str(data.get("schema_version") or "")
+    if not schema.startswith("4."):
+        violations.append({"scope": "schema_version", "issue": f"unexpected schema_version: {schema!r}"})
+
+    return {
+        "ok": len(violations) == 0,
+        "schema_version": schema,
+        "engines": len(engines),
+        "violations": violations,
+    }
+
+
+def _file_sha16(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()[:16] if p.is_file() else ""
+
+
 def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> dict[str, Any]:
-    """Run official `tach check` + `tach check-external` + SPDX firewall + module contracts + tombstones + out-of-tree receipt."""
+    """Run official `tach check` + `tach check-external` + SPDX firewall + provenance.json + module contracts + tombstones + out-of-tree receipt."""
     root = repo or SRC_ROOT
     tach_res = run_tach_check(root)
     lic_res = run_license_audit()
+    prov_res = run_provenance_audit(root)
     mods = load_modules(repo_root=root)
     spec_err = last_spec_error()
     resurrected = check_tombstones(repo_root=root)
     missing_contracts = {k: v["missing_paths"] for k, v in mods.items() if v.get("state") == "MISSING_CONTRACT"}
-    spec_path = root / "modules.toml"
-    spec_sha = hashlib.sha256(spec_path.read_bytes()).hexdigest()[:16] if spec_path.is_file() else ""
+    spec_sha = _file_sha16(root / "modules.toml")
+    prov_sha = _file_sha16(root / "provenance.json")
+    tach_sha = _file_sha16(root / "tach.toml")
     report = {
-        "ok": bool(tach_res.get("ok")) and bool(lic_res.get("ok")) and not spec_err and not resurrected and not missing_contracts,
+        "ok": bool(tach_res.get("ok"))
+        and bool(lic_res.get("ok"))
+        and bool(prov_res.get("ok"))
+        and not spec_err
+        and not resurrected
+        and not missing_contracts,
         "schema_version": "4.2",
         "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "repo_root": str(root.resolve()),
         "modules_spec_sha256": spec_sha,
+        "provenance_sha256": prov_sha,
+        "tach_sha256": tach_sha,
         "spec_error": spec_err,
         "active_modules": sorted(k for k, v in mods.items() if v["state"] == "ACTIVE"),
         "degraded_modules": sorted(k for k, v in mods.items() if v["state"] == "DEGRADED"),
@@ -137,6 +215,7 @@ def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> d
         "resurrected_tombstones": resurrected,
         "tach": tach_res,
         "licenses": lic_res,
+        "provenance": prov_res,
     }
     if write_receipt:
         try:
@@ -149,15 +228,19 @@ def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> d
 
 
 def load_or_run_audit(*, max_age_sec: float = 300.0, repo: Path | None = None) -> dict[str, Any]:
-    """Return a fresh out-of-tree `audit_receipt.json` cache when `modules.toml` is unchanged (avoids spawning `tach` on every MCP status call)."""
+    """Return a fresh out-of-tree `audit_receipt.json` cache when `modules.toml`, `provenance.json`, `tach.toml`, and `repo` are unchanged."""
     root = repo or SRC_ROOT
     receipt_path = STATUS_DIR / "audit_receipt.json"
-    spec_path = root / "modules.toml"
     try:
         if receipt_path.is_file() and (time.time() - receipt_path.stat().st_mtime) <= max_age_sec:
             cached = json.loads(receipt_path.read_text(encoding="utf-8"))
-            spec_sha = hashlib.sha256(spec_path.read_bytes()).hexdigest()[:16] if spec_path.is_file() else ""
-            if isinstance(cached, dict) and cached.get("modules_spec_sha256") == spec_sha:
+            if (
+                isinstance(cached, dict)
+                and cached.get("repo_root") == str(root.resolve())
+                and cached.get("modules_spec_sha256") == _file_sha16(root / "modules.toml")
+                and cached.get("provenance_sha256") == _file_sha16(root / "provenance.json")
+                and cached.get("tach_sha256") == _file_sha16(root / "tach.toml")
+            ):
                 cached["cached_receipt"] = True
                 return cached
     except (OSError, ValueError):

@@ -25,6 +25,10 @@ _STRIP_ARCHIVE_HEADERS = frozenset({
     "proxy-authorization",
     "x-api-key",
     "x-auth-token",
+    "content-encoding",
+    "transfer-encoding",
+    "content-length",
+    "x-wsc-final-url",
 })
 _MAX_REPLAY_BYTES = 16 * 1024 * 1024
 

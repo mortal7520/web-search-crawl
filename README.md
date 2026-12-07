@@ -73,6 +73,8 @@ All figures below were measured on Windows 11 (NVIDIA RTX 5070 Ti Laptop GPU 12 
 | Cross-lingual hybrid retrieval | `LanceDB` 0.42.1 + RTX `Qwen3-Embedding` / `Reranker` | Chinese query -> English K8s doc `#1` (`score=0.829833`) |
 | Local loopback desktop vision | `CuaDriver` UIA first -> RTX `Qwen3-VL-4B` (`0..1000`) | UIA `4` live windows (`0` GPU); VLM bullseye `conf=0.98` |
 | Idle GPU memory cleanup | `llama-server.exe --sleep-idle-seconds 120` | `8,347 MiB` active -> **`997 MiB`** idle (`7.35 GB` freed) |
+| Warm loopback daemon + Go CLI | `wsc daemon start` -> `wsc.exe` (`127.0.0.1`) | `wsc modules` `169.3 ms` cold -> **`24.6 ms`** warm (`6.9x`) |
+| Protocol-first `/llms.txt` & tables | `wsc llms` / `wsc extract --tables` | `366` doc links (`modelcontextprotocol.io`) / IANA tables in `382 ms` |
 
 ## Open-Source Engines
 
@@ -115,17 +117,21 @@ Set `WSC_APP_ROOT` to relocate caches, LanceDB tables, `hishel` SQLite storage, 
 wsc fetch https://example.org --engine auto
 wsc fetch https://example.org --engine obscura --respect-robots --warc capture.warc.gz
 
-# Site URL discovery (0 browser) and RAM-bounded batch crawling
-wsc map docs.lancedb.com --source sitemap --max-urls 50
+# Site URL discovery (0 browser), /llms.txt, tables, and RAM-bounded batch crawling
+wsc llms modelcontextprotocol.io --max-shards 4
+wsc map modelcontextprotocol.io --source llms --max-urls 50
+wsc extract https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml --tables
 wsc batch https://example.org https://example.com --engine crawl4ai --concurrency 4
 wsc batch https://example.org https://example.com --engine scrapling --concurrency 2
 
-# Shadow XHR/JSON API discovery and deep crawling
+# Shadow XHR/JSON API discovery, HAR compilation, $0 replay, and deep crawling
 wsc apis https://app.example.org
+wsc fetch https://api.example.org/v1/items --engine shadow
 wsc site https://docs.example.org --depth 2 --query "hybrid search" --ingest
 
-# Federated search, document conversion, memory, change watch, and vision
+# Federated search (59 platforms + first-party GitHub/arXiv), docs, memory, watch, vision
 wsc search "LanceDB Rust hybrid search" --limit 5
+wsc search arxiv "attention is all you need" --limit 3
 wsc doc report.pdf --deep
 wsc memory search "容器内存溢出退出码137"
 wsc memory optimize
@@ -133,7 +139,10 @@ wsc watch add https://docs.example.org --label Docs
 wsc watch check
 wsc vision screen.png "Save" --app Notepad
 
-# Module switchboard, diagnostics, and architecture/license gates
+# Warm loopback daemon, WARC offline contracts, canary triage, and governance gates
+wsc daemon start
+wsc warc capture.warc.gz --contract --expect-status 200 --require "Example Domain"
+wsc canary
 wsc modules
 wsc doctor
 wsc audit

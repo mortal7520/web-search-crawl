@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import dataclasses
 import queue
+import re
 import threading
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from wsc.fetch.distill import distill_response, find_alternate_markdown_url, parse_content_signals
+from wsc.fetch.distill import distill_response, find_alternate_markdown_url, parse_content_signals, parse_rsc_flight
 from wsc.kernel.archive import write_response
 from wsc.kernel.cache import cached_http_get
 from wsc.kernel.config import run_async
@@ -23,13 +25,30 @@ _MAX_BYTES = 8 * 1024 * 1024
 _IMPERSONATE_PROFILES = ("chrome", "chrome136", "chrome131", "safari")
 
 
-class _SessionPool:
-    """HTTP/2 `curl_cffi` session pool with automatic retirement on 403/429/503 and TLS profile rotation."""
+@dataclasses.dataclass
+class _SessionUnit:
+    sess: Any
+    profile: str
+    uses: int = 0
+    max_uses: int = 50
+    created_at: float = dataclasses.field(default_factory=time.monotonic)
+    max_age_sec: float = 900.0
+    error_score: int = 0
 
-    def __init__(self, max_size: int = 16) -> None:
-        self._pool: queue.LifoQueue[tuple[Any, str]] = queue.LifoQueue(maxsize=max_size)
+    def is_usable(self) -> bool:
+        return self.uses < self.max_uses and self.error_score < 3 and (time.monotonic() - self.created_at) < self.max_age_sec
+
+
+class _SessionPool:
+    """Crawlee-style HTTP/2 `curl_cffi` SessionPool tracking usage count, max age, error score, and automatic TLS profile rotation."""
+
+    def __init__(self, max_size: int = 16, *, max_uses: int = 50, max_age_sec: float = 900.0) -> None:
+        self._pool: queue.LifoQueue[_SessionUnit] = queue.LifoQueue(maxsize=max_size)
         self._lock = threading.Lock()
         self._idx = 0
+        self._max_uses = max_uses
+        self._max_age_sec = max_age_sec
+        self._retired_count = 0
 
     def _next_profile(self) -> str:
         with self._lock:
@@ -37,64 +56,87 @@ class _SessionPool:
             self._idx += 1
             return prof
 
+    def _new_unit(self) -> _SessionUnit:
+        from curl_cffi import requests as cr
+
+        prof = self._next_profile()
+        try:
+            sess = cr.Session(impersonate=prof, use_thread_local_curl=False)
+        except Exception:
+            prof = "chrome"
+            sess = cr.Session(impersonate="chrome", use_thread_local_curl=False)
+        return _SessionUnit(sess=sess, profile=prof, max_uses=self._max_uses, max_age_sec=self._max_age_sec)
+
+    def _inc_retired(self) -> None:
+        with self._lock:
+            self._retired_count += 1
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {"pooled": self._pool.qsize(), "retired": self._retired_count, "created": self._idx}
+
     @contextlib.contextmanager
     def borrow(self, *, private: bool = False):
         from curl_cffi import CurlOpt, requests as cr
 
-        retire_flag = [False]
-
-        def _mark_retire() -> None:
-            retire_flag[0] = True
-
         if private:
             sess = cr.Session(impersonate="chrome", use_thread_local_curl=False)
             try:
-                yield sess, _mark_retire
+                yield sess, (lambda: None)
             finally:
                 with contextlib.suppress(Exception):
                     sess.close()
             return
 
-        try:
-            sess, prof = self._pool.get_nowait()
-        except queue.Empty:
-            prof = self._next_profile()
+        unit: _SessionUnit | None = None
+        while True:
             try:
-                sess = cr.Session(impersonate=prof, use_thread_local_curl=False)
-            except Exception:
-                prof = "chrome"
-                sess = cr.Session(impersonate="chrome", use_thread_local_curl=False)
+                cand = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            if cand.is_usable():
+                unit = cand
+                break
+            self._inc_retired()
+            with contextlib.suppress(Exception):
+                cand.sess.close()
+        if unit is None:
+            unit = self._new_unit()
+        unit.uses += 1
+
+        def _mark_retire() -> None:
+            unit.error_score += 3
+
+        failed = True
         try:
-            yield sess, _mark_retire
-        except Exception:
-            with contextlib.suppress(Exception):
-                sess.close()
-            raise
-        else:
-            if retire_flag[0]:
+            yield unit.sess, _mark_retire
+            failed = False
+        finally:
+            if failed or not unit.is_usable():
+                self._inc_retired()
                 with contextlib.suppress(Exception):
-                    sess.close()
-                return
-            with contextlib.suppress(Exception):
-                sess.cookies.clear()
-                if pinned := getattr(sess, "_wsc_pinned", None):
-                    sess._wsc_unpin = list(dict.fromkeys([*(getattr(sess, "_wsc_unpin", None) or []), *pinned]))
-                    sess._wsc_pinned = []
-                sess.curl_options.pop(CurlOpt.RESOLVE, None)
-            try:
-                self._pool.put_nowait((sess, prof))
-            except queue.Full:
+                    unit.sess.close()
+            else:
                 with contextlib.suppress(Exception):
-                    sess.close()
+                    unit.sess.cookies.clear()
+                    if pinned := getattr(unit.sess, "_wsc_pinned", None):
+                        unit.sess._wsc_unpin = list(dict.fromkeys([*(getattr(unit.sess, "_wsc_unpin", None) or []), *pinned]))
+                        unit.sess._wsc_pinned = []
+                    unit.sess.curl_options.pop(CurlOpt.RESOLVE, None)
+                try:
+                    self._pool.put_nowait(unit)
+                except queue.Full:
+                    with contextlib.suppress(Exception):
+                        unit.sess.close()
 
     def close_all(self) -> None:
         while True:
             try:
-                s, _ = self._pool.get_nowait()
+                unit = self._pool.get_nowait()
             except queue.Empty:
                 break
             with contextlib.suppress(Exception):
-                s.close()
+                unit.sess.close()
 
 
 _H2_POOL = _SessionPool()
@@ -195,10 +237,20 @@ def fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, prox
     return p
 
 
-def fetch_robots_raw(url: str, *, proxy: str | None = None, timeout: float = 6.0) -> str | None:
-    """Fetch raw UTF-8 `/robots.txt` strictly per RFC 9309 status & streaming 512 KiB rules (returns None on unreachable/5xx)."""
+def _apply_dns_pin(sess: Any, host: str, port: int, ip: str) -> None:
+    """Apply per-hop `CURLOPT_RESOLVE` IP pinning and flush previously retired pins on pooled curl handles."""
     from curl_cffi import CurlOpt
 
+    hp = f"{host}:{port}"
+    entries = [f"-{old}" for old in (getattr(sess, "_wsc_unpin", None) or []) if old != hp]
+    entries.append(f"{hp}:[{ip}]" if ":" in ip else f"{hp}:{ip}")
+    sess._wsc_unpin = []
+    sess._wsc_pinned = [*(getattr(sess, "_wsc_pinned", None) or []), hp]
+    sess.curl_options[CurlOpt.RESOLVE] = entries
+
+
+def fetch_robots_raw(url: str, *, proxy: str | None = None, timeout: float = 6.0) -> str | None:
+    """Fetch raw UTF-8 `/robots.txt` strictly per RFC 9309 status & streaming 512 KiB rules (returns None on unreachable/5xx)."""
     _MAX_ROBOTS = 512 * 1024
     try:
         cur, ips = validate_public_url(url, allow_private=False)
@@ -210,8 +262,7 @@ def fetch_robots_raw(url: str, *, proxy: str | None = None, timeout: float = 6.0
                 sch, host = sp.scheme.lower(), (sp.hostname or "").strip("[]").lower()
                 port = sp.port or (443 if sch == "https" else 80)
                 if not proxies and ips:
-                    hp = f"{host}:{port}"
-                    sess.curl_options[CurlOpt.RESOLVE] = [f"{hp}:[{ips[0]}]" if ":" in ips[0] else f"{hp}:{ips[0]}"]
+                    _apply_dns_pin(sess, host, port, ips[0])
                 r = sess.get(cur, headers={"Accept": "text/plain, */*;q=0.5"}, timeout=timeout, proxies=proxies, allow_redirects=False, stream=True)
                 try:
                     st = int(r.status_code)
@@ -254,6 +305,7 @@ def fetch_http(
     record_warc: Path | None = None,
     follow_alt_md: bool = True,
     use_gpu_clean: bool = False,
+    probe_rsc: bool = True,
 ) -> Page:
     t0 = time.perf_counter()
     p = Page(url=url, engine="http")
@@ -276,12 +328,7 @@ def fetch_http(
                     seed_origin = origin
                 hop_hdrs = strip_cross_origin_headers(req_hdrs, origin, seed_origin)
                 if not proxies and ips:
-                    hp = f"{host}:{port}"
-                    entries = [f"-{old}" for old in (getattr(sess, "_wsc_unpin", None) or []) if old != hp]
-                    entries.append(f"{hp}:[{ips[0]}]" if ":" in ips[0] else f"{hp}:{ips[0]}")
-                    sess._wsc_unpin = []
-                    sess._wsc_pinned = [*(getattr(sess, "_wsc_pinned", None) or []), hp]
-                    sess.curl_options[CurlOpt.RESOLVE] = entries
+                    _apply_dns_pin(sess, host, port, ips[0])
                 r = sess.get(cur, headers=hop_hdrs, timeout=timeout, proxies=proxies, allow_redirects=False, stream=True)
                 status = int(r.status_code)
                 resp_hdrs = {str(k).lower(): str(v) for k, v in (r.headers or {}).items()}
@@ -313,8 +360,10 @@ def fetch_http(
             raise NetGuardError("redirect_limit", state="redirect_limit")
 
     try:
+        url, _ = validate_public_url(url, allow_private=private, resolve_dns=False)
         cache_info: dict[str, Any] = {}
-        if use_cache and record_warc is None:
+        effective_cache = use_cache and not private and record_warc is None
+        if effective_cache:
             status, resp_hdrs, raw, cache_info = cached_http_get(url, headers=base_hdrs, send_raw=_raw_h2_send)
         else:
             status, resp_hdrs, raw = _raw_h2_send(base_hdrs)
@@ -347,10 +396,31 @@ def fetch_http(
             orig_origin = (sp_orig.scheme.lower(), (sp_orig.hostname or "").strip("[]").lower(), sp_orig.port or (443 if sp_orig.scheme.lower() == "https" else 80))
             alt_origin = (sp_alt.scheme.lower(), (sp_alt.hostname or "").strip("[]").lower(), sp_alt.port or (443 if sp_alt.scheme.lower() == "https" else 80))
             alt_hdrs = strip_cross_origin_headers(headers, alt_origin, orig_origin) if headers else None
-            alt = fetch_http(alt_url, timeout=min(timeout, 12.0), headers=alt_hdrs, proxy=proxy, private=private, use_cache=use_cache, follow_alt_md=False)
+            alt = fetch_http(
+                alt_url,
+                timeout=min(timeout, 12.0),
+                headers=alt_hdrs,
+                proxy=proxy,
+                private=private,
+                use_cache=use_cache,
+                record_warc=record_warc,
+                follow_alt_md=False,
+                probe_rsc=False,
+            )
             if alt.ok() and alt.meta.get("edge_markdown"):
                 alt.meta["alternate_markdown_from"] = cur
                 return alt
+        is_html_resp = ("html" in ctype) or (not ctype)
+        if probe_rsc and is_html_resp and not is_edge and status == 200 and len(md) < 180 and (sig.get("vary_rsc") or "__next_f" in body):
+            sp_orig = urllib.parse.urlsplit(url)
+            sp_cur = urllib.parse.urlsplit(cur)
+            orig_origin = (sp_orig.scheme.lower(), (sp_orig.hostname or "").strip("[]").lower(), sp_orig.port or (443 if sp_orig.scheme.lower() == "https" else 80))
+            cur_origin = (sp_cur.scheme.lower(), (sp_cur.hostname or "").strip("[]").lower(), sp_cur.port or (443 if sp_cur.scheme.lower() == "https" else 80))
+            rsc_hdrs = strip_cross_origin_headers(headers, cur_origin, orig_origin) if headers else None
+            rsc = fetch_rsc_flight(cur, timeout=min(timeout, 10.0), headers=rsc_hdrs, proxy=proxy, private=private, record_warc=record_warc)
+            if rsc.ok() and len(rsc.markdown) > len(md):
+                rsc.meta["rsc_from_url"] = cur
+                return rsc
         p.title, p.markdown, p.text, p.links = title, md, md, links
         if is_edge:
             p.meta["edge_markdown"] = True
@@ -371,3 +441,133 @@ def fetch_http(
         p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
     p.elapsed_ms = (time.perf_counter() - t0) * 1000
     return p
+
+
+def fetch_rsc_flight(
+    url: str,
+    *,
+    timeout: float = 12.0,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    private: bool = False,
+    record_warc: Path | None = None,
+) -> Page:
+    """Probe Next.js App Router React Server Components Flight payload over pure HTTP (`RSC: 1`, 0 browser)."""
+    rsc_headers = {
+        **(headers or {}),
+        "RSC": "1",
+        "Next-Router-State-Tree": "%5B%22%22%2C%7B%7D%5D",
+        "Accept": "text/x-component, text/plain;q=0.8, */*;q=0.5",
+    }
+    pg = fetch_http(
+        url,
+        timeout=timeout,
+        headers=rsc_headers,
+        proxy=proxy,
+        private=private,
+        use_cache=False,
+        record_warc=record_warc,
+        follow_alt_md=False,
+        probe_rsc=False,
+    )
+    ctype = str(pg.meta.get("content_type") or "").lower()
+    raw_flight = pg.markdown or pg.html
+    if pg.ok() and ("x-component" in ctype or re.search(r"(?m)^[0-9a-f]+:(?:T[0-9a-f]+,|[\[{])", raw_flight)):
+        parsed = parse_rsc_flight(raw_flight)
+        if parsed:
+            pg.engine = "http:rsc_flight"
+            pg.markdown = parsed
+            pg.text = parsed
+            pg.meta["rsc_flight"] = True
+            return pg
+    pg.error = pg.error or "rsc_flight_unavailable"
+    return pg
+
+
+_MD_LINK_RE = re.compile(r"\[([^\]]{1,160})\]\(([^)\s]+)\)")
+
+
+def _same_origin(url: str, expected_scheme: str, expected_netloc: str) -> bool:
+    sp = urllib.parse.urlsplit(url)
+    return sp.scheme.lower() == expected_scheme.lower() and sp.netloc.lower() == expected_netloc.lower()
+
+
+def _is_valid_llms_doc(page: Page, *, min_chars: int, scheme: str, netloc: str) -> bool:
+    if not page.ok() or not _same_origin(page.url, scheme, netloc):
+        return False
+    if page.html:
+        return False
+    ctype = str(page.meta.get("content_type") or "").split(";", 1)[0].strip().lower()
+    if "html" in ctype:
+        return False
+    if ctype and ctype not in ("text/plain", "text/markdown", "application/octet-stream") and not page.meta.get("edge_markdown"):
+        return False
+    return len((page.markdown or "").strip()) >= min_chars
+
+
+def discover_llms_txt(
+    domain_or_url: str,
+    *,
+    max_shards: int = 8,
+    timeout: float = 8.0,
+    proxy: str | None = None,
+    private: bool = False,
+) -> dict[str, Any]:
+    """Protocol-first `/llms.txt` + `/llms-full.txt` + same-origin `/_llms/*` & `.md`/`.txt` shard discovery over pure HTTP."""
+    raw = (domain_or_url or "").strip()
+    probe_url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+    try:
+        clean_url, _ = validate_public_url(probe_url, allow_private=private)
+    except NetGuardError as exc:
+        return {"ok": False, "error": scrub_credentials(f"{exc.state}: {exc.reason}"), "links": [], "shards": []}
+
+    sp = urllib.parse.urlsplit(clean_url)
+    origin = f"{sp.scheme}://{sp.netloc}"
+    cache_ok = not private
+    llms_page = fetch_http(f"{origin}/llms.txt", timeout=timeout, proxy=proxy, private=private, use_cache=cache_ok, follow_alt_md=False, probe_rsc=False)
+    full_page = fetch_http(f"{origin}/llms-full.txt", timeout=timeout, proxy=proxy, private=private, use_cache=cache_ok, follow_alt_md=False, probe_rsc=False)
+
+    llms_text = llms_page.markdown if _is_valid_llms_doc(llms_page, min_chars=20, scheme=sp.scheme, netloc=sp.netloc) else ""
+    full_text = full_page.markdown if _is_valid_llms_doc(full_page, min_chars=40, scheme=sp.scheme, netloc=sp.netloc) else ""
+
+    links: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for title, href in _MD_LINK_RE.findall(llms_text):
+        ab = urllib.parse.urljoin(f"{origin}/llms.txt", href.strip())
+        if not _same_origin(ab, sp.scheme, sp.netloc):
+            continue
+        try:
+            safe_u, _ = validate_public_url(ab, allow_private=private, resolve_dns=False)
+        except NetGuardError:
+            continue
+        if safe_u not in seen:
+            seen.add(safe_u)
+            links.append({"title": title.strip(), "url": safe_u})
+
+    shard_cands = [
+        item for item in links
+        if "/_llms/" in item["url"].lower() or item["url"].lower().endswith((".md", ".txt", ".mdx"))
+    ][: max(0, int(max_shards))]
+    shards: list[dict[str, Any]] = []
+    for item in shard_cands:
+        spg = fetch_http(item["url"], timeout=timeout, proxy=proxy, private=private, use_cache=cache_ok, follow_alt_md=False, probe_rsc=False)
+        if _is_valid_llms_doc(spg, min_chars=1, scheme=sp.scheme, netloc=sp.netloc):
+            shards.append({
+                "title": item["title"],
+                "url": spg.url,
+                "chars": len(spg.markdown),
+                "preview": spg.markdown[:600],
+            })
+
+    return {
+        "ok": bool(llms_text or full_text),
+        "origin": origin,
+        "llms_txt_found": bool(llms_text),
+        "llms_full_found": bool(full_text),
+        "llms_txt_chars": len(llms_text),
+        "llms_full_chars": len(full_text),
+        "llms_txt_preview": llms_text[:2000],
+        "links_count": len(links),
+        "links": links[:200],
+        "shards": shards,
+    }

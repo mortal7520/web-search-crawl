@@ -217,21 +217,53 @@ def replay_shadow_api(
     *,
     params: dict[str, str] | None = None,
     timeout: float = 15.0,
+    proxy: str | None = None,
+    private: bool = False,
+    use_cache: bool = True,
+    record_warc: Path | None = None,
+    exact_path: bool = False,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Replay a previously discovered GET JSON Shadow API over `$0` pure HTTP (no browser launch)."""
+    """Replay a previously discovered GET JSON Shadow API over `$0` pure HTTP (honoring proxy/private/cache/WARC and optional exact path matching)."""
     routes = lookup_shadow_routes(host_or_url, db_path=db_path)
-    get_route = next((r for r in routes if r["method"] == "GET"), None)
-    if not get_route:
+    get_routes = [r for r in routes if r["method"] == "GET"]
+    if not get_routes:
         return {"ok": False, "error": f"no cached GET shadow route for {host_or_url}"}
+
+    sp_req = urllib.parse.urlsplit((host_or_url or "").strip())
+    req_path = sp_req.path or ""
+    get_route: dict[str, Any] | None = None
+    if req_path and req_path != "/":
+        req_tpl = parameterize_path(req_path)
+        get_route = next((r for r in get_routes if r.get("path_template") == req_tpl), None)
+        if get_route is None and exact_path:
+            return {"ok": False, "error": f"no shadow route matching path template '{req_tpl}'"}
+    if get_route is None:
+        if exact_path:
+            return {"ok": False, "error": f"no exact shadow route match for {host_or_url}"}
+        get_route = get_routes[0]
+
     target = get_route["sample_url"]
+    if req_path and req_path != "/" and exact_path:
+        sp_t = urllib.parse.urlsplit(target)
+        target = urllib.parse.urlunsplit((sp_t.scheme, sp_t.netloc, req_path, sp_req.query or sp_t.query, ""))
     if params:
         sp = urllib.parse.urlsplit(target)
         path = get_route["path_template"]
         for k, v in params.items():
             path = path.replace("{" + k + "}", urllib.parse.quote(str(v), safe=""))
         target = urllib.parse.urlunsplit((sp.scheme, sp.netloc, path, sp.query, ""))
-    pg = fetch_http(target, timeout=timeout, headers={"Accept": "application/json"}, use_cache=True, follow_alt_md=False)
+    pg = fetch_http(
+        target,
+        timeout=timeout,
+        headers={"Accept": "application/json"},
+        proxy=proxy,
+        private=private,
+        use_cache=use_cache and not private,
+        record_warc=record_warc,
+        follow_alt_md=False,
+        probe_rsc=False,
+    )
     parsed: Any = None
     if pg.ok():
         try:

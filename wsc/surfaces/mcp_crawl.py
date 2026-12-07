@@ -15,7 +15,16 @@ from mcp.server.mcpserver import MCPServer
 
 mcp = MCPServer("web-search-crawl")
 
-_SENSITIVE_FILENAMES = frozenset({".env", "mcporter.json", ".credentials.json", "id_rsa", "id_ed25519"})
+_SENSITIVE_FILENAMES = frozenset({
+    ".env",
+    "mcporter.json",
+    ".credentials.json",
+    "id_rsa",
+    "id_ed25519",
+    "daemon.json",
+    "daemon.win.json",
+    "daemon.posix.json",
+})
 
 
 def _j(obj: Any) -> str:
@@ -23,8 +32,8 @@ def _j(obj: Any) -> str:
 
 
 def _check_mcp_local_path(raw_path: str) -> tuple[Path | None, str]:
-    """Confine MCP local file reads/writes to explicit allowed roots and block secret directories."""
-    from wsc.kernel.config import CONFIG_DIR, OUT_DIR
+    """Confine MCP local file reads/writes to explicit allowed roots and block secret/state directories."""
+    from wsc.kernel.config import CONFIG_DIR, OUT_DIR, STATE_DIR
 
     try:
         resolved = Path(raw_path).expanduser().resolve()
@@ -32,7 +41,7 @@ def _check_mcp_local_path(raw_path: str) -> tuple[Path | None, str]:
         return None, f"invalid_path: {exc}"
 
     home = Path.home()
-    denied_dirs = [CONFIG_DIR, home / ".ssh", home / ".agent-reach", home / ".claude"]
+    denied_dirs = [CONFIG_DIR, STATE_DIR, home / ".ssh", home / ".agent-reach", home / ".claude"]
     if resolved.name.lower() in _SENSITIVE_FILENAMES:
         return None, f"blocked_path: sensitive file '{resolved.name}' is not accessible via MCP"
     for d in denied_dirs:
@@ -55,6 +64,35 @@ def _check_mcp_local_path(raw_path: str) -> tuple[Path | None, str]:
     return None, "blocked_path: path outside allowed MCP roots (set WSC_DOC_ROOTS to extend)"
 
 
+def _spill_large_result(prefix: str, payload: dict[str, Any], *, max_chars: int = 24_000, text_field: str = "markdown") -> str:
+    """Protect LLM context windows by scrubbing & spilling oversized payloads cleanly to `OUT_DIR` with a bounded preview."""
+    from wsc.kernel.net_guard import scrub_credentials
+
+    raw = scrub_credentials(_j(payload))
+    if max_chars <= 0 or len(raw) <= max_chars:
+        return raw
+    from wsc.kernel.config import OUT_DIR
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_file = OUT_DIR / f"{prefix}_{int(time.time())}_{secrets.token_hex(4)}.json"
+    out_file.write_text(raw, encoding="utf-8")
+    text_val = scrub_credentials(str(payload.get(text_field) or ""))
+    preview_cap = max(0, min(max_chars // 2, 4000))
+    compact: dict[str, Any] = {
+        **{k: v for k, v in payload.items() if k not in {text_field, "text", "html"}},
+        "spilled": True,
+        "output_file": str(out_file),
+        "total_chars": len(raw),
+        f"{text_field}_chars": len(text_val),
+        f"{text_field}_preview": text_val[:preview_cap],
+    }
+    if len(_j(compact)) > max_chars:
+        compact.pop("links", None)
+        compact.pop("meta", None)
+        compact[f"{text_field}_preview"] = text_val[: max(0, min(preview_cap, max_chars // 4))]
+    return scrub_credentials(_j(compact))
+
+
 @mcp.tool()
 def crawl_fetch(
     url: str,
@@ -65,8 +103,9 @@ def crawl_fetch(
     warc: str = "",
     gpu_clean: bool = False,
     proxy: str = "",
+    max_chars: int = 24000,
 ) -> str:
-    """Fetch a public URL to Markdown via auto|http|wreq|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox."""
+    """Fetch a public URL to Markdown via auto|http|wreq|shadow|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox (spills >max_chars to OUT_DIR)."""
     from wsc.fetch.router import fetch
 
     warc_path: Path | None = None
@@ -74,18 +113,17 @@ def crawl_fetch(
         warc_path, err = _check_mcp_local_path(warc)
         if err:
             return _j({"ok": False, "error": err})
-    return _j(
-        fetch(
-            url,
-            engine=engine,
-            timeout=timeout,
-            proxy=proxy or None,
-            use_cache=use_cache,
-            respect_robots=respect_robots,
-            record_warc=warc_path,
-            use_gpu_clean=gpu_clean,
-        ).to_dict()
-    )
+    data = fetch(
+        url,
+        engine=engine,
+        timeout=timeout,
+        proxy=proxy or None,
+        use_cache=use_cache,
+        respect_robots=respect_robots,
+        record_warc=warc_path,
+        use_gpu_clean=gpu_clean,
+    ).to_dict()
+    return _spill_large_result("crawl_fetch", data, max_chars=max_chars)
 
 
 @mcp.tool()
@@ -113,16 +151,16 @@ def crawl_site(url: str, max_depth: int = 2, max_pages: int = 15, query: str = "
 
 
 @mcp.tool()
-def crawl_doc(target: str, deep: bool = False, ocr: bool = False) -> str:
+def crawl_doc(target: str, deep: bool = False, ocr: bool = False, max_chars: int = 24000) -> str:
     """Convert PDF/Image/Office via Rust pdf_oxide / RTX GPU OCR / isolated IBM Docling / markitdown, or video metadata via yt-dlp."""
     from wsc.store.docs_media import convert_document, fetch_media_meta
 
     if target.startswith(("http://", "https://")):
-        return _j(fetch_media_meta(target))
+        return _spill_large_result("crawl_media", fetch_media_meta(target), max_chars=max_chars, text_field="description")
     safe_path, err = _check_mcp_local_path(target)
     if err or safe_path is None:
         return _j({"ok": False, "error": err or "blocked_path"})
-    return _j(convert_document(safe_path, deep=deep, ocr=ocr))
+    return _spill_large_result("crawl_doc", convert_document(safe_path, deep=deep, ocr=ocr), max_chars=max_chars)
 
 
 @mcp.tool()

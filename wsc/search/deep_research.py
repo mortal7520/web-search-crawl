@@ -20,7 +20,9 @@ from wsc.search.fusion import fuse_and_deduplicate, rerank
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
+    search_arxiv,
     search_ddgs,
+    search_github,
     search_mcporter,
     search_openserp,
     search_platform_cli,
@@ -28,6 +30,14 @@ from wsc.search.providers import (
 )
 
 _BANDIT = BanditRouter()
+_CODE_INTENT_RE = re.compile(
+    r"(?<![a-z0-9])(?:github|repo|sdk|cli|library|crate|package|rust|python|typescript|golang|npm|pypi|open[- ]?source|api|framework|lancedb|crawler)(?![a-z0-9])",
+    re.I,
+)
+_PAPER_INTENT_RE = re.compile(
+    r"(?<![a-z0-9])(?:paper|arxiv|preprint|transformer|llm|diffusion|theorem|survey|ablation|citation|neural|attention)(?![a-z0-9])|论文",
+    re.I,
+)
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
@@ -40,7 +50,7 @@ def federated_search(
     *,
     platform: str = "web",
     limit: int = 10,
-    engines: tuple[str, ...] = ("tier0", "ddgs", "mcporter", "exa", "openserp", "tailnet"),
+    engines: tuple[str, ...] = ("tier0", "ddgs", "mcporter", "exa", "openserp", "tailnet", "firstparty"),
     cache_ttl: float = 120.0,
 ) -> dict[str, Any]:
     """Run parallel OSS + Tier-0 search with Bandit ordering, cooperative subprocess cancellation (zero exit hang), true Per-Source RRF, Rust `rensa`, and RTX Qwen3 rerank."""
@@ -84,6 +94,11 @@ def federated_search(
         task_map["openserp"] = lambda: search_openserp(q, limit, cancel_event=cancel_ev)
     if "tailnet" in engines:
         task_map["tailnet"] = lambda: search_tailnet_searxng(q, limit)
+    if "firstparty" in engines:
+        if _CODE_INTENT_RE.search(q):
+            task_map["firstparty:github"] = lambda: search_github(q, min(limit, 6), cancel_event=cancel_ev, source="firstparty:github")
+        if _PAPER_INTENT_RE.search(q):
+            task_map["firstparty:arxiv"] = lambda: search_arxiv(q, min(limit, 6), cancel_event=cancel_ev)
 
     bucket = "zh" if is_cjk_query(q) else "en"
     ordered_names = _BANDIT.rank_arms(list(task_map.keys()), bucket=bucket)
@@ -168,8 +183,8 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
         if len(extra) >= 2:
             break
     if extra:
-        return f"{query} {' '.join(extra)} benchmark OR pitfalls"
-    return f"{query} official documentation OR benchmark"
+        return f"{query} {' '.join(extra)} architecture pitfalls"
+    return f"{query} official documentation pitfalls"
 
 
 def deep_research(

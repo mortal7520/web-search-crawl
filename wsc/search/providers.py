@@ -11,20 +11,29 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from wsc.fetch.http import fetch_http
 from wsc.kernel.config import APP_ROOT, SRC_ROOT, find_bin, find_node, read_runtime_secret, run_cmd, safe_is_file
 from wsc.kernel.net_guard import NetGuardError, scrub_credentials, validate_public_url
 from wsc.kernel.tailnet import resolve_tailnet_endpoint, tailnet_get_json
 from wsc.search.catalog import resolve_platform
 
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+import xml.etree.ElementTree as ET
+
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+_ASCII_TOK_RE = re.compile(r"[a-z0-9]{2,}")
 _CN_NOISE_DOMAINS = frozenset({
     "baidu.com",
     "zhidao.baidu.com",
+    "baike.baidu.com",
     "baijiahao.baidu.com",
     "sohu.com",
     "163.com",
     "sina.com.cn",
     "360doc.com",
+    "360.cn",
+    "so.com",
+    "sogou.com",
+    "wenkuxiazai.com",
     "csdn.net",
     "blog.csdn.net",
     "cnblogs.com",
@@ -37,8 +46,15 @@ def is_cjk_query(q: str) -> bool:
     return bool(_CJK_RE.search(q or ""))
 
 
+_URL_SCHEME_STOP = frozenset({
+    "http", "https", "www", "com", "org", "net", "html",
+    "the", "for", "and", "with", "from", "that", "this", "use", "app", "web", "how", "what", "why",
+})
+
+
 def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform: str = "web") -> list[dict[str, Any]]:
     is_cjk = is_cjk_query(query)
+    q_tokens = {t for t in _ASCII_TOK_RE.findall((query or "").lower()) if t not in _URL_SCHEME_STOP}
     out: list[dict[str, Any]] = []
     for r in rows:
         url = str(r.get("url") or r.get("href") or r.get("link") or "").strip()
@@ -48,13 +64,24 @@ def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform:
             validate_public_url(url, allow_private=False, resolve_dns=False)
         except NetGuardError:
             continue
-        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        sp = urllib.parse.urlsplit(url)
+        host = (sp.hostname or "").lower()
         if host.endswith("bing.com") and "/ck/a" in url:
             continue
-        if not is_cjk and platform == "web" and (host in _CN_NOISE_DOMAINS or any(host.endswith("." + d) for d in _CN_NOISE_DOMAINS)):
+        host_mentioned = any(tok in host.split(".") for tok in q_tokens)
+        if not is_cjk and platform == "web" and not host_mentioned and (host in _CN_NOISE_DOMAINS or any(host.endswith("." + d) for d in _CN_NOISE_DOMAINS)):
             continue
         title = str(r.get("title") or r.get("name") or "").strip()
         snippet = str(r.get("snippet") or r.get("body") or r.get("content") or r.get("description") or r.get("summary") or "").strip()[:500]
+        if not is_cjk and platform == "web":
+            sample = f"{title} {snippet}".strip()
+            non_ws = re.sub(r"\s+", "", sample)
+            if len(non_ws) >= 12:
+                cjk_ratio = len(_CJK_RE.findall(non_ws)) / len(non_ws)
+                if cjk_ratio > 0.55:
+                    sample_tokens = set(_ASCII_TOK_RE.findall(f"{sample} {host} {sp.path}".lower()))
+                    if not q_tokens or not (q_tokens & sample_tokens):
+                        continue
         out.append({"title": title, "url": scrub_credentials(url), "snippet": snippet, "source": source, "platform": platform})
     return out
 
@@ -285,7 +312,7 @@ def fetch_via_exa(urls: list[str], *, max_chars: int = 4000) -> str:
         return ""
 
 
-def search_github(query: str, limit: int, cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
+def search_github(query: str, limit: int, cancel_event: threading.Event | None = None, *, source: str = "gh_cli") -> list[dict[str, Any]]:
     exe = find_bin("gh.exe", "gh")
     if not exe or exe.lower().endswith((".cmd", ".bat")):
         return []
@@ -301,9 +328,66 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
             {"title": r.get("fullName", ""), "url": r.get("url", ""), "snippet": f"[stars:{r.get('stargazersCount', 0)}] {r.get('description') or ''}"}
             for r in json.loads(out_b.decode("utf-8", "replace"))
         ]
-        return clean_rows(rows, query=query, source="gh_cli", platform="github")
+        return clean_rows(rows, query=query, source=source, platform="github")
     except Exception:
         return []
+
+
+_ARXIV_STOP = frozenset({
+    "and", "or", "not", "the", "for", "with", "from", "that", "this", "into",
+    "is", "are", "was", "were", "be", "to", "of", "in", "on", "at", "by", "as", "an",
+    "all", "you", "your", "we", "our", "how", "what", "why", "via",
+})
+
+
+def search_arxiv(query: str, limit: int = 10, *, timeout: float = 12.0, cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
+    """Zero-key first-party academic search via official arXiv Atom API routed through SSRF-pinned `fetch_http`."""
+    q = (query or "").strip()
+    if not q or (cancel_event is not None and cancel_event.is_set()):
+        return []
+    raw_terms = [t for t in re.findall(r"[A-Za-z0-9_-]{2,}", q) if t.upper() not in {"AND", "OR", "NOT"}]
+    terms = [t for t in raw_terms if t.lower() not in _ARXIV_STOP][:8] or raw_terms[:8]
+    if not terms:
+        return []
+    search_expr = " AND ".join(f"all:{t}" for t in terms)
+    try:
+        qs = urllib.parse.urlencode({"search_query": search_expr, "start": 0, "max_results": max(1, min(int(limit), 20))})
+        pg = fetch_http(
+            f"https://export.arxiv.org/api/query?{qs}",
+            timeout=timeout,
+            headers={"Accept": "application/atom+xml", "User-Agent": "WebSearchCrawl/4.2"},
+            use_cache=False,
+            follow_alt_md=False,
+            probe_rsc=False,
+        )
+        if not pg.ok() or (cancel_event is not None and cancel_event.is_set()):
+            return []
+        return parse_arxiv_atom(pg.markdown, query=q)
+    except Exception:
+        return []
+
+
+def parse_arxiv_atom(raw_xml: str, *, query: str) -> list[dict[str, Any]]:
+    if not (raw_xml or "").strip() or "<!DOCTYPE" in raw_xml.upper() or "<!ENTITY" in raw_xml.upper():
+        return []
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    rows: list[dict[str, Any]] = []
+    try:
+        root = ET.fromstring(raw_xml)
+    except ET.ParseError:
+        return []
+    for entry in root.findall("a:entry", ns):
+        url = (entry.findtext("a:id", default="", namespaces=ns) or "").strip()
+        if "/api/errors" in url or "/abs/" not in url:
+            continue
+        title = re.sub(r"\s+", " ", (entry.findtext("a:title", default="", namespaces=ns) or "")).strip()
+        summary = re.sub(r"\s+", " ", (entry.findtext("a:summary", default="", namespaces=ns) or "")).strip()
+        pub = (entry.findtext("a:published", default="", namespaces=ns) or "").strip()[:10]
+        authors = [a.text.strip() for a in entry.findall("a:author/a:name", ns) if a.text and a.text.strip()][:3]
+        prefix = f"[{pub} | {', '.join(authors)}] " if (pub or authors) else ""
+        if url and title:
+            rows.append({"title": title, "url": url, "snippet": (prefix + summary)[:500]})
+    return clean_rows(rows, query=query, source="firstparty:arxiv", platform="arxiv")
 
 
 def search_tailnet_searxng(query: str, limit: int) -> list[dict[str, Any]]:
@@ -350,6 +434,8 @@ def search_platform_cli(platform: str, query: str, limit: int, cancel_event: thr
     canon, meta = resolve_platform(platform)
     if canon == "github":
         return search_github(query, limit, cancel_event=cancel_event)
+    if canon == "arxiv":
+        return search_arxiv(query, limit, cancel_event=cancel_event)
 
     if canon == "twitter":
         wrapper = SRC_ROOT / "scripts" / "twitter_wrapper.py"

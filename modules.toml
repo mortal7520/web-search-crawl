@@ -251,13 +251,13 @@ kill_switch = "WSC_DISABLE_MODULES=desktop_tailnet"
 
 [modules.governance]
 slot = "governance"
-upstream = "gauge-sh/tach 0.35.3 + SPDX License Firewall + honest bench"
+upstream = "gauge-sh/tach 0.35.3 + SPDX License Firewall + WARC contracts + canary + honest bench"
 upstream_url = "https://github.com/gauge-sh/tach"
 version = "0.35.3"
 license = "MIT"
 enabled = true
 depends_on = ["kernel_core"]
-required_paths = ["wsc/governance/audit.py", "wsc/surfaces/bench.py"]
-verify_cmd = "pytest -q tests/test_desktop_and_governance.py -k audit"
+required_paths = ["wsc/governance/audit.py", "wsc/governance/contracts.py", "wsc/surfaces/canary.py", "wsc/surfaces/daemon.py", "wsc/surfaces/bench.py"]
+verify_cmd = "pytest -q tests/test_desktop_and_governance.py tests/test_v42_deep_upgrades.py"
 upgrade_policy = "minor-pin"
 kill_switch = "core_required"

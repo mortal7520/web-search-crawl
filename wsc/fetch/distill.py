@@ -34,6 +34,7 @@ _WAF_SHELL_PATTERNS = (
 )
 _PASSTHROUGH_CTYPES = (
     "text/plain",
+    "text/x-component",
     "application/json",
     "application/ld+json",
     "application/xml",
@@ -44,6 +45,7 @@ _PASSTHROUGH_CTYPES = (
     "application/yaml",
     "text/yaml",
 )
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 
 def parse_content_signals(headers: dict[str, str] | None) -> dict[str, Any]:
@@ -52,11 +54,12 @@ def parse_content_signals(headers: dict[str, str] | None) -> dict[str, Any]:
     sig = hdrs.get("content-signal", "").lower()
     robots = hdrs.get("x-robots-tag", "").lower()
     no_store = any(tok in robots for tok in ("noindex", "noarchive", "noai", "noimageai")) or "ai-input=no" in sig or "use=immediate" in sig
+    vary_tokens = {t.strip().lower() for t in hdrs.get("vary", "").split(",") if t.strip()}
     return {
         "content_signal": sig,
         "x_robots_tag": robots,
         "allow_cache": not no_store and "no-store" not in hdrs.get("cache-control", "").lower(),
-        "vary_rsc": "rsc" in hdrs.get("vary", "").lower(),
+        "vary_rsc": "rsc" in vary_tokens,
     }
 
 
@@ -129,6 +132,138 @@ def _extract_next_data_text(html: str) -> str:
         return "\n\n".join(dict.fromkeys(chunks))[:16000]
     except Exception:
         return ""
+
+
+_RSC_T_HEADER_RE = re.compile(rb"^([0-9a-fA-F]+):T([0-9a-fA-F]+),")
+_RSC_JSON_LINE_RE = re.compile(r"^[0-9a-f]+:([\[{\"'].*)$", re.I)
+_RSC_NOISE_PREFIXES = ("http://", "https://", "/_next/", "static/chunks/", "$L", "$S", "$@", "data:image/")
+
+
+def parse_rsc_flight(raw: str) -> str:
+    """Parse Next.js App Router React Server Components (`RSC: 1`) Flight stream (including multi-line `T<hexlen>,` chunks and CJK text)."""
+    if not (raw or "").strip():
+        return ""
+    chunks: list[str] = []
+
+    def _is_readable_text(s: str) -> bool:
+        if not s or s.startswith(_RSC_NOISE_PREFIXES):
+            return False
+        if _CJK_CHAR_RE.search(s):
+            return len(s) >= 8
+        return len(s) >= 18 and " " in s
+
+    def _walk(v: Any, depth: int = 0) -> None:
+        if depth > 8 or len(chunks) > 200:
+            return
+        if isinstance(v, str):
+            s = re.sub(r"\s+", " ", v).strip()
+            if _is_readable_text(s):
+                chunks.append(s)
+        elif isinstance(v, dict):
+            for k, val in v.items():
+                if str(k) in {"className", "style", "dangerouslySetInnerHTML", "srcSet"}:
+                    continue
+                _walk(val, depth + 1)
+        elif isinstance(v, list):
+            for item in v[:80]:
+                _walk(item, depth + 1)
+
+    buf = raw.encode("utf-8", errors="replace")
+    pos = 0
+    total = len(buf)
+    records = 0
+    while pos < total and records < 600:
+        while pos < total and buf[pos : pos + 1] in (b"\r", b"\n"):
+            pos += 1
+        if pos >= total:
+            break
+        records += 1
+        mt = _RSC_T_HEADER_RE.match(buf[pos : pos + 48])
+        if mt:
+            byte_len = int(mt.group(2), 16)
+            start = pos + mt.end()
+            end = min(total, start + byte_len)
+            txt = buf[start:end].decode("utf-8", errors="replace").strip()
+            if _is_readable_text(re.sub(r"\s+", " ", txt)):
+                chunks.append(txt)
+            pos = end
+            continue
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            line_b = buf[pos:]
+            pos = total
+        else:
+            line_b = buf[pos:nl]
+            pos = nl + 1
+        line = line_b.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        if mj := _RSC_JSON_LINE_RE.match(line):
+            with contextlib.suppress(ValueError):
+                _walk(json.loads(mj.group(1)))
+    return "\n\n".join(dict.fromkeys(chunks))[:24000]
+
+
+def _escape_md_cell(val: str) -> str:
+    return val.replace("|", "\\|")
+
+
+def extract_tables(html: str) -> list[dict[str, Any]]:
+    """Extract HTML `<table>` elements into clean headers/rows (direct children only, avoiding nested duplication) and GFM Markdown."""
+    if not (html or "").strip():
+        return []
+    out: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):
+        from selectolax.lexbor import LexborHTMLParser
+
+        tree = LexborHTMLParser(html)
+        for tbl in tree.css("table")[:30]:
+            direct_trs: list[Any] = []
+            node = tbl.child
+            while node is not None:
+                if node.tag == "tr":
+                    direct_trs.append(node)
+                elif node.tag in ("thead", "tbody", "tfoot"):
+                    sub = node.child
+                    while sub is not None:
+                        if sub.tag == "tr":
+                            direct_trs.append(sub)
+                        sub = sub.next
+                node = node.next
+            raw_rows: list[tuple[bool, list[str]]] = []
+            for tr in direct_trs:
+                cells: list[Any] = []
+                c = tr.child
+                while c is not None:
+                    if c.tag in ("th", "td"):
+                        cells.append(c)
+                    c = c.next
+                if not cells:
+                    continue
+                is_hdr = all(cell.tag == "th" for cell in cells)
+                vals = [re.sub(r"\s+", " ", (cell.text(separator=" ") or "")).strip() for cell in cells]
+                if any(vals):
+                    raw_rows.append((is_hdr, vals))
+            if not raw_rows:
+                continue
+            max_cols = max(len(r[1]) for r in raw_rows)
+            if max_cols < 2 and len(raw_rows) < 2:
+                continue
+            headers: list[str]
+            body_rows: list[list[str]]
+            if raw_rows[0][0] or len(raw_rows) >= 2:
+                headers = raw_rows[0][1] + [""] * (max_cols - len(raw_rows[0][1]))
+                body_rows = [r[1] + [""] * (max_cols - len(r[1])) for r in raw_rows[1:]]
+            else:
+                headers = [f"col_{i + 1}" for i in range(max_cols)]
+                body_rows = [r[1] + [""] * (max_cols - len(r[1])) for r in raw_rows]
+            md_lines = [
+                "| " + " | ".join(_escape_md_cell(h) for h in headers) + " |",
+                "| " + " | ".join("---" for _ in headers) + " |",
+                *("| " + " | ".join(_escape_md_cell(v) for v in row) + " |" for row in body_rows),
+            ]
+            out.append({"headers": headers, "rows": body_rows, "markdown": "\n".join(md_lines)})
+    return out
 
 
 def extract_defuddle(html: str) -> str:
@@ -225,8 +360,22 @@ def distill_response(body: str, *, content_type: str, base_url: str = "", use_gp
     return title, md, links, False
 
 
-def extract_css(html: str, *, selectors: dict[str, str], url: str = "", adaptive: bool = False) -> dict[str, list[str]]:
-    """Extract fields via `Scrapling.Selector` with adaptive SQLite persistence pinned under `STATE_DIR` (never pollutes CWD)."""
+def _node_text(node: Any) -> str:
+    """Extract full descendant text from an element without leaking raw HTML on empty tags."""
+    if hasattr(node, "get_all_text"):
+        return re.sub(r"\s+", " ", str(node.get_all_text(separator=" ", strip=True) or "")).strip()
+    return str(node.get() if hasattr(node, "get") else node or "").strip()
+
+
+def extract_css(
+    html: str,
+    *,
+    selectors: dict[str, str],
+    url: str = "",
+    adaptive: bool = False,
+    base_selector: str = "",
+) -> dict[str, list[str]] | list[dict[str, str]]:
+    """Extract fields via `Scrapling.Selector` (flat dict or row-scoped list via `base_selector`), pinning adaptive SQLite under `STATE_DIR`."""
     from scrapling.parser import Selector
 
     storage_args: dict[str, Any] = {}
@@ -234,10 +383,23 @@ def extract_css(html: str, *, selectors: dict[str, str], url: str = "", adaptive
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         storage_args = {"storage_file": str(STATE_DIR / "scrapling_adaptive.db")}
     doc = Selector(html, url=url or "https://local.invalid/", adaptive=adaptive, **({"storage_args": storage_args} if storage_args else {}))
+    if base_selector.strip():
+        base_sel = base_selector.strip()
+        row_nodes = doc.css(base_sel, identifier="__base__", adaptive=adaptive, auto_save=adaptive) if adaptive else doc.css(base_sel)
+        records: list[dict[str, str]] = []
+        for row in row_nodes:
+            rec: dict[str, str] = {}
+            for field, css in selectors.items():
+                nodes = row.css(css)
+                vals = [_node_text(n) for n in nodes]
+                rec[field] = " ".join(v for v in vals if v)
+            if any(rec.values()):
+                records.append(rec)
+        return records
     out: dict[str, list[str]] = {}
     for field, css in selectors.items():
         nodes = doc.css(css, identifier=field, adaptive=adaptive, auto_save=adaptive) if adaptive else doc.css(css)
-        vals = [str(getattr(n, "text", "") or n.get() or "").strip() for n in nodes]
+        vals = [_node_text(n) for n in nodes]
         out[field] = [v for v in vals if v]
     return out
 

@@ -29,6 +29,42 @@ def _attach_archive_sha(page: Page, *, archive: bool) -> Page:
     return page
 
 
+def _try_shadow_replay(
+    clean_url: str,
+    *,
+    timeout: float,
+    proxy: str | None = None,
+    private: bool = False,
+    use_cache: bool = True,
+    record_warc: Path | None = None,
+    exact_path: bool = False,
+) -> Page:
+    import json as _json
+    from wsc.fetch.shadow_api import replay_shadow_api
+
+    res = replay_shadow_api(
+        clean_url,
+        timeout=timeout,
+        proxy=proxy,
+        private=private,
+        use_cache=use_cache,
+        record_warc=record_warc,
+        exact_path=exact_path,
+    )
+    data = res.get("data")
+    md = _json.dumps(data, ensure_ascii=False, indent=2) if data is not None else str(res.get("raw_preview") or "")
+    return Page(
+        url=str(res.get("url") or clean_url),
+        status=int(res.get("status") or (200 if res.get("ok") else 0)),
+        engine="shadow_api:http_replay",
+        markdown=md,
+        text=md,
+        elapsed_ms=float(res.get("elapsed_ms") or 0.0),
+        error="" if res.get("ok") else str(res.get("error") or "shadow_api_replay_failed"),
+        meta={"shadow_api_replay": True, "json_parsed": data is not None},
+    )
+
+
 def fetch(
     url: str,
     *,
@@ -43,6 +79,7 @@ def fetch(
     record_warc: Path | None = None,
     archive: bool = True,
     use_gpu_clean: bool = False,
+    use_shadow_api: bool = False,
 ) -> Page:
     """Unified SSRF-safe entry point with RFC 9111 cache, RFC 9309 robots.txt, domain affinity, explicit proxy/header enforcement, and WAF challenge escalation."""
     try:
@@ -82,6 +119,26 @@ def fetch(
         return _attach_archive_sha(fetch_cloakbrowser(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
     if eng == "camoufox":
         return _attach_archive_sha(fetch_camoufox(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+    if eng in {"shadow", "shadow_api"}:
+        if headers:
+            return Page(url=clean_url, engine="shadow_api:http_replay", error="rejected: shadow replay does not accept arbitrary caller headers")
+        return _attach_archive_sha(
+            _try_shadow_replay(clean_url, timeout=timeout, proxy=proxy, private=private, use_cache=cache_ok, record_warc=record_warc, exact_path=False),
+            archive=archive,
+        )
+
+    if use_shadow_api and not headers and not private and not respect_robots:
+        sh = _try_shadow_replay(
+            clean_url,
+            timeout=min(timeout, 12.0),
+            proxy=proxy,
+            private=private,
+            use_cache=cache_ok,
+            record_warc=record_warc,
+            exact_path=True,
+        )
+        if sh.ok() and sh.markdown.strip():
+            return _attach_archive_sha(sh, archive=archive)
 
     tried_pref = ""
     if cache_ok and not headers and (pref := get_preferred_engine(clean_url)) in {"obscura", "cf-browser-run", "scrapling", "crawl4ai", "cloakbrowser"}:

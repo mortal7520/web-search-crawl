@@ -73,6 +73,8 @@ flowchart TD
 | 跨语言混合语义检索 | `LanceDB` 0.42.1 + RTX `Qwen3-Embedding` / `Reranker` | 中文提问命中英文 K8s 文档第 1 名（`score=0.829833`） |
 | 本地回环桌面视觉定位 | `CuaDriver` UIA 优先 -> RTX `Qwen3-VL-4B`（`0..1000`） | UIA 实时返回 `4` 窗口（`0` GPU）；视觉定位命中 `conf=0.98` |
 | 显存空闲自动回收 | `llama-server.exe --sleep-idle-seconds 120` | 活跃 `8,347 MiB` -> 空闲回落 **`997 MiB`**（释放 `7.35 GB`） |
+| 常驻回环守护进程 + Go CLI | `wsc daemon start` -> `wsc.exe`（`127.0.0.1`） | `wsc modules` 冷启 `169.3 ms` -> 热调用 **`24.6 ms`**（提速 `6.9x`） |
+| 协议优先 `/llms.txt` 与表格提取 | `wsc llms` / `wsc extract --tables` | `modelcontextprotocol.io` 发现 `366` 文档链接 / IANA 表格 `382 ms` |
 
 ## 底层开源引擎清单
 
@@ -115,17 +117,21 @@ cd daemon/cli-go && go build -o wsc.exe .
 wsc fetch https://example.org --engine auto
 wsc fetch https://example.org --engine obscura --respect-robots --warc capture.warc.gz
 
-# 零浏览器站点 URL 发现与限内存并发批抓
-wsc map docs.lancedb.com --source sitemap --max-urls 50
+# 零浏览器站点映射、/llms.txt、HTML 表格提取与限内存并发批抓
+wsc llms modelcontextprotocol.io --max-shards 4
+wsc map modelcontextprotocol.io --source llms --max-urls 50
+wsc extract https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml --tables
 wsc batch https://example.org https://example.com --engine crawl4ai --concurrency 4
 wsc batch https://example.org https://example.com --engine scrapling --concurrency 2
 
-# 影子 XHR/JSON API 发现与整站深爬
+# 影子 XHR/JSON API 发现、HAR 编译、纯 HTTP 回放与整站深爬
 wsc apis https://app.example.org
+wsc fetch https://api.example.org/v1/items --engine shadow
 wsc site https://docs.example.org --depth 2 --query "hybrid search" --ingest
 
-# 联邦搜索、文档解析、混合记忆、变更监控与桌面视觉
+# 联邦搜索（59 平台 + 一手 GitHub/arXiv）、文档解析、混合记忆、变更监控与桌面视觉
 wsc search "LanceDB Rust hybrid search" --limit 5
+wsc search arxiv "attention is all you need" --limit 3
 wsc doc report.pdf --deep
 wsc memory search "容器内存溢出退出码137"
 wsc memory optimize
@@ -133,7 +139,10 @@ wsc watch add https://docs.example.org --label Docs
 wsc watch check
 wsc vision screen.png "Save" --app Notepad
 
-# 模块开关检查、健康诊断与架构/许可证门禁
+# 常驻守护进程、离线 WARC 契约、金丝雀三桶诊断与架构/许可证门禁
+wsc daemon start
+wsc warc capture.warc.gz --contract --expect-status 200 --require "Example Domain"
+wsc canary
 wsc modules
 wsc doctor
 wsc audit

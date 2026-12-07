@@ -1,15 +1,68 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const versionJSON = `{"version":"4.2.0","cli":"wsc-go"}`
+
+var daemonSafeCmds = map[string]bool{
+	"fetch":     true,
+	"read":      true,
+	"map":       true,
+	"apis":      true,
+	"extract":   true,
+	"search":    true,
+	"research":  true,
+	"memory":    true,
+	"tree":      true,
+	"graph":     true,
+	"watch":     true,
+	"warc":      true,
+	"llms":      true,
+	"platforms": true,
+	"modules":   true,
+	"doctor":    true,
+	"audit":     true,
+	"canary":    true,
+	"bench":     true,
+}
+
+var daemonBypassExactEnv = map[string]bool{
+	"HTTP_PROXY":          true,
+	"HTTPS_PROXY":         true,
+	"ALL_PROXY":           true,
+	"NO_PROXY":            true,
+	"PYTEST_CURRENT_TEST": true,
+}
+
+type daemonState struct {
+	Port  int    `json:"port"`
+	Token string `json:"token"`
+}
+
+type daemonRunReq struct {
+	Argv []string `json:"argv"`
+	Cwd  string   `json:"cwd"`
+}
+
+type daemonRunResp struct {
+	OK     bool   `json:"ok"`
+	RC     int    `json:"rc"`
+	Stdout string `json:"stdout"`
+	Stderr string `json:"stderr"`
+}
 
 func appRoot() string {
 	if v := strings.TrimSpace(os.Getenv("WSC_APP_ROOT")); v != "" {
@@ -80,33 +133,173 @@ func withPythonPath(env []string, root string) []string {
 	return out
 }
 
+func hasDaemonBypassEnv() bool {
+	for _, kv := range os.Environ() {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		val := strings.TrimSpace(kv[idx+1:])
+		if val == "" {
+			continue
+		}
+		key := strings.ToUpper(kv[:idx])
+		if daemonBypassExactEnv[key] ||
+			strings.HasPrefix(key, "WSC_") ||
+			strings.HasPrefix(key, "CLOUDFLARE_") ||
+			strings.HasPrefix(key, "CUA_DRIVER_") ||
+			strings.HasPrefix(key, "EGO_LITE_") ||
+			strings.HasSuffix(key, "_DISABLED") ||
+			strings.HasSuffix(key, "_API_KEY") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMemoryIngestPositional(args []string) bool {
+	skipNext := false
+	for _, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if a == "--url" || a == "--title" || a == "--prefix" || a == "--limit" {
+			skipNext = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func daemonStateFileName() string {
+	if runtime.GOOS == "windows" {
+		return "daemon.win.json"
+	}
+	return "daemon.posix.json"
+}
+
+func tryWarmDaemon(args []string) (int, bool) {
+	if len(args) == 0 || hasDaemonBypassEnv() {
+		return 0, false
+	}
+	if !daemonSafeCmds[args[0]] {
+		return 0, false
+	}
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return 0, false
+		}
+	}
+	if args[0] == "memory" && len(args) >= 2 && args[1] == "ingest" && !hasMemoryIngestPositional(args[2:]) {
+		return 0, false
+	}
+	statePath := filepath.Join(appRoot(), "state", daemonStateFileName())
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		return 0, false
+	}
+	var st daemonState
+	if err := json.Unmarshal(rawState, &st); err != nil || st.Port <= 0 || st.Token == "" {
+		return 0, false
+	}
+	wd, _ := os.Getwd()
+	bodyBytes, err := json.Marshal(daemonRunReq{Argv: args, Cwd: wd})
+	if err != nil {
+		return 0, false
+	}
+	// Quick loopback dial check so dead daemons fall back cleanly without risk of post-send double execution
+	probeConn, dialErr := (&net.Dialer{Timeout: 300 * time.Millisecond}).Dial("tcp", fmt.Sprintf("127.0.0.1:%d", st.Port))
+	if dialErr != nil {
+		return 0, false
+	}
+	_ = probeConn.Close()
+	client := &http.Client{
+		Timeout: 65 * time.Second,
+		Transport: &http.Transport{
+			Proxy:       nil,
+			DialContext: (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext,
+		},
+	}
+
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/run", st.Port)
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("Authorization", "Bearer "+st.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wsc warm daemon error (not re-running to avoid duplicate side effects): %v\n", err)
+		return 1, true
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return 0, false
+	}
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "wsc warm daemon returned HTTP %d\n", resp.StatusCode)
+		return 1, true
+	}
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wsc warm daemon read error: %v\n", err)
+		return 1, true
+	}
+	var out daemonRunResp
+	if err := json.Unmarshal(respBytes, &out); err != nil {
+		fmt.Fprintf(os.Stderr, "wsc warm daemon response truncated or invalid JSON: %v\n", err)
+		return 1, true
+	}
+	if out.Stdout != "" {
+		_, _ = os.Stdout.WriteString(out.Stdout)
+	}
+	if out.Stderr != "" {
+		_, _ = os.Stderr.WriteString(out.Stderr)
+	}
+	return out.RC, true
+}
+
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" || os.Args[1] == "help" {
 		fmt.Print(`wsc — WebSearchCrawl v4.2 Native Go Thin CLI (6-layer OSS-first orchestrator)
 
 Usage:
   wsc --version                      Instant native version JSON (4.2.0)
-  wsc fetch|read <url> [--engine E]  auto|http|wreq|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox
-  wsc map <domain> [--query Q]       Crawl4AI AsyncUrlSeeder (sitemap+cc + BM25, 0 browser)
+  wsc fetch|read <url> [--engine E] [--shadow]  auto|http|wreq|shadow|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox
+  wsc map <domain> [--source S]      Crawl4AI AsyncUrlSeeder + /llms.txt (sitemap|cc|sitemap+cc|llms|sitemap+cc+llms)
+  wsc llms <domain> [--max-shards N] Discover /llms.txt, /llms-full.txt, and same-origin doc shards (0 browser)
   wsc batch <url...> [--engine E]    Crawl4AI MemoryAdaptiveDispatcher / Scrapling AsyncStealthySession pool
-  wsc apis <url> [--replay]          Shadow XHR/JSON API discovery & $0 HTTP replay
+  wsc apis <url|file.har> [--replay] Shadow XHR/JSON API discovery, HAR compilation, & $0 HTTP replay
   wsc site <url> [--depth N]         Crawl4AI deep crawl (FilterChain + BM25ContentFilter + CacheMode)
-  wsc search [platform] <query>      59-platform + Tier-0 .env + ddgs + openserp + mcporter + rensa + Qwen3 rerank
+  wsc search [platform] <query>      59-platform + Tier-0 .env + first-party GitHub/arXiv + ddgs + openserp + mcporter + rensa + Qwen3 rerank
   wsc research <query> [--rounds N]  Multi-round iterative deep_loop research (schema_version=2)
   wsc doc <path_or_url> [--deep|--ocr] pdf_oxide (Rust) / RTX GPU OCR / isolated Docling / markitdown / yt-dlp
-  wsc extract <url> --css JSON       Scrapling adaptive CSS extractor
+  wsc extract <url> [--css JSON] [--base-selector SEL] [--tables]  Scrapling row-scoped CSS & Lexbor table extractor
   wsc memory <search|ingest|stats|optimize>  LanceDB native hybrid RRFReranker + BTree + RTX Qwen3
   wsc tree <file> <query>            PageIndex hierarchical TOC tree query
   wsc graph <add|query>              Embedded bi-temporal knowledge graph (SQLite WAL)
   wsc watch <add|list|check> [url]   Zero-token ETag/304 + single-truth archive diff
   wsc vision <img.png> <target>      CuaDriver live UIA + local RTX Qwen3-VL loopback
-  wsc warc <file.warc.gz>            Official warcio ISO 28500 replay
-  wsc platforms | modules | doctor | audit | bench
+  wsc warc <file.warc.gz> [--contract] Official warcio ISO 28500 replay & offline golden-contract verification
+  wsc daemon <start|stop|status>     Warm loopback daemon for sub-50ms hot Go CLI execution (120s idle auto-exit)
+  wsc platforms | modules | doctor | audit | canary | bench
 `)
 		return
 	}
 	if os.Args[1] == "-v" || os.Args[1] == "--version" || os.Args[1] == "version" {
 		fmt.Println(versionJSON)
+		return
+	}
+	if rc, handled := tryWarmDaemon(os.Args[1:]); handled {
+		if rc != 0 {
+			os.Exit(rc)
+		}
 		return
 	}
 	py := resolvePython()

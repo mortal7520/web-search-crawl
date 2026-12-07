@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
 import time
 import urllib.parse
 import weakref
 from typing import Any
 
 from wsc.fetch.distill import html_to_md
-from wsc.fetch.http import fetch_http
+from wsc.fetch.http import discover_llms_txt, fetch_http
 from wsc.kernel.config import find_chrome, run_async
 from wsc.kernel.models import Page
 from wsc.kernel.net_guard import NetGuardError, async_is_safe_subresource_url, scrub_credentials, validate_public_url
@@ -133,8 +134,12 @@ def map_site(
     extract_head: bool = False,
     private: bool = False,
 ) -> dict[str, Any]:
-    """Firecrawl `/map` equivalent powered by Crawl4AI `AsyncUrlSeeder` (sitemap + Common Crawl + BM25, 0 browser)."""
-    if not is_module_enabled("browser_crawl4ai"):
+    """Firecrawl `/map` equivalent powered by Crawl4AI `AsyncUrlSeeder` (sitemap + Common Crawl + BM25) and optional pure-HTTP `/llms.txt`."""
+    src_parts = [s.strip().lower() for s in (source or "sitemap+cc").split("+") if s.strip()]
+    want_llms = "llms" in src_parts
+    seeder_parts = [s for s in src_parts if s != "llms"]
+    seeder_source = "+".join(seeder_parts)
+    if seeder_source and not is_module_enabled("browser_crawl4ai"):
         return {"ok": False, "error": "detached: browser_crawl4ai disabled", "urls": []}
     raw = domain_or_url.strip()
     probe_url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
@@ -143,15 +148,16 @@ def map_site(
     except NetGuardError as exc:
         return {"ok": False, "error": scrub_credentials(f"{exc.state}: {exc.reason}"), "urls": []}
     domain = urllib.parse.urlsplit(clean_url).netloc.lower()
+    cap = max(1, int(max_urls))
 
     async def _seed() -> list[dict[str, Any]]:
         from crawl4ai import AsyncUrlSeeder, SeedingConfig
 
         cfg = SeedingConfig(
-            source=source,
+            source=seeder_source,
             pattern=pattern or "*",
             extract_head=bool(extract_head or query.strip()),
-            max_urls=max(1, min(int(max_urls), 500)),
+            max_urls=max(1, min(cap, 500)),
             hits_per_sec=5,
             query=query.strip() or None,
             scoring_method="bm25",
@@ -162,22 +168,46 @@ def map_site(
             return list(await seeder.urls(domain, cfg))
 
     try:
-        rows = run_async(_seed())
-        safe_rows = []
+        safe_rows: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        llms_found = False
+        if want_llms:
+            llms_res = discover_llms_txt(clean_url, max_shards=0, private=private)
+            llms_found = bool(llms_res.get("llms_txt_found"))
+            q_terms = [t.lower() for t in query.split() if len(t) >= 2]
+            pat = (pattern or "*").strip()
+            for item in llms_res.get("links") or []:
+                u = str(item.get("url") or "")
+                title = str(item.get("title") or "")
+                if not u or u in seen_urls:
+                    continue
+                if pat and pat != "*" and not fnmatch.fnmatch(u, pat) and not fnmatch.fnmatch(urllib.parse.urlsplit(u).path, pat):
+                    continue
+                if q_terms and not any(t in f"{title} {u}".lower() for t in q_terms):
+                    continue
+                seen_urls.add(u)
+                safe_rows.append({"url": u, "title": title, "source": "llms.txt"})
+
+        rows = run_async(_seed()) if seeder_source else []
         for r in rows:
             u = str(r.get("url") or "") if isinstance(r, dict) else str(r)
             try:
                 validate_public_url(u, allow_private=private, resolve_dns=False)
             except NetGuardError:
                 continue
-            safe_rows.append(r if isinstance(r, dict) else {"url": u})
+            if u not in seen_urls:
+                seen_urls.add(u)
+                safe_rows.append(r if isinstance(r, dict) else {"url": u})
+        final_rows = safe_rows[:cap]
+        eng_name = "http:llms.txt" if not seeder_source else ("crawl4ai:AsyncUrlSeeder+llms" if want_llms else "crawl4ai:AsyncUrlSeeder")
         return {
             "ok": True,
-            "engine": "crawl4ai:AsyncUrlSeeder",
+            "engine": eng_name,
             "domain": domain,
             "source": source,
-            "count": len(safe_rows),
-            "urls": safe_rows[: max(1, int(max_urls))],
+            "llms_txt_found": llms_found,
+            "count": len(final_rows),
+            "urls": final_rows,
         }
     except Exception as exc:
         return {"ok": False, "engine": "crawl4ai:AsyncUrlSeeder", "domain": domain, "error": scrub_credentials(str(exc)), "urls": []}
@@ -287,8 +317,9 @@ def crawl_site_pages(
     llms_txt = ""
     if check_llms_txt:
         llms_url = f"{sp.scheme}://{sp.netloc}/llms.txt"
-        cand = fetch_http(llms_url, timeout=6.0, proxy=proxy, private=private, use_cache=use_cache, follow_alt_md=False)
-        if cand.ok() and "#" in cand.markdown and len(cand.markdown) >= 40:
+        cand = fetch_http(llms_url, timeout=6.0, proxy=proxy, private=private, use_cache=use_cache and not private, follow_alt_md=False, probe_rsc=False)
+        ctype = str(cand.meta.get("content_type") or "").lower()
+        if cand.ok() and not cand.html and "html" not in ctype and "#" in cand.markdown and len(cand.markdown) >= 40:
             llms_txt = cand.markdown[:12000]
 
     async def _run() -> list[Any]:
