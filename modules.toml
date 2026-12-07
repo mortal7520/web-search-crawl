@@ -136,7 +136,7 @@ kill_switch = "WSC_DISABLE_MODULES=browser_scrapling"
 slot = "browser_space"
 upstream = "Ego-Lite local Chromium TaskSpaces"
 upstream_url = "local://D:/Apps/EgoLite"
-version = "0.6.4"
+version = "0.6.4.31"
 license = "Local Host App"
 enabled = false
 depends_on = ["kernel_core", "distill_rust"]

@@ -273,3 +273,68 @@ def test_wsl_drvfs_journal_mode() -> None:
     with mock.patch("wsc.kernel.config.os.name", "posix"):
         assert sqlite_journal_mode("/mnt/d/Apps/WebSearchCrawl/state/cache.db") == "DELETE"
         assert sqlite_journal_mode("/home/mortal/.local/share/wsc/cache.db") == "WAL"
+
+
+def test_cua_driver_073_elements_wh_frame_and_pid_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CuaDriver 0.73.1 returns `frame: {x, y, w, h}` + `element_token`, and MCP default `pid=0` must not shadow `app=`."""
+    from wsc.desktop import cua_vision
+
+    calls: list[tuple[str, dict]] = []
+
+    def _fake_cua_call(tool: str, args=None, **kw):
+        calls.append((tool, dict(args or {})))
+        if tool == "list_windows":
+            return {
+                "windows": [
+                    {"pid": 100, "window_id": 11, "z_index": 1, "minimized": False},
+                    {"pid": 200, "window_id": 22, "z_index": 5, "minimized": False},
+                ]
+            }
+        return {
+            "snapshot_id": "s0001",
+            "elements": [
+                {"label": "关闭", "role": "Button", "element_token": "s0001:2", "frame": {"x": 1874, "y": 0, "w": 46, "h": 40}},
+            ],
+        }
+
+    monkeypatch.setattr(cua_vision, "is_module_enabled", lambda _m: True)
+    monkeypatch.setattr(cua_vision, "cua_call", _fake_cua_call)
+    res = cua_vision.resolve_click_target(
+        uia_match=None,
+        screenshot_path=None,
+        target_description="关闭",
+        width=1920,
+        height=1080,
+        app="chrome",
+        pid=0,
+    )
+    assert res["found"] is True
+    assert res["source"] == "cua_driver_uia"
+    assert res["x"] == 1897 and res["y"] == 20
+    assert res["element_token"] == "s0001:2"
+    assert res["pid"] == 200 and res["window_id"] == 22
+    assert calls[0][0] == "list_windows" and calls[0][1]["app"] == "chrome"
+    assert calls[1][0] == "get_window_state" and calls[1][1]["tree_format"] == "elements"
+
+
+def test_twitter_cli_data_envelope_normalization() -> None:
+    """twitter_wrapper.py returns `{"ok": true, "data": [...]}` with `author.screenName` + `id` + `text`."""
+    from wsc.search.providers import _normalize_twitter_item, _unwrap_items
+
+    raw = {
+        "ok": True,
+        "data": [
+            {
+                "id": "2100528424536461572",
+                "text": "LanceDB hybrid search is super fast!\nSecond line.",
+                "author": {"screenName": "xuanwo", "name": "Xuanwo"},
+            }
+        ],
+    }
+    items = _unwrap_items(raw)
+    assert len(items) == 1
+    norm = _normalize_twitter_item(items[0])
+    assert norm["url"] == "https://x.com/xuanwo/status/2100528424536461572"
+    assert norm["title"].startswith("@xuanwo: LanceDB")
+    assert "hybrid search" in norm["snippet"]
+

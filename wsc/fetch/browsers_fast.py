@@ -5,6 +5,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import secrets
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -12,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from wsc.fetch.distill import html_to_md
-from wsc.kernel.config import find_bin, find_node, run_cmd, safe_is_file
+from wsc.kernel.config import attach_kill_on_close, find_bin, find_chrome, find_node, free_port, kill_process_tree, run_cmd, safe_is_file
 from wsc.kernel.models import Page
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.kernel.registry import is_module_enabled
@@ -155,17 +159,69 @@ def fetch_pinchtab(
         return p
     try:
         with _PINCHTAB_LOCK:
-            rc, _, err_b = run_cmd([exe, "nav", url], timeout=timeout)
-            if rc == 0:
-                rc2, txt_b, err2_b = run_cmd([exe, "text"], timeout=15.0)
-                if rc2 == 0:
-                    txt = txt_b.decode("utf-8", errors="replace").strip()
-                    p.status, p.markdown, p.text = 200, txt, txt
-                    p.elapsed_ms = (time.perf_counter() - t0) * 1000
-                    return p
-                p.error = (err2_b.decode("utf-8", errors="replace").strip() or f"pinchtab text rc={rc2}")[:240]
-            else:
-                p.error = (err_b.decode("utf-8", errors="replace").strip() or f"pinchtab nav rc={rc} (start `pinchtab server` first)")[:240]
+            port = free_port("127.0.0.1")
+            tok = secrets.token_hex(16)
+            td = Path(tempfile.mkdtemp(prefix="wsc_pt_"))
+            proc: subprocess.Popen | None = None
+            try:
+                chrome = find_chrome()
+                cfg_obj: dict[str, Any] = {
+                    "server": {"port": str(port), "bind": "127.0.0.1", "token": tok},
+                    "instanceDefaults": {"mode": "headless"},
+                }
+                if chrome:
+                    cfg_obj["browser"] = {"binary": str(chrome)}
+                cfg_file = td / "pinchtab.json"
+                cfg_file.write_text(json.dumps(cfg_obj), encoding="utf-8")
+                env = os.environ.copy()
+                env["PINCHTAB_CONFIG"] = str(cfg_file)
+                env["PINCHTAB_TOKEN"] = tok
+                env["PINCHTAB_URL"] = f"http://127.0.0.1:{port}"
+                if chrome:
+                    env["CHROME_BINARY"] = str(chrome)
+                    env["CHROME_BIN"] = str(chrome)
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    [exe, "bridge"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    creationflags=flags,
+                )
+                attach_kill_on_close(proc)
+                ready = False
+                deadline = time.monotonic() + min(max(timeout * 0.4, 8.0), 15.0)
+                while time.monotonic() < deadline and proc.poll() is None:
+                    try:
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/health",
+                            headers={"Authorization": f"Bearer {tok}"},
+                        )
+                        with urllib.request.urlopen(req, timeout=1.0) as r:
+                            if r.status == 200:
+                                ready = True
+                                break
+                    except Exception:
+                        time.sleep(0.15)
+                if not ready:
+                    p.error = "pinchtab ephemeral bridge failed to become ready"
+                else:
+                    rc, _, err_b = run_cmd([exe, "nav", url, "--block-ads", "--block-images"], timeout=timeout, env=env)
+                    if rc == 0:
+                        rc2, txt_b, err2_b = run_cmd([exe, "text"], timeout=15.0, env=env)
+                        if rc2 == 0:
+                            txt = txt_b.decode("utf-8", errors="replace").strip()
+                            p.status, p.markdown, p.text = 200, txt, txt
+                            p.meta["runtime"] = "pinchtab_ephemeral_bridge"
+                        else:
+                            p.error = (err2_b.decode("utf-8", errors="replace").strip() or f"pinchtab text rc={rc2}")[:240]
+                    else:
+                        p.error = (err_b.decode("utf-8", errors="replace").strip() or f"pinchtab nav rc={rc}")[:240]
+            finally:
+                if proc is not None and proc.poll() is None:
+                    kill_process_tree(proc)
+                shutil.rmtree(td, ignore_errors=True)
     except Exception as exc:
         p.error = scrub_credentials(str(exc))
     p.elapsed_ms = (time.perf_counter() - t0) * 1000

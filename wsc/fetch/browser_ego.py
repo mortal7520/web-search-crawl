@@ -10,45 +10,35 @@ import os
 import secrets
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from wsc.fetch.distill import html_to_md
-from wsc.kernel.config import attach_kill_on_close, find_bin
+from wsc.kernel.config import STATE_DIR, attach_kill_on_close, find_bin
 from wsc.kernel.models import Page
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
 
-_EGO_WORKER_JS = """import net from 'node:net'; import dns from 'node:dns';
+_EGO_WORKER_JS = """import fs from 'node:fs'; import net from 'node:net';
 const C = __CFG__;
-const TOK = String(process.env.WSC_EGO_TOKEN || '');
+let TOK = String(process.env.WSC_EGO_TOKEN || '');
+if (!TOK && C.tokenFile) { try { TOK = fs.readFileSync(C.tokenFile, 'utf8').trim(); } catch {} try { fs.unlinkSync(C.tokenFile); } catch {} }
 for (const s of await listTaskSpaces()) if (String(s.name||'').startsWith(C.prefix)) try { await (await taskSpace(s.name)).finish({ keep: [] }); } catch {}
 const sock = net.connect(C.port, '127.0.0.1'), active = new Set();
 let closed = false, idle = null, inFlight = 0, buf = '';
-const badIp = (a) => {
-  const s = String(a||'').toLowerCase().replace(/^\\[|\\]$/g,'').split('%')[0];
-  if (!s) return true;
-  if (s.includes(':')) {
-    if (s === '::1' || s === '::' || /^0+(:0+)*:0*1$/.test(s) || /^0+(:0+)*:0*$/.test(s)) return true;
-    if (s.includes('::ffff:') || /:ffff:/i.test(s) || s.startsWith('64:ff9b:') || s.startsWith('2002:') || s.startsWith('2001:0:')) return true;
-    if (/^ff[0-9a-f]{2}:/.test(s) || /^f[cd][0-9a-f]{2}:/.test(s) || /^fe[89ab][0-9a-f]:/.test(s)) return true;
-    return false;
-  }
-  return /^(0\\.|10\\.|127\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|198\\.1[89]\\.|22[4-9]\\.|2[345]\\d\\.)/.test(s);
-};
-const blocked = async (raw) => {
-  try {
-    const u = new URL(String(raw||''));
-    if ((u.protocol!=='http:'&&u.protocol!=='https:')||u.username||u.password) return true;
-    const h=u.hostname.toLowerCase().replace(/^\\[|\\]$/g,'').replace(/\\.+$/,'');
-    if (!h||h==='localhost'||h==='metadata.goog'||h==='metadata.google.internal'||h.endsWith('.local')||h.endsWith('.internal')||h.endsWith('.localhost')) return true;
-    if (net.isIP(h)) return badIp(h);
-    const addrs=await dns.promises.lookup(h,{all:true});
-    return !addrs.length||addrs.some(x=>badIp(x.address));
-  } catch { return true; }
-};
+const BLOCKED_URLS = [
+  'file://*', '*://localhost/*', '*://localhost:*/*', '*://*.localhost/*', '*://*.local/*', '*://*.internal/*',
+  '*://metadata.goog/*', '*://metadata.google.internal/*',
+  '*://0.*/*', '*://10.*/*', '*://127.*/*', '*://169.254.*/*', '*://192.168.*/*',
+  '*://198.18.*/*', '*://198.19.*/*',
+  ...Array.from({length: 16}, (_, i) => `*://172.${16 + i}.*/*`),
+  ...Array.from({length: 64}, (_, i) => `*://100.${64 + i}.*/*`),
+  '*://[::1]*/*', '*://[::]*/*', '*://[0:*/*', '*://[::ffff:*/*', '*://[64:ff9b:*/*',
+  '*://[fc*/*', '*://[fd*/*', '*://[fe8*/*', '*://[fe9*/*', '*://[fea*/*', '*://[feb*/*',
+];
 const send = (o) => { if (!closed) try { sock.write(JSON.stringify(o) + '\\n'); } catch {} };
 const stop = async () => { if (closed) return; closed = true; clearTimeout(idle); for (const sp of Array.from(active)) try { await sp.finish({ keep: [] }); } catch {} active.clear(); try { sock.destroy(); } catch {} process.exit(0); };
 const bump = () => { clearTimeout(idle); if (inFlight <= 0) idle = setTimeout(stop, 90000); };
@@ -60,8 +50,9 @@ const handle = async (r) => {
     space = await taskSpace(r.spaceName); active.add(space);
     const page = space.page('p1');
     if (!r.allowPrivate) {
-      if (typeof page.route !== 'function') throw new Error('ego_fail_closed_no_route_api');
-      await page.route('**/*', async (rt) => (await blocked(rt.request().url())) ? rt.abort('blockedbyclient') : rt.continue());
+      if (typeof page.cdp !== 'function') throw new Error('ego_fail_closed_no_cdp_api');
+      await page.cdp('Network.enable', {});
+      await page.cdp('Network.setBlockedURLs', { urls: BLOCKED_URLS });
     }
     await page.goto(r.url, { timeout: r.timeoutMs });
     const doc = await page.evaluate(() => { const n = performance.getEntriesByType('navigation')[0]; return { final_url: location.href, title: document.title||'', status: n && typeof n.responseStatus==='number' ? n.responseStatus : 200, html: document.documentElement ? document.documentElement.outerHTML.slice(0, 4000000) : '', text_len: document.body ? (document.body.innerText||'').trim().length : 0 }; });
@@ -124,11 +115,19 @@ class _EgoWarmPool:
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
         srv.settimeout(timeout)
-        cfg = json.dumps({"port": srv.getsockname()[1], "prefix": f"wsc-p{os.getpid()}-"})
-        uri = "data:text/javascript;base64," + base64.b64encode(_EGO_WORKER_JS.replace("__CFG__", cfg).encode()).decode("ascii")
-        child_env = os.environ.copy()
-        child_env["WSC_EGO_TOKEN"] = tok
+        tok_file: Path | None = None
         try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            fd, tok_path = tempfile.mkstemp(prefix="wsc_ego_", suffix=".tok", dir=str(STATE_DIR))
+            tok_file = Path(tok_path)
+            with contextlib.suppress(OSError):
+                os.chmod(tok_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(tok)
+            cfg = json.dumps({"port": srv.getsockname()[1], "prefix": f"wsc-p{os.getpid()}-", "tokenFile": str(tok_file)})
+            uri = "data:text/javascript;base64," + base64.b64encode(_EGO_WORKER_JS.replace("__CFG__", cfg).encode()).decode("ascii")
+            child_env = os.environ.copy()
+            child_env["WSC_EGO_TOKEN"] = tok
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             proc = subprocess.Popen(
                 [exe, "nodejs", "-e", f"await import({json.dumps(uri)})"],
@@ -161,6 +160,9 @@ class _EgoWarmPool:
                     proc.wait(timeout=1.0)
             raise
         finally:
+            if tok_file is not None:
+                with contextlib.suppress(OSError):
+                    tok_file.unlink(missing_ok=True)
             srv.close()
 
     def request(self, exe: str, url: str, *, timeout: float, allow_private: bool) -> dict[str, Any]:

@@ -317,6 +317,34 @@ def search_tailnet_searxng(query: str, limit: int) -> list[dict[str, Any]]:
     return clean_rows((data.get("results") or [])[:limit], query=query, source="tailnet:searxng")
 
 
+def _unwrap_items(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        for key in ("tweets", "items", "results", "data", "posts", "videos", "notes"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+            if isinstance(val, dict):
+                for sub in ("items", "results", "list", "tweets"):
+                    if isinstance(val.get(sub), list):
+                        return [x for x in val[sub] if isinstance(x, dict)]
+    return []
+
+
+def _normalize_twitter_item(item: dict[str, Any]) -> dict[str, Any]:
+    if item.get("url") and item.get("title"):
+        return item
+    tid = str(item.get("id") or item.get("tweetId") or "").strip()
+    author = item.get("author") if isinstance(item.get("author"), dict) else {}
+    handle = str(author.get("screenName") or author.get("username") or item.get("username") or "i").strip().lstrip("@")
+    text = str(item.get("text") or item.get("content") or item.get("full_text") or "").strip()
+    url = str(item.get("url") or "").strip() or (f"https://x.com/{handle}/status/{tid}" if tid else "")
+    first_line = (text.splitlines() or [""])[0].strip()
+    title = str(item.get("title") or "").strip() or (f"@{handle}: {first_line[:100]}" if first_line else f"@{handle} status {tid}")
+    return {"title": title, "url": url, "snippet": text[:400]}
+
+
 def search_platform_cli(platform: str, query: str, limit: int, cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
     """Delegate social/vertical search directly to native `.exe` or Python wrapper scripts (ZERO `.cmd` injection!)."""
     canon, meta = resolve_platform(platform)
@@ -330,8 +358,8 @@ def search_platform_cli(platform: str, query: str, limit: int, cancel_event: thr
                 rc, out_b, _ = run_cmd([sys.executable, str(wrapper), "search", _safe_cli_query(query), "--json"], timeout=25.0, cancel_event=cancel_event)
                 if rc == 0:
                     data = json.loads(out_b.decode("utf-8", "replace"))
-                    items = data if isinstance(data, list) else data.get("tweets") or data.get("items") or data.get("results") or []
-                    return clean_rows([x for x in items if isinstance(x, dict)][:limit], query=query, source="twitter_cli", platform=canon)
+                    items = [_normalize_twitter_item(x) for x in _unwrap_items(data)[:limit]]
+                    return clean_rows(items, query=query, source="twitter_cli", platform=canon)
             except Exception:
                 pass
 
@@ -341,8 +369,8 @@ def search_platform_cli(platform: str, query: str, limit: int, cancel_event: thr
                 rc, out_b, _ = run_cmd([exe, "search", _safe_cli_query(query), "--json"], timeout=25.0, cancel_event=cancel_event)
                 if rc == 0:
                     data = json.loads(out_b.decode("utf-8", "replace"))
-                    items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
-                    return clean_rows([x for x in items if isinstance(x, dict)][:limit], query=query, source=f"{plat_name}_cli", platform=canon)
+                    items = _unwrap_items(data)
+                    return clean_rows(items[:limit], query=query, source=f"{plat_name}_cli", platform=canon)
             except Exception:
                 pass
 
@@ -356,8 +384,8 @@ def search_platform_cli(platform: str, query: str, limit: int, cancel_event: thr
                 rc, out_b, _ = run_cmd([sys.executable, str(opencli_py), canon, "search", _safe_cli_query(query), "-f", "json"], timeout=28.0, cancel_event=cancel_event)
                 if rc == 0:
                     data = json.loads(out_b.decode("utf-8", "replace"))
-                    items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
-                    return clean_rows([x for x in items if isinstance(x, dict)][:limit], query=query, source=f"opencli:{canon}", platform=canon)
+                    items = _unwrap_items(data)
+                    return clean_rows(items[:limit], query=query, source=f"opencli:{canon}", platform=canon)
             except Exception:
                 pass
     return []

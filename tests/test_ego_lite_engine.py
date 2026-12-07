@@ -24,9 +24,10 @@ def test_ego_lite_detachment_and_worker_hardening_invariants(monkeypatch):
     p_det = fetch("https://example.org", engine="ego")
     assert not p_det.ok() and "detached" in p_det.error.lower()
 
-    # Worker JS invariants: env-only token (never in argv), fail-closed if page.route missing, IPv6 normalization, snapshot, finally cleanup
-    assert "process.env.WSC_EGO_TOKEN" in _EGO_WORKER_JS
-    assert "ego_fail_closed_no_route_api" in _EGO_WORKER_JS
+    # Worker JS invariants: private tokenFile/env auth (never in argv), fail-closed CDP Network.setBlockedURLs, IPv6/CGNAT blocks, snapshot, finally cleanup
+    assert "C.tokenFile" in _EGO_WORKER_JS
+    assert "ego_fail_closed_no_cdp_api" in _EGO_WORKER_JS
+    assert "Network.setBlockedURLs" in _EGO_WORKER_JS
     assert "page.snapshot" in _EGO_WORKER_JS
     assert "space.finish({ keep: [] })" in _EGO_WORKER_JS
-    assert ":ffff:" in _EGO_WORKER_JS
+    assert "[::ffff:" in _EGO_WORKER_JS

@@ -160,7 +160,17 @@ def crawl_vision_locate(screenshot_path: str, target_description: str, width: in
         if err or checked is None:
             return _j({"found": False, "error": err or "blocked_path"})
         safe_shot = str(checked)
-    return _j(resolve_click_target(uia_match=None, screenshot_path=safe_shot, target_description=target_description, width=width, height=height, app=app, pid=pid))
+    return _j(
+        resolve_click_target(
+            uia_match=None,
+            screenshot_path=safe_shot,
+            target_description=target_description,
+            width=width,
+            height=height,
+            app=app,
+            pid=(pid if pid and pid > 0 else None),
+        )
+    )
 
 
 @mcp.tool()

@@ -30,7 +30,7 @@ def cua_call(tool_name: str, args: dict[str, Any] | None = None, *, screenshot_o
     if screenshot_out is not None:
         cmd.extend(["--screenshot-out-file", str(screenshot_out)])
     if args:
-        cmd.append(json.dumps(args, ensure_ascii=False))
+        cmd.append(json.dumps(args, ensure_ascii=True))
     try:
         rc, out_b, _ = run_cmd(cmd, timeout=timeout)
         if rc != 0 or not out_b:
@@ -48,17 +48,32 @@ def _search_uia_tree(node: Any, needle: str) -> dict[str, Any] | None:
         return None
     if not isinstance(node, dict):
         return None
-    label = " ".join(str(node.get(k) or "") for k in ("name", "title", "label", "text", "value")).lower()
-    bounds = node.get("bounds") or node.get("rect") or node.get("frame")
-    if needle and needle in label and isinstance(bounds, dict) and bounds.get("width", 0) > 0 and bounds.get("height", 0) > 0:
-        cx = int(round(float(bounds.get("x", 0)) + float(bounds.get("width", 0)) / 2.0))
-        cy = int(round(float(bounds.get("y", 0)) + float(bounds.get("height", 0)) / 2.0))
-        return {"found": True, "x": cx, "y": cy, "matched_label": label.strip()[:120]}
-    for child_key in ("children", "elements", "controls", "windows"):
+    label = " ".join(str(node.get(k) or "") for k in ("name", "title", "label", "text", "value", "help", "automation_id")).lower()
+    bounds = node.get("screenshot_frame") or node.get("frame") or node.get("bounds") or node.get("rect")
+    if needle and needle in label and isinstance(bounds, dict):
+        bw = float(bounds.get("width") if bounds.get("width") is not None else bounds.get("w") or 0)
+        bh = float(bounds.get("height") if bounds.get("height") is not None else bounds.get("h") or 0)
+        if bw > 0 and bh > 0:
+            cx = int(round(float(bounds.get("x", 0)) + bw / 2.0))
+            cy = int(round(float(bounds.get("y", 0)) + bh / 2.0))
+            out: dict[str, Any] = {"found": True, "x": cx, "y": cy, "matched_label": label.strip()[:120]}
+            if tok := node.get("element_token"):
+                out["element_token"] = str(tok)
+            if role := node.get("role"):
+                out["role"] = str(role)
+            return out
+    for child_key in ("elements", "observations", "children", "controls", "windows"):
         if child_key in node:
             if hit := _search_uia_tree(node[child_key], needle):
                 return hit
     return None
+
+
+def _pick_frontmost_window(wlist: list[dict[str, Any]]) -> dict[str, Any] | None:
+    valid = [w for w in wlist if isinstance(w, dict) and w.get("pid") is not None and w.get("window_id") is not None]
+    if not valid:
+        return None
+    return max(valid, key=lambda w: (w.get("z_index") if isinstance(w.get("z_index"), int) else -1, not bool(w.get("minimized"))))
 
 
 def query_cua_uia(
@@ -69,25 +84,46 @@ def query_cua_uia(
     window_id: int | None = None,
     screenshot_out: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Query live Windows UIA tree through running `cua-driver.exe` daemon (0 GPU cost)."""
+    """Query live Windows UIA tree through running `cua-driver.exe` daemon (0 GPU cost, structured `tree_format='elements'`)."""
     if not is_module_enabled("desktop_cua"):
         return None
-    if pid is None and app:
-        wins = cua_call("list_windows", {"app": app, "on_screen_only": True})
+    eff_pid = int(pid) if (pid is not None and int(pid) > 0) else None
+    eff_wid = int(window_id) if (window_id is not None and int(window_id) > 0) else None
+    if eff_pid is None or eff_wid is None:
+        list_args: dict[str, Any] = {"on_screen_only": True}
+        if eff_pid is not None:
+            list_args["pid"] = eff_pid
+        elif app:
+            list_args["app"] = app
+        else:
+            return None
+        wins = cua_call("list_windows", list_args)
         wlist = (wins.get("windows") if isinstance(wins, dict) else wins) or []
-        if isinstance(wlist, list) and wlist:
-            top = wlist[0]
-            pid = top.get("pid")
-            window_id = top.get("window_id")
-    if pid is None:
-        return None
-    req: dict[str, Any] = {"pid": int(pid)}
-    if window_id is not None:
-        req["window_id"] = int(window_id)
+        top = _pick_frontmost_window(wlist) if isinstance(wlist, list) else None
+        if not top:
+            return None
+        eff_pid = int(top["pid"])
+        eff_wid = int(top["window_id"])
+    needle = (target_description or "").strip()
+    req: dict[str, Any] = {
+        "pid": eff_pid,
+        "window_id": eff_wid,
+        "tree_format": "elements",
+        "include_screenshot": screenshot_out is not None,
+        "timeout_ms": 3000,
+    }
+    if needle:
+        req["query"] = needle
     state = cua_call("get_window_state", req, screenshot_out=screenshot_out)
     if not state:
         return None
-    return _search_uia_tree(state, (target_description or "").strip().lower())
+    hit = _search_uia_tree(state, needle.lower())
+    if hit:
+        hit["pid"] = eff_pid
+        hit["window_id"] = eff_wid
+        if sid := state.get("snapshot_id"):
+            hit["snapshot_id"] = str(sid)
+    return hit
 
 
 def resolve_click_target(
@@ -115,15 +151,16 @@ def resolve_click_target(
     if not is_module_enabled("desktop_cua"):
         return {"source": "detached", "found": False, "x": 0, "y": 0, "confidence": 0.0, "reason": "desktop_cua_detached"}
 
+    eff_pid = int(pid) if (pid is not None and int(pid) > 0) else None
     # Never pass caller's existing input `screenshot_path` as `screenshot_out` (prevents overwriting caller files!).
-    if (app or pid is not None) and (live_uia := query_cua_uia(
+    if (app or eff_pid is not None) and (live_uia := query_cua_uia(
         target_description,
         app=app,
-        pid=pid,
+        pid=eff_pid,
         window_id=window_id,
         screenshot_out=None,
     )):
-        return {
+        out = {
             "source": "cua_driver_uia",
             "found": True,
             "x": int(live_uia["x"]),
@@ -131,6 +168,10 @@ def resolve_click_target(
             "confidence": 1.0,
             "reason": f"uia_live_match:{live_uia.get('matched_label', '')}",
         }
+        for extra_k in ("element_token", "role", "pid", "window_id", "snapshot_id"):
+            if extra_k in live_uia:
+                out[extra_k] = live_uia[extra_k]
+        return out
 
     if not screenshot_path or not safe_is_file(screenshot_path):
         return {"source": "none", "found": False, "x": 0, "y": 0, "confidence": 0.0, "reason": "screenshot_missing"}
