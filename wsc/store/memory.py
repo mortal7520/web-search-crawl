@@ -111,37 +111,42 @@ class MemoryStore:
                 self.table = self.db.create_table(_TABLE_NAME, schema=_SCHEMA)
 
     def _embed(self, texts: list[str], *, is_query: bool = False) -> tuple[list[list[float]], str]:
-        sc = get_sidecar("embed", timeout=20.0)
-        if sc is not None:
-            try:
+        try:
+            sc = get_sidecar("embed", timeout=20.0)
+            if sc is not None:
                 inputs = [f"Instruct: Retrieve relevant passages.\nQuery: {t}" if is_query else t for t in texts]
                 raw = sc.embed(inputs)
                 if raw and len(raw) == len(texts):
                     return [_l2_slice(v, _VEC_DIM) for v in raw], "rtx_vulkan:Qwen3-Embedding-0.6B"
-            except Exception:
-                pass
+        except Exception:
+            pass
         return [_fallback_embed(t, _VEC_DIM) for t in texts], "hash_fallback"
 
-    def _rebuild_indexes_locked(self) -> None:
+    def _rebuild_indexes_locked(self) -> dict[str, Any]:
+        errors: list[str] = []
+        fts_ok = True
         try:
             self.table.create_index(
                 "text",
                 config=lancedb.index.FTS(base_tokenizer="ngram", ngram_min_length=2, ngram_max_length=3),
                 replace=True,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            fts_ok = False
+            errors.append(f"fts: {type(exc).__name__}: {exc}")
         for col in ("url", "embedder"):
             try:
                 self.table.create_index(col, config=lancedb.index.BTree(), replace=True)
-            except Exception:
-                pass
-        self._dirty_writes = 0
+            except Exception as exc:
+                errors.append(f"btree({col}): {type(exc).__name__}: {exc}")
+        if not errors:
+            self._dirty_writes = 0
+        return {"ok": len(errors) == 0, "fts_ok": fts_ok, "errors": errors}
 
-    def rebuild_indexes(self) -> None:
+    def rebuild_indexes(self) -> dict[str, Any]:
         """Build native LanceDB Tantivy CJK n-gram FTS index and BTree scalar indexes on `url`/`embedder`."""
         with self._lock, file_lock(self.db_dir / ".wsc_memory.lock", timeout=15.0):
-            self._rebuild_indexes_locked()
+            return self._rebuild_indexes_locked()
 
     rebuild_fts = rebuild_indexes
 
@@ -174,13 +179,27 @@ class MemoryStore:
             }
             for idx, (chunk, vec) in enumerate(zip(chunks, vecs))
         ]
+        idx_res: dict[str, Any] | None = None
         with self._lock, file_lock(self.db_dir / ".wsc_memory.lock", timeout=15.0):
-            self.table.delete(f"url = {_sql_quote(url)}")
-            self.table.add(rows)
+            if hasattr(self.table, "merge_insert"):
+                (
+                    self.table.merge_insert("id")
+                    .when_matched_update_all()
+                    .when_not_matched_insert_all()
+                    .when_not_matched_by_source_delete(f"url = {_sql_quote(url)}")
+                    .execute(rows)
+                )
+            else:
+                self.table.delete(f"url = {_sql_quote(url)}")
+                self.table.add(rows)
             self._dirty_writes += 1
             if build_fts:
-                self._rebuild_indexes_locked()
-        return {"ok": True, "chunks": len(rows), "embedder": embedder, "backend": "lancedb"}
+                idx_res = self._rebuild_indexes_locked()
+        out: dict[str, Any] = {"ok": True, "chunks": len(rows), "embedder": embedder, "backend": "lancedb"}
+        if idx_res is not None and not idx_res.get("ok"):
+            out["indexes_degraded"] = True
+            out["index_errors"] = idx_res.get("errors", [])
+        return out
 
     def search(self, query: str, *, limit: int = 8, rerank: bool = True, url_prefix: str = "") -> dict[str, Any]:
         if not is_module_enabled("memory_lancedb"):
@@ -223,16 +242,27 @@ class MemoryStore:
         except Exception:
             fts_rows = []
 
-        # Merge hybrid + cross-embedder FTS without duplicates, enforcing exact literal `url_prefix` in Python too.
-        seen_ids: set[str] = set()
+        # Fuse hybrid + cross-embedder FTS via Reciprocal Rank Fusion BEFORE slicing to `k` so cross-embedder exact matches are never hidden.
+        rrf_scores: dict[str, float] = {}
+        row_by_id: dict[str, dict[str, Any]] = {}
+        for rank_list in (hybrid_rows, fts_rows):
+            for pos, row in enumerate(rank_list, 1):
+                rid = str(row.get("id") or "")
+                if not rid:
+                    continue
+                if url_prefix and not str(row.get("url") or "").startswith(url_prefix):
+                    continue
+                rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (30.0 + pos)
+                if rid not in row_by_id:
+                    row_by_id[rid] = dict(row)
         ordered: list[dict[str, Any]] = []
-        for row in (*hybrid_rows, *fts_rows):
-            rid = str(row.get("id") or "")
-            if url_prefix and not str(row.get("url") or "").startswith(url_prefix):
-                continue
-            if rid and rid not in seen_ids:
-                seen_ids.add(rid)
-                ordered.append(row)
+        for rid, score in sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True):
+            item = row_by_id[rid]
+            if "_relevance_score" not in item and "_score" not in item:
+                item["_relevance_score"] = score
+            elif hybrid_rows and fts_rows:
+                item["_relevance_score"] = score
+            ordered.append(item)
 
         if not hybrid_rows and fts_rows:
             fusion_mode = "lancedb_fts_fallback"
@@ -250,16 +280,16 @@ class MemoryStore:
 
         reranker_used = fusion_mode
         if rerank and len(ordered) > 1:
-            rr = get_sidecar("rerank", timeout=20.0)
-            if rr is not None:
-                try:
+            try:
+                rr = get_sidecar("rerank", timeout=20.0)
+                if rr is not None:
                     docs = [f"{r.get('title', '')}. {r.get('text', '')}".strip() for r in ordered]
                     ranked = rr.rerank(query, docs, top_n=k)
                     if ranked:
                         ordered = [{**ordered[r["index"]], "_rerank_score": round(r["score"], 6)} for r in ranked]
                         reranker_used = "rtx_vulkan:Qwen3-Reranker-0.6B"
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
         results = [
             {

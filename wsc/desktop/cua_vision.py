@@ -99,7 +99,13 @@ def query_cua_uia(
             return None
         wins = cua_call("list_windows", list_args)
         wlist = (wins.get("windows") if isinstance(wins, dict) else wins) or []
-        top = _pick_frontmost_window(wlist) if isinstance(wlist, list) else None
+        if not isinstance(wlist, list):
+            return None
+        if eff_wid is not None:
+            wlist = [w for w in wlist if isinstance(w, dict) and w.get("window_id") is not None and int(w["window_id"]) == eff_wid]
+        if eff_pid is not None:
+            wlist = [w for w in wlist if isinstance(w, dict) and w.get("pid") is not None and int(w["pid"]) == eff_pid]
+        top = _pick_frontmost_window(wlist)
         if not top:
             return None
         eff_pid = int(top["pid"])

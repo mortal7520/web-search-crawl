@@ -88,7 +88,32 @@ function flushQueue() {
   if (!child || child.exitCode !== null || waitingReplayInit) return;
   while (queuedLines.length > 0) {
     const line = queuedLines.shift();
-    child.stdin.write(line);
+    if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+      child.stdin.write(line);
+    }
+  }
+  if (stdinEnded && !child.stdin.destroyed && !child.stdin.writableEnded) {
+    child.stdin.end();
+  }
+}
+
+function failQueuedRequests(reason) {
+  while (queuedLines.length > 0) {
+    const raw = queuedLines.shift();
+    try {
+      const req = JSON.parse(raw.toString("utf8"));
+      if (req && req.id !== undefined) {
+        inFlightIds.delete(req.id);
+        pendingToolListIds.delete(req.id);
+        process.stdout.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32002, message: reason },
+          }) + "\n",
+        );
+      }
+    } catch {}
   }
 }
 
@@ -113,16 +138,34 @@ function ensureChild(replayHandshake = false) {
           if (waitingReplayInit && msg && msg.id === replayInitId) {
             waitingReplayInit = false;
             replayInitId = null;
-            if (cachedInitializedLine) {
+            if (msg.error || !msg.result) {
+              const errMsg = String(msg.error?.message || "MCP replay initialize failed");
+              failQueuedRequests(errMsg);
+              const bad = child;
+              if (bad === c) {
+                reapedChildren.add(bad);
+                child = null;
+                killTree(bad);
+              }
+              if (stdinEnded) process.exit(1);
+              continue;
+            }
+            if (cachedInitializedLine && !c.stdin.destroyed && !c.stdin.writableEnded) {
               c.stdin.write(cachedInitializedLine);
             }
             flushQueue();
             continue;
           }
-          if (msg && msg.id !== undefined) {
+          const isResponse = Boolean(
+            msg &&
+              msg.id !== undefined &&
+              msg.method === undefined &&
+              (Object.prototype.hasOwnProperty.call(msg, "result") || Object.prototype.hasOwnProperty.call(msg, "error")),
+          );
+          if (isResponse) {
             inFlightIds.delete(msg.id);
           }
-          if (allowSet && msg && pendingToolListIds.has(msg.id) && msg.result && Array.isArray(msg.result.tools)) {
+          if (allowSet && isResponse && pendingToolListIds.has(msg.id) && msg.result && Array.isArray(msg.result.tools)) {
             pendingToolListIds.delete(msg.id);
             msg.result.tools = msg.result.tools.filter((t) => allowSet.has(t.name));
             process.stdout.write(JSON.stringify(msg) + "\n");
@@ -137,6 +180,11 @@ function ensureChild(replayHandshake = false) {
     if (child === c) {
       child = null;
       inFlightIds.clear();
+      if (waitingReplayInit) {
+        waitingReplayInit = false;
+        replayInitId = null;
+        failQueuedRequests("MCP child exited during replay initialize");
+      }
     }
     if (reapedChildren.has(c) && !stdinEnded) return;
     process.exit(code ?? 0);
@@ -229,8 +277,13 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => {
   stdinEnded = true;
-  if (child) child.stdin.end();
-  else process.exit(0);
+  if (!child) {
+    process.exit(0);
+  } else if (!waitingReplayInit && queuedLines.length === 0) {
+    if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+      child.stdin.end();
+    }
+  }
 });
 process.on("SIGINT", () => { killTree(child); process.exit(0); });
 process.on("SIGTERM", () => { killTree(child); process.exit(0); });

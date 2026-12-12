@@ -14,7 +14,7 @@ from warcio.archiveiterator import ArchiveIterator
 from warcio.statusandheaders import StatusAndHeaders
 from warcio.warcwriter import WARCWriter
 
-from wsc.kernel.config import ARCHIVE_DIR, file_lock
+from wsc.kernel.config import ARCHIVE_DIR, decode_http_bytes, file_lock
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.kernel.registry import is_module_enabled
 
@@ -130,7 +130,7 @@ def replay_url(warc_path: str | Path, target_url: str | None = None, *, max_byte
                 "url": uri,
                 "status": status,
                 "headers": hdrs,
-                "body": raw.decode("utf-8", errors="replace"),
+                "body": decode_http_bytes(raw, hdrs.get("content-type", "")),
                 "bytes": len(raw),
                 "truncated": truncated,
             })

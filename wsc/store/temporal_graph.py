@@ -61,28 +61,50 @@ class TemporalGraph:
             return {"ok": False, "error": "subject, predicate, and object are required"}
         with _LOCK:
             with contextlib.closing(self._connect()) as conn:
-                superseded = 0
-                if supersede_existing:
-                    cur = conn.execute(
-                        "UPDATE temporal_edges SET valid_until = ? WHERE subject = ? AND predicate = ? AND valid_until IS NULL AND object != ?",
-                        (vf, s, p, o),
-                    )
-                    superseded = int(cur.rowcount or 0)
-                exists = conn.execute(
-                    "SELECT id FROM temporal_edges WHERE subject = ? AND predicate = ? AND object = ? AND valid_until IS NULL",
-                    (s, p, o),
-                ).fetchone()
-                if exists:
-                    edge_id = int(exists[0])
-                else:
-                    cur2 = conn.execute(
-                        """INSERT INTO temporal_edges(subject, predicate, object, valid_from, valid_until, recorded_at, source_url, archive_ref)
-                           VALUES (?, ?, ?, ?, NULL, ?, ?, ?)""",
-                        (s, p, o, vf, now, source_url, archive_ref),
-                    )
-                    edge_id = int(cur2.lastrowid or 0)
-                conn.commit()
-        return {"ok": True, "id": edge_id, "superseded": superseded, "valid_from": vf}
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    superseded = 0
+                    new_valid_until: float | None = None
+                    if supersede_existing:
+                        # Close any existing competing interval spanning `vf` (`valid_from <= vf < valid_until`)
+                        cur = conn.execute(
+                            """UPDATE temporal_edges
+                               SET valid_until = ?
+                               WHERE subject = ? AND predicate = ? AND object != ?
+                                 AND valid_from <= ? AND (valid_until IS NULL OR valid_until > ?)""",
+                            (vf, s, p, o, vf, vf),
+                        )
+                        superseded = int(cur.rowcount or 0)
+                        # If a newer fact already exists after `vf` (out-of-order historical insert), bound this interval cleanly!
+                        nxt = conn.execute(
+                            """SELECT MIN(valid_from) FROM temporal_edges
+                               WHERE subject = ? AND predicate = ? AND valid_from > ?""",
+                            (s, p, vf),
+                        ).fetchone()
+                        if nxt and nxt[0] is not None:
+                            new_valid_until = float(nxt[0])
+
+                    exists = conn.execute(
+                        """SELECT id FROM temporal_edges
+                           WHERE subject = ? AND predicate = ? AND object = ?
+                             AND valid_from <= ? AND (valid_until IS NULL OR valid_until > ?)""",
+                        (s, p, o, vf, vf),
+                    ).fetchone()
+                    if exists:
+                        edge_id = int(exists[0])
+                    else:
+                        cur2 = conn.execute(
+                            """INSERT INTO temporal_edges(subject, predicate, object, valid_from, valid_until, recorded_at, source_url, archive_ref)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (s, p, o, vf, new_valid_until, now, source_url, archive_ref),
+                        )
+                        edge_id = int(cur2.lastrowid or 0)
+                    conn.commit()
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        conn.rollback()
+                    raise
+        return {"ok": True, "id": edge_id, "superseded": superseded, "valid_from": vf, "valid_until": new_valid_until}
 
     def query(
         self,

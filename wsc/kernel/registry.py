@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -27,7 +28,7 @@ _ALIAS_MAP = {
     "tailnet_offload": "desktop_tailnet",
 }
 _MOD_CACHE_LOCK = threading.Lock()
-_MOD_CACHE: tuple[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None
+_MOD_CACHE: tuple[tuple[Any, ...], tuple[tuple[str, bool], ...], dict[str, dict[str, Any]]] | None = None
 _LAST_SPEC_ERROR: str = ""
 
 
@@ -46,10 +47,13 @@ def load_spec_raw(modules_toml: Path | None = None) -> dict[str, Any]:
     global _LAST_SPEC_ERROR
     spec_path = modules_toml or (SRC_ROOT / "modules.toml")
     if not spec_path.is_file():
-        _LAST_SPEC_ERROR = ""
+        _LAST_SPEC_ERROR = f"FileNotFoundError: missing module spec {spec_path}"
         return {}
     try:
         data = tomllib.loads(spec_path.read_text(encoding="utf-8"))
+        if not isinstance(data.get("modules"), dict) or not data.get("modules"):
+            _LAST_SPEC_ERROR = f"ValueError: missing or empty [modules] table in {spec_path}"
+            return data if isinstance(data, dict) else {}
         _LAST_SPEC_ERROR = ""
         return data
     except (tomllib.TOMLDecodeError, OSError) as exc:
@@ -64,7 +68,7 @@ def load_modules(
     repo_root: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Load `modules.toml` merged with `local/overlay.toml` & env overrides, computing reverse `used_by` & transitive 4-state contracts."""
-    global _MOD_CACHE
+    global _MOD_CACHE, _LAST_SPEC_ERROR
     root = repo_root or SRC_ROOT
     spec_path = modules_toml or (root / "modules.toml")
     ov_path = overlay_toml or OVERLAY_PATH
@@ -81,9 +85,10 @@ def load_modules(
     ckey = (str(root), str(spec_path), _mtime_sig(spec_path), str(ov_path), _mtime_sig(ov_path), env_sig)
     with _MOD_CACHE_LOCK:
         if _MOD_CACHE is not None and _MOD_CACHE[0] == ckey:
-            global _LAST_SPEC_ERROR
-            _LAST_SPEC_ERROR = ""
-            return {k: dict(v) for k, v in _MOD_CACHE[1].items()}
+            req_sig = _MOD_CACHE[1]
+            if all((root / rel).exists() == existed for rel, existed in req_sig):
+                _LAST_SPEC_ERROR = ""
+                return copy.deepcopy(_MOD_CACHE[2])
 
     data = load_spec_raw(spec_path)
     raw_mods = dict(data.get("modules") or {})
@@ -102,9 +107,10 @@ def load_modules(
 
     out: dict[str, dict[str, Any]] = {}
     used_by: dict[str, list[str]] = {mid: [] for mid in raw_mods}
+    tracked_req_paths: list[tuple[str, bool]] = []
 
     for mid, meta in raw_mods.items():
-        cfg = dict(meta)
+        cfg = copy.deepcopy(dict(meta))
         enabled = bool(cfg.get("enabled", True))
         if mid in ov_overrides:
             enabled = bool(ov_overrides[mid])
@@ -117,11 +123,19 @@ def load_modules(
                 enabled = False
 
         req_paths = [str(p) for p in (cfg.get("required_paths") or [])]
-        missing = [p for p in req_paths if not (root / p).exists()]
+        missing: list[str] = []
+        for p in req_paths:
+            exists = (root / p).exists()
+            tracked_req_paths.append((p, exists))
+            if not exists:
+                missing.append(p)
         deps = [str(d) for d in (cfg.get("depends_on") or [])]
+        unknown_deps = [d for d in deps if d not in raw_mods]
         for dep in deps:
             if dep in used_by:
                 used_by[dep].append(mid)
+        for udep in unknown_deps:
+            missing.append(f"unknown_dependency:{udep}")
 
         if not enabled:
             state = "DETACHED"
@@ -161,8 +175,8 @@ def load_modules(
 
     if not _LAST_SPEC_ERROR:
         with _MOD_CACHE_LOCK:
-            _MOD_CACHE = (ckey, {k: dict(v) for k, v in out.items()})
-    return out
+            _MOD_CACHE = (ckey, tuple(dict.fromkeys(tracked_req_paths)), copy.deepcopy(out))
+    return copy.deepcopy(out)
 
 
 def is_module_enabled(module_id: str) -> bool:

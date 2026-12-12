@@ -48,7 +48,15 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 def parameterize_path(path: str) -> str:
-    return "/".join(("{id}" if _SEG_ID_RE.match(s) else s) for s in (path or "/").split("/"))
+    """Parameterize numeric/UUID/hex path segments into `{id}` (single) or `{id1}`, `{id2}`, ... (multiple)."""
+    segs = (path or "/").split("/")
+    id_positions = [i for i, s in enumerate(segs) if _SEG_ID_RE.match(s)]
+    if len(id_positions) <= 1:
+        return "/".join(("{id}" if _SEG_ID_RE.match(s) else s) for s in segs)
+    out = list(segs)
+    for n, pos in enumerate(id_positions, 1):
+        out[pos] = f"{{id{n}}}"
+    return "/".join(out)
 
 
 def save_shadow_routes(routes: list[dict[str, Any]], *, db_path: str | Path | None = None) -> int:
@@ -232,10 +240,13 @@ def replay_shadow_api(
 
     sp_req = urllib.parse.urlsplit((host_or_url or "").strip())
     req_path = sp_req.path or ""
+    has_scheme_url = bool(sp_req.scheme and sp_req.netloc)
     get_route: dict[str, Any] | None = None
+    matched_template = False
     if req_path and req_path != "/":
         req_tpl = parameterize_path(req_path)
         get_route = next((r for r in get_routes if r.get("path_template") == req_tpl), None)
+        matched_template = get_route is not None
         if get_route is None and exact_path:
             return {"ok": False, "error": f"no shadow route matching path template '{req_tpl}'"}
     if get_route is None:
@@ -244,9 +255,9 @@ def replay_shadow_api(
         get_route = get_routes[0]
 
     target = get_route["sample_url"]
-    if req_path and req_path != "/" and exact_path:
+    if has_scheme_url and matched_template:
         sp_t = urllib.parse.urlsplit(target)
-        target = urllib.parse.urlunsplit((sp_t.scheme, sp_t.netloc, req_path, sp_req.query or sp_t.query, ""))
+        target = urllib.parse.urlunsplit((sp_t.scheme, sp_t.netloc, req_path, sp_req.query, ""))
     if params:
         sp = urllib.parse.urlsplit(target)
         path = get_route["path_template"]
@@ -265,18 +276,23 @@ def replay_shadow_api(
         probe_rsc=False,
     )
     parsed: Any = None
+    json_ok = False
+    err = pg.error
     if pg.ok():
         try:
             parsed = json.loads(pg.markdown)
-        except ValueError:
-            parsed = None
+            json_ok = True
+        except ValueError as exc:
+            json_ok = False
+            err = f"shadow_api_invalid_json: {exc}"
     return {
-        "ok": pg.ok(),
+        "ok": bool(pg.ok() and json_ok),
         "engine": "shadow_api:http_replay",
         "url": pg.url,
         "status": pg.status,
         "elapsed_ms": round(pg.elapsed_ms, 1),
+        "json_parsed": json_ok,
         "data": parsed,
-        "raw_preview": pg.markdown[:1000] if parsed is None else "",
-        "error": pg.error,
+        "raw_preview": pg.markdown[:1000] if not json_ok else "",
+        "error": err,
     }

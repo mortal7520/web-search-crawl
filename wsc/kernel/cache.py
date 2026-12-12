@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+import weakref
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,14 +19,28 @@ from hishel import CacheOptions, Headers, Request, Response, SqliteStorage
 from hishel._sync_rfc import handle_request_with_rfc
 from protego import Protego
 
-from wsc.kernel.config import STATE_DIR, sqlite_journal_mode
+from wsc.kernel.config import STATE_DIR, file_lock, native_sqlite_dir, sqlite_journal_mode
 from wsc.kernel.registry import is_module_enabled
+
+
+class _WeakLock:
+    """Weakref-capable wrapper around `threading.Lock` so idle per-origin locks are reclaimed by GC."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> bool:
+        return self._lock.acquire()
+
+    def __exit__(self, *args: Any) -> None:
+        self._lock.release()
+
 
 _STATE_LOCK = threading.RLock()
 _CONNS: dict[str, sqlite3.Connection] = {}
 _HISHEL_STORES: dict[str, SqliteStorage] = {}
 _ROBOTS_CACHE: dict[str, tuple[float, Protego | None]] = {}
-_ROBOTS_ORIGIN_LOCKS: dict[str, threading.Lock] = {}
+_ROBOTS_ORIGIN_LOCKS: weakref.WeakValueDictionary[str, _WeakLock] = weakref.WeakValueDictionary()
 _AFFINITY_TTL = 86400.0
 _ROBOTS_TTL = 3600.0
 
@@ -35,7 +50,7 @@ def _db_path(custom: str | Path | None = None) -> Path:
 
 
 def _hishel_storage(custom: str | Path | None = None, *, default_ttl: float = 300.0) -> SqliteStorage:
-    p = Path(custom) if custom else (STATE_DIR / "hishel_rfc9111.db")
+    p = Path(custom) if custom else (native_sqlite_dir(STATE_DIR) / "hishel_rfc9111.db")
     key = str(p.resolve())
     with _STATE_LOCK:
         st = _HISHEL_STORES.get(key)
@@ -57,37 +72,41 @@ def _connect(path: Path) -> sqlite3.Connection:
         conn.execute(f"PRAGMA journal_mode={sqlite_journal_mode(path)}")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS domain_affinity (
-                domain TEXT PRIMARY KEY,
-                engine TEXT,
-                updated_at REAL
-            );
-            CREATE TABLE IF NOT EXISTS watches (
-                url TEXT PRIMARY KEY,
-                label TEXT,
-                etag TEXT,
-                last_modified TEXT,
-                content_sha TEXT,
-                archive_ref TEXT DEFAULT '',
-                last_preview TEXT DEFAULT '',
-                checked_at REAL
-            );
-            CREATE TABLE IF NOT EXISTS search_cache (
-                cache_key TEXT PRIMARY KEY,
-                payload_json TEXT NOT NULL,
-                expires_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            );
-            """
-        )
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(watches)").fetchall()}
-        if "archive_ref" not in cols:
-            conn.execute("ALTER TABLE watches ADD COLUMN archive_ref TEXT DEFAULT ''")
-        if "last_preview" not in cols:
-            conn.execute("ALTER TABLE watches ADD COLUMN last_preview TEXT DEFAULT ''")
-        conn.commit()
+        with file_lock(path.with_suffix(".migrate.lock"), timeout=10.0):
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS domain_affinity (
+                    domain TEXT PRIMARY KEY,
+                    engine TEXT,
+                    updated_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS watches (
+                    url TEXT PRIMARY KEY,
+                    label TEXT,
+                    etag TEXT,
+                    last_modified TEXT,
+                    content_sha TEXT,
+                    archive_ref TEXT DEFAULT '',
+                    last_preview TEXT DEFAULT '',
+                    checked_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS search_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(watches)").fetchall()}
+            for col_name, col_ddl in (("archive_ref", "TEXT DEFAULT ''"), ("last_preview", "TEXT DEFAULT ''")):
+                if col_name not in cols:
+                    try:
+                        conn.execute(f"ALTER TABLE watches ADD COLUMN {col_name} {col_ddl}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
+            conn.commit()
         _CONNS[key] = conn
         return conn
 
@@ -164,7 +183,10 @@ def check_robots_txt(
             rp = cached[1]
             origin_lock = None
         else:
-            origin_lock = _ROBOTS_ORIGIN_LOCKS.setdefault(origin, threading.Lock())
+            origin_lock = _ROBOTS_ORIGIN_LOCKS.get(origin)
+            if origin_lock is None:
+                origin_lock = _WeakLock()
+                _ROBOTS_ORIGIN_LOCKS[origin] = origin_lock
             rp = None
 
     if origin_lock is not None:
@@ -221,29 +243,40 @@ def record_domain_affinity(url: str, engine: str, *, db_path: str | Path | None 
     dom = domain_of(url)
     if not dom or not engine:
         return
+    conn: sqlite3.Connection | None = None
     try:
         conn = _connect(_db_path(db_path))
         with _STATE_LOCK:
-            conn.execute(
-                "INSERT OR REPLACE INTO domain_affinity(domain, engine, updated_at) VALUES (?, ?, ?)",
-                (dom, engine, time.time()),
-            )
-            conn.commit()
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO domain_affinity(domain, engine, updated_at) VALUES (?, ?, ?)",
+                    (dom, engine, time.time()),
+                )
     except Exception:
-        pass
+        if conn is not None:
+            with _STATE_LOCK, contextlib.suppress(Exception):
+                conn.rollback()
 
 
-def get_search_cache(cache_key: str, *, db_path: str | Path | None = None) -> dict[str, Any] | None:
+def get_search_cache(
+    cache_key: str,
+    *,
+    max_age: float | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
     if not is_module_enabled("cache_watch"):
         return None
     try:
         conn = _connect(_db_path(db_path))
         with _STATE_LOCK:
             row = conn.execute(
-                "SELECT payload_json, expires_at FROM search_cache WHERE cache_key = ?",
+                "SELECT payload_json, expires_at, updated_at FROM search_cache WHERE cache_key = ?",
                 (cache_key,),
             ).fetchone()
-        if row and float(row[1]) > time.time():
+        now = time.time()
+        if row and float(row[1]) > now:
+            if max_age is not None and (now - float(row[2] or 0.0)) > float(max_age):
+                return None
             obj = json.loads(row[0])
             if isinstance(obj, dict):
                 return obj
@@ -256,31 +289,53 @@ def set_search_cache(cache_key: str, payload: dict[str, Any], *, ttl: float = 12
     if not is_module_enabled("cache_watch") or ttl <= 0:
         return
     now = time.time()
+    conn: sqlite3.Connection | None = None
     try:
         conn = _connect(_db_path(db_path))
         raw = json.dumps(payload, ensure_ascii=False)
         with _STATE_LOCK:
-            conn.execute(
-                "INSERT OR REPLACE INTO search_cache(cache_key, payload_json, expires_at, updated_at) VALUES (?, ?, ?, ?)",
-                (cache_key, raw, now + float(ttl), now),
-            )
-            conn.execute("DELETE FROM search_cache WHERE expires_at < ?", (now - 60.0,))
-            conn.commit()
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO search_cache(cache_key, payload_json, expires_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (cache_key, raw, now + float(ttl), now),
+                )
+                conn.execute("DELETE FROM search_cache WHERE expires_at < ?", (now - 60.0,))
     except Exception:
-        pass
+        if conn is not None:
+            with _STATE_LOCK, contextlib.suppress(Exception):
+                conn.rollback()
 
 
 def watch_add(url: str, *, label: str = "", db_path: str | Path | None = None) -> dict[str, Any]:
     conn = _connect(_db_path(db_path))
+    explicit_label = (label or "").strip()
+    insert_label = explicit_label or domain_of(url)
     with _STATE_LOCK:
-        conn.execute(
-            """INSERT INTO watches(url, label, etag, last_modified, content_sha, archive_ref, last_preview, checked_at)
-               VALUES (?, ?, '', '', '', '', '', 0.0)
-               ON CONFLICT(url) DO UPDATE SET label = COALESCE(NULLIF(excluded.label, ''), watches.label)""",
-            (url, label or domain_of(url)),
-        )
-        conn.commit()
-    return {"ok": True, "url": url, "label": label or domain_of(url)}
+        with conn:
+            conn.execute(
+                """INSERT INTO watches(url, label, etag, last_modified, content_sha, archive_ref, last_preview, checked_at)
+                   VALUES (?, ?, '', '', '', '', '', 0.0)
+                   ON CONFLICT(url) DO UPDATE SET label = CASE WHEN ? != '' THEN ? ELSE watches.label END""",
+                (url, insert_label, explicit_label, explicit_label),
+            )
+        row = conn.execute("SELECT label FROM watches WHERE url = ?", (url,)).fetchone()
+        persisted_label = str(row[0]) if row else insert_label
+    return {"ok": True, "url": url, "label": persisted_label}
+
+
+def watch_touch_304(url: str, *, etag: str = "", last_modified: str = "", db_path: str | Path | None = None) -> None:
+    """Refresh `checked_at` and validators on HTTP 304 without clobbering stored digest or archive ref."""
+    conn = _connect(_db_path(db_path))
+    with _STATE_LOCK:
+        with conn:
+            conn.execute(
+                """UPDATE watches
+                   SET checked_at = ?,
+                       etag = CASE WHEN ? != '' THEN ? ELSE etag END,
+                       last_modified = CASE WHEN ? != '' THEN ? ELSE last_modified END
+                   WHERE url = ?""",
+                (time.time(), etag, etag, last_modified, last_modified, url),
+            )
 
 
 def watch_list(*, db_path: str | Path | None = None) -> list[dict[str, Any]]:

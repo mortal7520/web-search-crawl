@@ -25,8 +25,9 @@ class BanditRouter:
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.execute(f"PRAGMA journal_mode={sqlite_journal_mode(self.db_path)}")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS bandit_arms (
@@ -39,7 +40,6 @@ class BanditRouter:
             )
             """
         )
-        conn.commit()
         return conn
 
     def _decay(self, val: float, dt: float) -> float:
@@ -62,18 +62,24 @@ class BanditRouter:
         try:
             with _LOCK:
                 with contextlib.closing(self._connect()) as conn:
-                    row = conn.execute("SELECT pulls, reward_sum, updated_at FROM bandit_arms WHERE bucket = ? AND arm = ?", (bucket, arm)).fetchone()
-                    if row:
-                        dt = max(0.0, now - float(row[2]))
-                        pulls = self._decay(float(row[0]), dt) + 1.0
-                        rsum = self._decay(float(row[1]), dt) + reward
-                    else:
-                        pulls, rsum = 1.0, reward
-                    conn.execute(
-                        "INSERT OR REPLACE INTO bandit_arms(bucket, arm, pulls, reward_sum, updated_at) VALUES (?, ?, ?, ?, ?)",
-                        (bucket, arm, pulls, rsum, now),
-                    )
-                    conn.commit()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute("SELECT pulls, reward_sum, updated_at FROM bandit_arms WHERE bucket = ? AND arm = ?", (bucket, arm)).fetchone()
+                        if row:
+                            dt = max(0.0, now - float(row[2]))
+                            pulls = self._decay(float(row[0]), dt) + 1.0
+                            rsum = self._decay(float(row[1]), dt) + reward
+                        else:
+                            pulls, rsum = 1.0, reward
+                        conn.execute(
+                            "INSERT OR REPLACE INTO bandit_arms(bucket, arm, pulls, reward_sum, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            (bucket, arm, pulls, rsum, now),
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            conn.execute("ROLLBACK")
+                        raise
         except Exception:
             pass
         return reward

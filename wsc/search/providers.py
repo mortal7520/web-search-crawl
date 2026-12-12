@@ -52,9 +52,13 @@ _URL_SCHEME_STOP = frozenset({
 })
 
 
+_SEARCH_OP_RE = re.compile(r"\b(?:site|inurl|intitle|filetype|ext|cache):[^\s]+", re.I)
+
+
 def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform: str = "web") -> list[dict[str, Any]]:
     is_cjk = is_cjk_query(query)
-    q_tokens = {t for t in _ASCII_TOK_RE.findall((query or "").lower()) if t not in _URL_SCHEME_STOP}
+    semantic_query = _SEARCH_OP_RE.sub(" ", query or "")
+    q_tokens = {t for t in _ASCII_TOK_RE.findall(semantic_query.lower()) if t not in _URL_SCHEME_STOP}
     out: list[dict[str, Any]] = []
     for r in rows:
         url = str(r.get("url") or r.get("href") or r.get("link") or "").strip()
@@ -79,7 +83,7 @@ def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform:
             if len(non_ws) >= 12:
                 cjk_ratio = len(_CJK_RE.findall(non_ws)) / len(non_ws)
                 if cjk_ratio > 0.55:
-                    sample_tokens = set(_ASCII_TOK_RE.findall(f"{sample} {host} {sp.path}".lower()))
+                    sample_tokens = set(_ASCII_TOK_RE.findall(f"{sample} {sp.path}".lower()))
                     if not q_tokens or not (q_tokens & sample_tokens):
                         continue
         out.append({"title": title, "url": scrub_credentials(url), "snippet": snippet, "source": source, "platform": platform})
@@ -341,11 +345,11 @@ _ARXIV_STOP = frozenset({
 
 
 def search_arxiv(query: str, limit: int = 10, *, timeout: float = 12.0, cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
-    """Zero-key first-party academic search via official arXiv Atom API routed through SSRF-pinned `fetch_http`."""
+    """Zero-key first-party academic search via official arXiv Atom API routed through SSRF-pinned `fetch_http` (supports Unicode terms)."""
     q = (query or "").strip()
     if not q or (cancel_event is not None and cancel_event.is_set()):
         return []
-    raw_terms = [t for t in re.findall(r"[A-Za-z0-9_-]{2,}", q) if t.upper() not in {"AND", "OR", "NOT"}]
+    raw_terms = [t for t in re.findall(r"[A-Za-z0-9_-]{2,}|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]{2,}", q) if t.upper() not in {"AND", "OR", "NOT"}]
     terms = [t for t in raw_terms if t.lower() not in _ARXIV_STOP][:8] or raw_terms[:8]
     if not terms:
         return []

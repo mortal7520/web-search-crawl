@@ -15,7 +15,11 @@ import (
 	"time"
 )
 
-const versionJSON = `{"version":"4.2.0","cli":"wsc-go"}`
+const (
+	wscVersion            = "4.2.0"
+	daemonProtocolVersion = 2
+	versionJSON           = `{"version":"4.2.0","cli":"wsc-go"}`
+)
 
 var daemonSafeCmds = map[string]bool{
 	"fetch":     true,
@@ -45,11 +49,15 @@ var daemonBypassExactEnv = map[string]bool{
 	"ALL_PROXY":           true,
 	"NO_PROXY":            true,
 	"PYTEST_CURRENT_TEST": true,
+	"CUA_DRIVER_BIN":      true,
+	"CUA_DRIVER_SOCKET":   true,
 }
 
 type daemonState struct {
-	Port  int    `json:"port"`
-	Token string `json:"token"`
+	Port            int    `json:"port"`
+	Token           string `json:"token"`
+	Version         string `json:"version"`
+	ProtocolVersion int    `json:"protocol_version"`
 }
 
 type daemonRunReq struct {
@@ -69,7 +77,17 @@ func appRoot() string {
 		return v
 	}
 	if runtime.GOOS == "windows" {
-		return `D:\Apps\WebSearchCrawl`
+		if _, err := os.Stat(`D:\Apps`); err == nil {
+			return `D:\Apps\WebSearchCrawl`
+		}
+		if _, err := os.Stat(`D:\`); err == nil {
+			return `D:\Apps\WebSearchCrawl`
+		}
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			return filepath.Join(localApp, "WebSearchCrawl")
+		}
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, ".web-search-crawl")
 	}
 	if _, err := os.Stat("/mnt/d/Apps/WebSearchCrawl"); err == nil {
 		return "/mnt/d/Apps/WebSearchCrawl"
@@ -147,8 +165,6 @@ func hasDaemonBypassEnv() bool {
 		if daemonBypassExactEnv[key] ||
 			strings.HasPrefix(key, "WSC_") ||
 			strings.HasPrefix(key, "CLOUDFLARE_") ||
-			strings.HasPrefix(key, "CUA_DRIVER_") ||
-			strings.HasPrefix(key, "EGO_LITE_") ||
 			strings.HasSuffix(key, "_DISABLED") ||
 			strings.HasSuffix(key, "_API_KEY") {
 			return true
@@ -157,21 +173,14 @@ func hasDaemonBypassEnv() bool {
 	return false
 }
 
-func hasMemoryIngestPositional(args []string) bool {
-	skipNext := false
-	for _, a := range args {
-		if skipNext {
-			skipNext = false
-			continue
+func isMemoryIngestInvocation(args []string) bool {
+	if len(args) == 0 || args[0] != "memory" {
+		return false
+	}
+	for _, a := range args[1:] {
+		if a == "ingest" {
+			return true
 		}
-		if a == "--url" || a == "--title" || a == "--prefix" || a == "--limit" {
-			skipNext = true
-			continue
-		}
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		return true
 	}
 	return false
 }
@@ -195,7 +204,8 @@ func tryWarmDaemon(args []string) (int, bool) {
 			return 0, false
 		}
 	}
-	if args[0] == "memory" && len(args) >= 2 && args[1] == "ingest" && !hasMemoryIngestPositional(args[2:]) {
+	// Route all `memory ingest` invocations directly so argparse variations and piped stdin never diverge.
+	if isMemoryIngestInvocation(args) {
 		return 0, false
 	}
 	statePath := filepath.Join(appRoot(), "state", daemonStateFileName())
@@ -205,6 +215,9 @@ func tryWarmDaemon(args []string) (int, bool) {
 	}
 	var st daemonState
 	if err := json.Unmarshal(rawState, &st); err != nil || st.Port <= 0 || st.Token == "" {
+		return 0, false
+	}
+	if st.ProtocolVersion != daemonProtocolVersion || (st.Version != "" && st.Version != wscVersion) {
 		return 0, false
 	}
 	wd, _ := os.Getwd()
@@ -219,7 +232,7 @@ func tryWarmDaemon(args []string) (int, bool) {
 	}
 	_ = probeConn.Close()
 	client := &http.Client{
-		Timeout: 65 * time.Second,
+		Timeout: 180 * time.Second,
 		Transport: &http.Transport{
 			Proxy:       nil,
 			DialContext: (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext,
@@ -239,7 +252,7 @@ func tryWarmDaemon(args []string) (int, bool) {
 		return 1, true
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusServiceUnavailable {
 		return 0, false
 	}
 	if resp.StatusCode != http.StatusOK {

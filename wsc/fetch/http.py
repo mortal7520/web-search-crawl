@@ -17,7 +17,7 @@ from typing import Any
 from wsc.fetch.distill import distill_response, find_alternate_markdown_url, parse_content_signals, parse_rsc_flight
 from wsc.kernel.archive import write_response
 from wsc.kernel.cache import cached_http_get
-from wsc.kernel.config import run_async
+from wsc.kernel.config import decode_http_bytes, run_async
 from wsc.kernel.models import Page
 from wsc.kernel.net_guard import NetGuardError, scrub_credentials, strip_cross_origin_headers, validate_public_url
 
@@ -44,6 +44,7 @@ class _SessionPool:
 
     def __init__(self, max_size: int = 16, *, max_uses: int = 50, max_age_sec: float = 900.0) -> None:
         self._pool: queue.LifoQueue[_SessionUnit] = queue.LifoQueue(maxsize=max_size)
+        self._sem = threading.Semaphore(max(1, int(max_size)))
         self._lock = threading.Lock()
         self._idx = 0
         self._max_uses = max_uses
@@ -88,46 +89,48 @@ class _SessionPool:
                     sess.close()
             return
 
-        unit: _SessionUnit | None = None
-        while True:
-            try:
-                cand = self._pool.get_nowait()
-            except queue.Empty:
-                break
-            if cand.is_usable():
-                unit = cand
-                break
-            self._inc_retired()
-            with contextlib.suppress(Exception):
-                cand.sess.close()
-        if unit is None:
-            unit = self._new_unit()
-        unit.uses += 1
-
-        def _mark_retire() -> None:
-            unit.error_score += 3
-
-        failed = True
-        try:
-            yield unit.sess, _mark_retire
-            failed = False
-        finally:
-            if failed or not unit.is_usable():
+        with self._sem:
+            unit: _SessionUnit | None = None
+            while True:
+                try:
+                    cand = self._pool.get_nowait()
+                except queue.Empty:
+                    break
+                if cand.is_usable():
+                    unit = cand
+                    break
                 self._inc_retired()
                 with contextlib.suppress(Exception):
-                    unit.sess.close()
-            else:
-                with contextlib.suppress(Exception):
-                    unit.sess.cookies.clear()
-                    if pinned := getattr(unit.sess, "_wsc_pinned", None):
-                        unit.sess._wsc_unpin = list(dict.fromkeys([*(getattr(unit.sess, "_wsc_unpin", None) or []), *pinned]))
-                        unit.sess._wsc_pinned = []
-                    unit.sess.curl_options.pop(CurlOpt.RESOLVE, None)
-                try:
-                    self._pool.put_nowait(unit)
-                except queue.Full:
+                    cand.sess.close()
+            if unit is None:
+                unit = self._new_unit()
+            unit.uses += 1
+
+            def _mark_retire() -> None:
+                unit.error_score += 3
+
+            failed = True
+            try:
+                yield unit.sess, _mark_retire
+                failed = False
+            finally:
+                if failed or not unit.is_usable():
+                    self._inc_retired()
                     with contextlib.suppress(Exception):
                         unit.sess.close()
+                else:
+                    with contextlib.suppress(Exception):
+                        unit.sess.cookies.clear()
+                        if pinned := getattr(unit.sess, "_wsc_pinned", None):
+                            unit.sess._wsc_unpin = list(dict.fromkeys([*(getattr(unit.sess, "_wsc_unpin", None) or []), *pinned]))
+                            unit.sess._wsc_pinned = []
+                        unit.sess.curl_options.pop(CurlOpt.RESOLVE, None)
+                    try:
+                        self._pool.put_nowait(unit)
+                    except queue.Full:
+                        self._inc_retired()
+                        with contextlib.suppress(Exception):
+                            unit.sess.close()
 
     def close_all(self) -> None:
         while True:
@@ -143,14 +146,41 @@ _H2_POOL = _SessionPool()
 atexit.register(_H2_POOL.close_all)
 
 
-def fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, proxy: str | None = None, private: bool = False) -> Page:
-    """Hardened Rust `wreq` HTTP/2+3 fetcher: manual per-hop redirect SSRF check, header stripping, timeout, and 8 MiB cap."""
+def _decode_header_atom(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return bytes(val).decode("latin-1", "replace")
+    return str(val)
+
+
+def _extract_wreq_headers(hdrs_obj: Any) -> dict[str, str]:
+    """Extract headers from `wreq` `HeaderMap` (directly iterable yielding `memoryview` pairs, no `.items()`) or dict."""
+    out: dict[str, str] = {}
+    if hdrs_obj is None:
+        return out
+    pairs = hdrs_obj.items() if hasattr(hdrs_obj, "items") else hdrs_obj
+    with contextlib.suppress(Exception):
+        for k, v in pairs:
+            out[_decode_header_atom(k).lower()] = _decode_header_atom(v)
+    return out
+
+
+def fetch_wreq(
+    url: str,
+    *,
+    timeout: float,
+    headers: dict[str, str] | None,
+    proxy: str | None = None,
+    private: bool = False,
+    prefer_html: bool = False,
+) -> Page:
+    """Hardened Rust `wreq` HTTP/2+3 fetcher: per-hop SSRF check, real HeaderMap decoding, unified timeout over streaming, trailer safety, and 8 MiB cap."""
     t0 = time.perf_counter()
     p = Page(url=url, engine="http:wreq_rust")
     if proxy:
         p.error = "rejected: wreq direct path does not accept custom proxy; use http/curl_cffi"
         return p
-    base_hdrs = {"Accept": "text/markdown, text/html;q=0.9, */*;q=0.8", **(headers or {})}
+    default_accept = "text/html, application/xhtml+xml;q=0.9, */*;q=0.8" if prefer_html else "text/markdown, text/html;q=0.9, */*;q=0.8"
+    base_hdrs = {"Accept": default_accept, **(headers or {})}
 
     try:
         async def _go() -> tuple[int, str, dict[str, str], bytes]:
@@ -165,60 +195,62 @@ def fetch_wreq(url: str, *, timeout: float, headers: dict[str, str] | None, prox
                 raise NetGuardError("wreq DnsOptions.add_resolve unavailable (fail-closed)", state="network_policy_rejected")
             cur = url
             seed_origin: tuple[str, str, int] | None = None
-            for hop in range(7):
-                cur, ips = validate_public_url(cur, allow_private=private)
-                sp = urllib.parse.urlsplit(cur)
-                sch, host = sp.scheme.lower(), (sp.hostname or "").strip("[]").lower()
-                port = sp.port or (443 if sch == "https" else 80)
-                origin = (sch, host, port)
-                if hop == 0 or seed_origin is None:
-                    seed_origin = origin
-                hop_hdrs = strip_cross_origin_headers(base_hdrs, origin, seed_origin)
-                client_kw: dict[str, Any] = {"emulation": emu, "redirect": policy.none()}
-                if not private and ips and dns_cls is not None:
-                    dns_opts = dns_cls()
-                    dns_opts.add_resolve(host, [ips[0]])
-                    client_kw["dns_options"] = dns_opts
-                client = wreq.Client(**client_kw)
-                resp = await asyncio.wait_for(client.get(cur, headers=hop_hdrs), timeout=timeout)
-                st = resp.status.as_int() if hasattr(resp.status, "as_int") else int(resp.status)
-                rh: dict[str, str] = {}
-                with contextlib.suppress(Exception):
-                    for k, v in resp.headers.items():
-                        rh[str(k).lower()] = v.decode("latin-1", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
-                loc = rh.get("location")
-                if 300 <= st < 400 and loc:
-                    cur = urllib.parse.urljoin(cur, loc.strip())
-                    continue
-                clen = getattr(resp, "content_length", None)
-                if isinstance(clen, int) and clen > _MAX_BYTES:
-                    raise NetGuardError("Response exceeded 8 MiB limit", state="body_limit")
-                if hasattr(resp, "stream"):
-                    chunks: list[bytes] = []
-                    total = 0
-                    async for ch in resp.stream():
-                        b = bytes(ch)
-                        total += len(b)
-                        if total > _MAX_BYTES:
+            async with asyncio.timeout(max(0.05, float(timeout))):
+                for hop in range(7):
+                    cur, ips = validate_public_url(cur, allow_private=private)
+                    sp = urllib.parse.urlsplit(cur)
+                    sch, host = sp.scheme.lower(), (sp.hostname or "").strip("[]").lower()
+                    port = sp.port or (443 if sch == "https" else 80)
+                    origin = (sch, host, port)
+                    if hop == 0 or seed_origin is None:
+                        seed_origin = origin
+                    hop_hdrs = strip_cross_origin_headers(base_hdrs, origin, seed_origin)
+                    client_kw: dict[str, Any] = {"emulation": emu, "redirect": policy.none()}
+                    if not private and ips and dns_cls is not None:
+                        dns_opts = dns_cls()
+                        dns_opts.add_resolve(host, [ips[0]])
+                        client_kw["dns_options"] = dns_opts
+                    client = wreq.Client(**client_kw)
+                    resp = await client.get(cur, headers=hop_hdrs)
+                    st = resp.status.as_int() if hasattr(resp.status, "as_int") else int(resp.status)
+                    rh = _extract_wreq_headers(getattr(resp, "headers", None))
+                    loc = rh.get("location")
+                    if 300 <= st < 400 and loc:
+                        cur = urllib.parse.urljoin(cur, loc.strip())
+                        continue
+                    clen = getattr(resp, "content_length", None)
+                    if isinstance(clen, int) and clen > _MAX_BYTES:
+                        raise NetGuardError("Response exceeded 8 MiB limit", state="body_limit")
+                    if hasattr(resp, "stream"):
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for ch in resp.stream():
+                            if isinstance(ch, (bytes, bytearray, memoryview)):
+                                b = bytes(ch)
+                                total += len(b)
+                                if total > _MAX_BYTES:
+                                    raise NetGuardError("Response exceeded 8 MiB limit", state="body_limit")
+                                chunks.append(b)
+                            else:
+                                # HTTP/2+3 trailer HeaderMap frame: merge metadata without corrupting body bytes
+                                rh.update(_extract_wreq_headers(ch))
+                        raw = b"".join(chunks)
+                    elif hasattr(resp, "bytes"):
+                        raw = bytes(await resp.bytes())
+                        if len(raw) > _MAX_BYTES:
                             raise NetGuardError("Response exceeded 8 MiB limit", state="body_limit")
-                        chunks.append(b)
-                    raw = b"".join(chunks)
-                elif hasattr(resp, "bytes"):
-                    raw = bytes(await asyncio.wait_for(resp.bytes(), timeout=timeout))
-                    if len(raw) > _MAX_BYTES:
-                        raise NetGuardError("Response exceeded 8 MiB limit", state="body_limit")
-                else:
-                    raw = (await asyncio.wait_for(resp.text(), timeout=timeout)).encode("utf-8", "replace")
-                    if len(raw) > _MAX_BYTES:
-                        raise NetGuardError("Response exceeded 8 MiB limit", state="body_limit")
-                final_u = str(getattr(resp, "url", cur) or cur)
-                validate_public_url(final_u, allow_private=private)
-                return st, final_u, rh, raw
-            raise NetGuardError("redirect_limit", state="redirect_limit")
+                    else:
+                        raw = (await resp.text()).encode("utf-8", "replace")
+                        if len(raw) > _MAX_BYTES:
+                            raise NetGuardError("Response exceeded 8 MiB limit", state="body_limit")
+                    final_u = str(getattr(resp, "url", cur) or cur)
+                    validate_public_url(final_u, allow_private=private)
+                    return st, final_u, rh, raw
+                raise NetGuardError("redirect_limit", state="redirect_limit")
 
         status, final_url, resp_hdrs, raw = run_async(_go())
         ctype = resp_hdrs.get("content-type", "").lower()
-        body = raw.decode("utf-8", errors="replace")
+        body = decode_http_bytes(raw, ctype)
         p.url, p.status = final_url, status
         p.meta.update({"content_type": ctype, "final_url": final_url, "content_signals": parse_content_signals(resp_hdrs)})
         title, md, links, is_edge = distill_response(body, content_type=ctype, base_url=final_url)
@@ -306,10 +338,14 @@ def fetch_http(
     follow_alt_md: bool = True,
     use_gpu_clean: bool = False,
     probe_rsc: bool = True,
+    prefer_html: bool = False,
 ) -> Page:
     t0 = time.perf_counter()
     p = Page(url=url, engine="http")
-    base_hdrs = {"Accept": "text/markdown, text/html;q=0.9, */*;q=0.8", **(headers or {})}
+    default_accept = "text/html, application/xhtml+xml;q=0.9, */*;q=0.8" if prefer_html else "text/markdown, text/html;q=0.9, */*;q=0.8"
+    base_hdrs = {"Accept": default_accept, **(headers or {})}
+    if prefer_html:
+        follow_alt_md = False
     final_holder = [url]
 
     def _raw_h2_send(req_hdrs: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
@@ -370,7 +406,7 @@ def fetch_http(
         cur = str(resp_hdrs.get("x-wsc-final-url") or final_holder[0] or url)
         ctype = resp_hdrs.get("content-type", "").lower()
         sig = parse_content_signals(resp_hdrs)
-        body = raw.decode("utf-8", errors="replace")
+        body = decode_http_bytes(raw, ctype)
         p.url = cur
         p.status = status
         p.engine = "http:hishel_cache" if cache_info.get("cache_hit") else "http:curl_cffi_h2"
@@ -426,10 +462,24 @@ def fetch_http(
             p.meta["edge_markdown"] = True
         elif "html" in ctype or not ctype:
             p.html = body
-        if record_warc is not None and sig.get("allow_cache", True):
-            with contextlib.suppress(Exception):
-                write_response(record_warc, url=cur, status=status, body=raw, headers=resp_hdrs)
-        if status >= 400:
+        if record_warc is not None:
+            if not sig.get("allow_cache", True):
+                p.meta["warc_recorded"] = False
+                p.meta["warc_skipped_policy"] = True
+            else:
+                try:
+                    written = write_response(record_warc, url=cur, status=status, body=raw, headers=resp_hdrs)
+                    p.meta["warc_recorded"] = written is not None
+                    if written is None:
+                        p.meta["warc_error"] = "warc_io module disabled"
+                        if not p.error:
+                            p.error = "warc_write_failed: warc_io module disabled"
+                except Exception as wexc:
+                    p.meta["warc_recorded"] = False
+                    p.meta["warc_error"] = scrub_credentials(f"{type(wexc).__name__}: {wexc}")
+                    if not p.error:
+                        p.error = scrub_credentials(f"warc_write_failed: {type(wexc).__name__}: {wexc}")
+        if status >= 400 and not p.error:
             p.error = f"HTTP {status}"
     except NetGuardError as exc:
         p.error = scrub_credentials(f"{exc.state}: {exc.reason}")
@@ -532,8 +582,9 @@ def discover_llms_txt(
 
     links: list[dict[str, str]] = []
     seen: set[str] = set()
+    link_base = llms_page.url or f"{origin}/llms.txt"
     for title, href in _MD_LINK_RE.findall(llms_text):
-        ab = urllib.parse.urljoin(f"{origin}/llms.txt", href.strip())
+        ab = urllib.parse.urljoin(link_base, href.strip())
         if not _same_origin(ab, sp.scheme, sp.netloc):
             continue
         try:
@@ -544,16 +595,23 @@ def discover_llms_txt(
             seen.add(safe_u)
             links.append({"title": title.strip(), "url": safe_u})
 
-    shard_cands = [
-        item for item in links
-        if "/_llms/" in item["url"].lower() or item["url"].lower().endswith((".md", ".txt", ".mdx"))
-    ][: max(0, int(max_shards))]
+    shard_cands: list[tuple[str, str]] = []
+    seen_shards: set[str] = set()
+    for item in links:
+        defragged, _ = urllib.parse.urldefrag(item["url"])
+        spath = urllib.parse.urlsplit(defragged).path.lower()
+        if "/_llms/" in spath or spath.endswith((".md", ".txt", ".mdx")):
+            if defragged not in seen_shards:
+                seen_shards.add(defragged)
+                shard_cands.append((item["title"], defragged))
+                if len(shard_cands) >= max(0, int(max_shards)):
+                    break
     shards: list[dict[str, Any]] = []
-    for item in shard_cands:
-        spg = fetch_http(item["url"], timeout=timeout, proxy=proxy, private=private, use_cache=cache_ok, follow_alt_md=False, probe_rsc=False)
+    for title, shard_url in shard_cands:
+        spg = fetch_http(shard_url, timeout=timeout, proxy=proxy, private=private, use_cache=cache_ok, follow_alt_md=False, probe_rsc=False)
         if _is_valid_llms_doc(spg, min_chars=1, scheme=sp.scheme, netloc=sp.netloc):
             shards.append({
-                "title": item["title"],
+                "title": title,
                 "url": spg.url,
                 "chars": len(spg.markdown),
                 "preview": spg.markdown[:600],

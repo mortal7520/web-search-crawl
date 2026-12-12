@@ -19,8 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from wsc import __version__
-from wsc.kernel.config import SRC_ROOT, STATE_DIR, run_cmd
+from wsc.kernel.config import SRC_ROOT, STATE_DIR, file_lock, run_cmd
 from wsc.kernel.net_guard import register_runtime_secret
+
+DAEMON_PROTOCOL_VERSION = 2
 
 DAEMON_SAFE_COMMANDS = frozenset({
     "fetch",
@@ -46,11 +48,22 @@ DAEMON_SAFE_COMMANDS = frozenset({
 _MAX_BODY_BYTES = 256 * 1024
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _SPAWNED_DAEMONS: list[subprocess.Popen[Any]] = []
+_SPAWNED_LOCK = threading.Lock()
+
+
+def _reap_spawned() -> None:
+    """Poll and discard completed background daemon handles so `_SPAWNED_DAEMONS` never leaks."""
+    with _SPAWNED_LOCK:
+        alive: list[subprocess.Popen[Any]] = []
+        for proc in _SPAWNED_DAEMONS:
+            if proc.poll() is None:
+                alive.append(proc)
+        _SPAWNED_DAEMONS[:] = alive
 
 
 def default_state_file() -> Path:
     """Use OS-separated state filenames so Windows and WSL never collide on shared D:/Apps state."""
-    return STATE_DIR / ("daemon.win.json" if os.name == "nt" else "daemon.posix.json")
+    return (STATE_DIR / ("daemon.win.json" if os.name == "nt" else "daemon.posix.json")).resolve()
 
 
 class _ThreadLocalStream:
@@ -182,11 +195,25 @@ class WarmDaemonServer(http.server.ThreadingHTTPServer):
         self.last_activity = time.monotonic()
         self.request_count = 0
         self._in_flight = 0
+        self._shutting_down = False
         self._run_lock = threading.Lock()
         self._meta_lock = threading.Lock()
         self._out_proxy: _ThreadLocalStream | None = None
         self._err_proxy: _ThreadLocalStream | None = None
         super().__init__(("127.0.0.1", int(port)), _DaemonHandler)
+
+    def begin_shutdown(self) -> None:
+        with self._meta_lock:
+            self._shutting_down = True
+
+    def try_admit_request(self) -> bool:
+        with self._meta_lock:
+            if self._shutting_down:
+                return False
+            self._in_flight += 1
+            self.request_count += 1
+            self.last_activity = time.monotonic()
+            return True
 
     def touch(self, delta_flight: int = 0, inc_req: bool = False) -> None:
         with self._meta_lock:
@@ -201,29 +228,24 @@ class WarmDaemonServer(http.server.ThreadingHTTPServer):
 
     def is_idle_expired(self) -> bool:
         with self._meta_lock:
-            return self._in_flight == 0 and (time.monotonic() - self.last_activity) >= self.idle_sec
+            if self._in_flight == 0 and (time.monotonic() - self.last_activity) >= self.idle_sec:
+                self._shutting_down = True
+                return True
+            return False
 
     def execute_cli(self, argv: list[str], cwd: str | None = None) -> dict[str, Any]:
-        from wsc.surfaces.cli import main as cli_main
+        from wsc.surfaces.cli import _build_parser, main as cli_main
 
         if not argv or not isinstance(argv[0], str) or argv[0] not in DAEMON_SAFE_COMMANDS:
             return {"ok": False, "rc": 2, "stdout": "", "stderr": f"command not permitted on warm daemon: {argv[:1]}"}
-        if argv[0] == "memory" and len(argv) >= 2 and argv[1] == "ingest":
-            has_pos = False
-            skip_next = False
-            for a in argv[2:]:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if a in ("--url", "--title", "--prefix", "--limit"):
-                    skip_next = True
-                    continue
-                if a.startswith("-"):
-                    continue
-                has_pos = True
-                break
-            if not has_pos:
-                return {"ok": False, "rc": 2, "stdout": "", "stderr": "memory ingest via stdin must run directly"}
+        if argv[0] == "memory":
+            # Use the real argparse parser so flags before/after `ingest`, abbreviations, or empty `""` never diverge from CLI!
+            try:
+                ns = _build_parser().parse_args(list(argv))
+                if getattr(ns, "action", None) == "ingest" and not str(getattr(ns, "arg", None) or "").strip():
+                    return {"ok": False, "rc": 2, "stdout": "", "stderr": "memory ingest via stdin must run directly"}
+            except SystemExit:
+                pass
         if cwd:
             target = Path(cwd)
             if not target.is_dir():
@@ -308,13 +330,16 @@ class _DaemonHandler(http.server.BaseHTTPRequestHandler):
             return
         srv: WarmDaemonServer = self.server  # type: ignore[assignment]
         if self.path == "/shutdown":
+            srv.begin_shutdown()
             self._send_json(200, {"ok": True, "stopping": True})
             threading.Thread(target=srv.shutdown, daemon=True).start()
             return
         if self.path != "/run":
             self._send_json(404, {"ok": False, "error": "not_found"})
             return
-        srv.touch(delta_flight=1, inc_req=True)
+        if not srv.try_admit_request():
+            self._send_json(503, {"ok": False, "error": "daemon_shutting_down"})
+            return
         try:
             try:
                 clen = int(self.headers.get("Content-Length") or "0")
@@ -341,8 +366,8 @@ class _DaemonHandler(http.server.BaseHTTPRequestHandler):
 
 
 def serve_daemon(*, port: int = 0, idle_sec: float = 120.0, state_file: Path | None = None) -> int:
-    """Run the warm loopback daemon until `/shutdown` or `idle_sec` inactivity auto-exit, draining in-flight work before exit."""
-    sfile = state_file or default_state_file()
+    """Run the warm loopback daemon until `/shutdown` or `idle_sec` inactivity auto-exit, draining admitted work before exit."""
+    sfile = (state_file or default_state_file()).expanduser().resolve()
     token = secrets.token_hex(24)
     register_runtime_secret(token)
     srv = WarmDaemonServer(port, token=token, idle_sec=idle_sec, state_file=sfile)
@@ -360,6 +385,7 @@ def serve_daemon(*, port: int = 0, idle_sec: float = 120.0, state_file: Path | N
             "port": bound_port,
             "token": token,
             "version": __version__,
+            "protocol_version": DAEMON_PROTOCOL_VERSION,
             "idle_sec": srv.idle_sec,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         },
@@ -377,10 +403,11 @@ def serve_daemon(*, port: int = 0, idle_sec: float = 120.0, state_file: Path | N
     try:
         srv.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
-        pass
+        srv.begin_shutdown()
     finally:
         stop_ev.set()
-        drain_deadline = time.monotonic() + 5.0
+        srv.begin_shutdown()
+        drain_deadline = time.monotonic() + 30.0
         while srv.in_flight_count() > 0 and time.monotonic() < drain_deadline:
             time.sleep(0.05)
         srv.server_close()
@@ -395,7 +422,8 @@ def serve_daemon(*, port: int = 0, idle_sec: float = 120.0, state_file: Path | N
 
 def daemon_status(*, state_file: Path | None = None) -> dict[str, Any]:
     """Check whether the warm daemon is alive (never returns token; never deletes state of a live PID)."""
-    sfile = state_file or default_state_file()
+    _reap_spawned()
+    sfile = (state_file or default_state_file()).expanduser().resolve()
     st = _read_state(sfile)
     if not st:
         return {"ok": True, "running": False, "state_file": str(sfile)}
@@ -418,52 +446,54 @@ def daemon_status(*, state_file: Path | None = None) -> dict[str, Any]:
 
 
 def start_daemon_bg(*, idle_sec: float = 120.0, port: int = 0, timeout: float = 10.0, state_file: Path | None = None) -> dict[str, Any]:
-    """Start the warm loopback daemon in a detached background process (idempotent if already running)."""
-    sfile = state_file or default_state_file()
-    cur = daemon_status(state_file=sfile)
-    if cur.get("running"):
-        return {**cur, "already_running": True}
+    """Start the warm loopback daemon in a detached background process (cross-process idempotent under startup lock)."""
+    _reap_spawned()
+    sfile = (state_file or default_state_file()).expanduser().resolve()
+    with file_lock(sfile.with_suffix(".start.lock"), timeout=max(5.0, float(timeout))):
+        cur = daemon_status(state_file=sfile)
+        if cur.get("running"):
+            return {**cur, "already_running": True}
 
-    env = os.environ.copy()
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{SRC_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(SRC_ROOT)
-    cmd = [sys.executable, "-m", "wsc.surfaces.cli", "daemon", "serve", "--idle-sec", str(idle_sec), "--port", str(port)]
-    if state_file is not None:
-        cmd.extend(["--state-file", str(state_file)])
+        env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{SRC_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(SRC_ROOT)
+        cmd = [sys.executable, "-m", "wsc.surfaces.cli", "daemon", "serve", "--idle-sec", str(idle_sec), "--port", str(port), "--state-file", str(sfile)]
 
-    popen_kw: dict[str, Any] = {
-        "cwd": str(SRC_ROOT),
-        "env": env,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if os.name == "nt":
-        popen_kw["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        )
-    else:
-        popen_kw["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **popen_kw)
-    _SPAWNED_DAEMONS.append(proc)
+        popen_kw: dict[str, Any] = {
+            "cwd": str(SRC_ROOT),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kw["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+        else:
+            popen_kw["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kw)
+        with _SPAWNED_LOCK:
+            _SPAWNED_DAEMONS.append(proc)
 
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        st = daemon_status(state_file=sfile)
-        if st.get("running") and not st.get("busy"):
-            return {**st, "started": True}
-        if proc.poll() is not None:
-            break
-        time.sleep(0.1)
-    return {"ok": False, "running": False, "error": "daemon_start_timeout", "state_file": str(sfile)}
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            st = daemon_status(state_file=sfile)
+            if st.get("running") and not st.get("busy"):
+                return {**st, "started": True}
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        return {"ok": False, "running": False, "error": "daemon_start_timeout", "state_file": str(sfile)}
 
 
 def stop_daemon(*, state_file: Path | None = None) -> dict[str, Any]:
     """Gracefully stop a running warm loopback daemon via authenticated `POST /shutdown`."""
-    sfile = state_file or default_state_file()
+    _reap_spawned()
+    sfile = (state_file or default_state_file()).expanduser().resolve()
     st = _read_state(sfile)
     if not st:
         return {"ok": True, "stopped": False, "was_running": False}

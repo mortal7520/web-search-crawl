@@ -24,9 +24,11 @@ def run_honest_bench(*, write_receipt: bool = True) -> dict[str, Any]:
         + "</body></html>"
     )
     t0 = time.perf_counter()
+    last_md = ""
     for _ in range(20):
-        html_to_md(sample_html, "https://bench.example.org/")
+        _, last_md, _ = html_to_md(sample_html, "https://bench.example.org/")
     results["html_to_md_ms_avg"] = round(((time.perf_counter() - t0) * 1000.0) / 20.0, 2)
+    results["html_to_md_ok"] = "Section 39" in last_md
 
     with tempfile.TemporaryDirectory(prefix="wsc-bench-") as td:
         try:
@@ -43,12 +45,13 @@ def run_honest_bench(*, write_receipt: bool = True) -> dict[str, Any]:
 
             ms = MemoryStore(Path(td) / "lance")
             t3 = time.perf_counter()
-            ms.ingest(url="https://bench.example.org/doc", title="Bench", markdown="微服务架构容器内存溢出排查完整指南 " * 25)
+            ing = ms.ingest(url="https://bench.example.org/doc", title="Bench", markdown="微服务架构容器内存溢出排查完整指南 " * 25)
             results["lancedb_ingest_ms"] = round((time.perf_counter() - t3) * 1000.0, 2)
+            results["lancedb_ingest_ok"] = bool(ing.get("ok")) and int(ing.get("chunks") or 0) > 0
             t4 = time.perf_counter()
             sr = ms.search("内存溢出", limit=5, rerank=False)
             results["lancedb_hybrid_search_ms"] = round((time.perf_counter() - t4) * 1000.0, 2)
-            results["lancedb_hits"] = len(sr.get("results") or [])
+            results["lancedb_hits"] = len(sr.get("results") or []) if sr.get("ok") else 0
         finally:
             close_all()
 
@@ -58,10 +61,18 @@ def run_honest_bench(*, write_receipt: bool = True) -> dict[str, Any]:
     results["rrf_rensa_dedup_ms"] = round((time.perf_counter() - t5) * 1000.0, 2)
     results["rrf_unique_count"] = len(fused)
 
+    assertions = {
+        "html_to_md_ok": bool(results.get("html_to_md_ok")),
+        "hishel_cache_hit_ok": bool(results.get("hishel_cache_hit_ok")),
+        "lancedb_ingest_ok": bool(results.get("lancedb_ingest_ok")),
+        "lancedb_hits_ok": int(results.get("lancedb_hits") or 0) > 0,
+        "rrf_unique_ok": int(results.get("rrf_unique_count") or 0) > 0,
+    }
     payload = {
-        "ok": True,
+        "ok": all(assertions.values()),
         "schema_version": "4.2",
         "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "assertions": assertions,
         "metrics": results,
     }
     payload["sha256"] = hashlib.sha256(json.dumps(results, sort_keys=True).encode("utf-8")).hexdigest()[:16]

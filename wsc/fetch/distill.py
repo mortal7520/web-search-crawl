@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import html as _html
 import json
 import re
 import urllib.parse
 from typing import Any
 
 from wsc.gpu import get_sidecar
-from wsc.kernel.config import APP_ROOT, STATE_DIR, find_node, run_cmd, safe_is_file
+from wsc.kernel.config import APP_ROOT, STATE_DIR, find_node, native_sqlite_dir, run_cmd, safe_is_file
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _HREF_RE = re.compile(r'<a\b[^>]*\bhref\s*=\s*["\']([^"\'#][^"\']*)["\']', re.I)
@@ -182,7 +183,10 @@ def parse_rsc_flight(raw: str) -> str:
         if mt:
             byte_len = int(mt.group(2), 16)
             start = pos + mt.end()
-            end = min(total, start + byte_len)
+            if start + byte_len > total:
+                # Truncated T-record: reject incomplete bytes instead of accepting partial payload as complete
+                break
+            end = start + byte_len
             txt = buf[start:end].decode("utf-8", errors="replace").strip()
             if _is_readable_text(re.sub(r"\s+", " ", txt)):
                 chunks.append(txt)
@@ -208,8 +212,16 @@ def _escape_md_cell(val: str) -> str:
     return val.replace("|", "\\|")
 
 
+def _parse_span(attr: str | None) -> int:
+    try:
+        v = int(str(attr or "1").strip())
+        return max(1, min(v, 50))
+    except (TypeError, ValueError):
+        return 1
+
+
 def extract_tables(html: str) -> list[dict[str, Any]]:
-    """Extract HTML `<table>` elements into clean headers/rows (direct children only, avoiding nested duplication) and GFM Markdown."""
+    """Extract HTML `<table>` elements with full `rowspan`/`colspan` grid alignment, explicit header semantics, and GFM Markdown."""
     if not (html or "").strip():
         return []
     out: list[dict[str, Any]] = []
@@ -218,20 +230,23 @@ def extract_tables(html: str) -> list[dict[str, Any]]:
 
         tree = LexborHTMLParser(html)
         for tbl in tree.css("table")[:30]:
-            direct_trs: list[Any] = []
+            direct_trs: list[tuple[bool, Any]] = []
             node = tbl.child
             while node is not None:
                 if node.tag == "tr":
-                    direct_trs.append(node)
+                    direct_trs.append((False, node))
                 elif node.tag in ("thead", "tbody", "tfoot"):
+                    in_thead = node.tag == "thead"
                     sub = node.child
                     while sub is not None:
                         if sub.tag == "tr":
-                            direct_trs.append(sub)
+                            direct_trs.append((in_thead, sub))
                         sub = sub.next
                 node = node.next
-            raw_rows: list[tuple[bool, list[str]]] = []
-            for tr in direct_trs:
+
+            grid: list[list[str | None]] = []
+            row_is_header: list[bool] = []
+            for r_idx, (in_thead, tr) in enumerate(direct_trs):
                 cells: list[Any] = []
                 c = tr.child
                 while c is not None:
@@ -240,23 +255,47 @@ def extract_tables(html: str) -> list[dict[str, Any]]:
                     c = c.next
                 if not cells:
                     continue
-                is_hdr = all(cell.tag == "th" for cell in cells)
-                vals = [re.sub(r"\s+", " ", (cell.text(separator=" ") or "")).strip() for cell in cells]
+                is_hdr = in_thead or all(cell.tag == "th" for cell in cells)
+                while len(grid) <= r_idx:
+                    grid.append([])
+                row_is_header.append(is_hdr)
+                col = 0
+                for cell in cells:
+                    while col < len(grid[r_idx]) and grid[r_idx][col] is not None:
+                        col += 1
+                    val = re.sub(r"\s+", " ", (cell.text(separator=" ") or "")).strip()
+                    attrs = cell.attributes or {}
+                    cspan = _parse_span(attrs.get("colspan"))
+                    rspan = _parse_span(attrs.get("rowspan"))
+                    for dr in range(rspan):
+                        rr = r_idx + dr
+                        while len(grid) <= rr:
+                            grid.append([])
+                        while len(grid[rr]) < col + cspan:
+                            grid[rr].append(None)
+                        for dc in range(cspan):
+                            if grid[rr][col + dc] is None:
+                                grid[rr][col + dc] = val
+                    col += cspan
+
+            norm_rows: list[tuple[bool, list[str]]] = []
+            for idx, raw_row in enumerate(grid):
+                vals = ["" if v is None else v for v in raw_row]
                 if any(vals):
-                    raw_rows.append((is_hdr, vals))
-            if not raw_rows:
+                    is_hdr = row_is_header[idx] if idx < len(row_is_header) else False
+                    norm_rows.append((is_hdr, vals))
+            if not norm_rows:
                 continue
-            max_cols = max(len(r[1]) for r in raw_rows)
-            if max_cols < 2 and len(raw_rows) < 2:
+            max_cols = max(len(r[1]) for r in norm_rows)
+            if max_cols < 2 and len(norm_rows) < 2:
                 continue
-            headers: list[str]
-            body_rows: list[list[str]]
-            if raw_rows[0][0] or len(raw_rows) >= 2:
-                headers = raw_rows[0][1] + [""] * (max_cols - len(raw_rows[0][1]))
-                body_rows = [r[1] + [""] * (max_cols - len(r[1])) for r in raw_rows[1:]]
+            padded = [(h, r + [""] * (max_cols - len(r))) for h, r in norm_rows]
+            if padded[0][0]:
+                headers = padded[0][1]
+                body_rows = [r for _, r in padded[1:]]
             else:
                 headers = [f"col_{i + 1}" for i in range(max_cols)]
-                body_rows = [r[1] + [""] * (max_cols - len(r[1])) for r in raw_rows]
+                body_rows = [r for _, r in padded]
             md_lines = [
                 "| " + " | ".join(_escape_md_cell(h) for h in headers) + " |",
                 "| " + " | ".join("---" for _ in headers) + " |",
@@ -289,7 +328,7 @@ def html_to_md(html: str, base_url: str = "", *, use_gpu_clean: bool = False) ->
     if base_url:
         seen: set[str] = set()
         for raw in _HREF_RE.findall(html)[:300]:
-            ab = urllib.parse.urljoin(base_url, raw.strip())
+            ab = urllib.parse.urljoin(base_url, _html.unescape(raw.strip()))
             if ab.startswith(("http://", "https://")) and ab not in seen:
                 seen.add(ab)
                 links.append(ab)
@@ -374,14 +413,16 @@ def extract_css(
     url: str = "",
     adaptive: bool = False,
     base_selector: str = "",
+    drop_empty: bool = False,
 ) -> dict[str, list[str]] | list[dict[str, str]]:
-    """Extract fields via `Scrapling.Selector` (flat dict or row-scoped list via `base_selector`), pinning adaptive SQLite under `STATE_DIR`."""
+    """Extract fields via `Scrapling.Selector` (flat dict or row-scoped list via `base_selector`), pinning adaptive SQLite to WAL-safe dir."""
     from scrapling.parser import Selector
 
     storage_args: dict[str, Any] = {}
     if adaptive:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        storage_args = {"storage_file": str(STATE_DIR / "scrapling_adaptive.db")}
+        db_dir = native_sqlite_dir(STATE_DIR)
+        db_dir.mkdir(parents=True, exist_ok=True)
+        storage_args = {"storage_file": str(db_dir / "scrapling_adaptive.db")}
     doc = Selector(html, url=url or "https://local.invalid/", adaptive=adaptive, **({"storage_args": storage_args} if storage_args else {}))
     if base_selector.strip():
         base_sel = base_selector.strip()
@@ -393,7 +434,7 @@ def extract_css(
                 nodes = row.css(css)
                 vals = [_node_text(n) for n in nodes]
                 rec[field] = " ".join(v for v in vals if v)
-            if any(rec.values()):
+            if not drop_empty or any(rec.values()):
                 records.append(rec)
         return records
     out: dict[str, list[str]] = {}

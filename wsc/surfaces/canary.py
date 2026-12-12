@@ -49,10 +49,12 @@ def run_canary(
     # 1. Schema & provenance contract check
     mods = load_modules()
     spec_err = last_spec_error()
+    if not spec_err and (not mods or "kernel_core" not in mods):
+        spec_err = "ValueError: missing or empty modules.toml registry"
     tombstones = check_tombstones()
     missing = [k for k, v in mods.items() if v.get("state") == "MISSING_CONTRACT"]
     prov = run_provenance_audit()
-    schema_ok = (not spec_err) and (not tombstones) and (not missing) and bool(prov.get("ok"))
+    schema_ok = bool(mods) and ("kernel_core" in mods) and (not spec_err) and (not tombstones) and (not missing) and bool(prov.get("ok"))
     checks.append({
         "name": "schema_and_provenance",
         "ok": schema_ok,
@@ -85,16 +87,18 @@ def run_canary(
         err = f"{type(exc).__name__}: {exc}"
 
     extracted: list[str] = []
+    extract_err = ""
     if expected_selector and html and not err:
         try:
             res = extract_css(html, selectors={"probe": expected_selector}, url=target_url)
             extracted = list(res.get("probe") or []) if isinstance(res, dict) else []
-        except Exception:
+        except Exception as exc:
+            extract_err = f"extractor_error: {type(exc).__name__}: {exc}"
             extracted = []
 
     sub_ok = (not expected_substring) or (expected_substring.lower() in md.lower())
     need_selector = bool(expected_selector) and (not is_edge_md)
-    sel_ok = sub_ok and (bool(extracted) if need_selector else len(md.strip()) >= 40)
+    sel_ok = (not extract_err) and sub_ok and (bool(extracted) if need_selector else len(md.strip()) >= 40)
     probe_ok = http_ok and sel_ok
     probe_bucket = "" if probe_ok else classify_probe_failure(
         status=status,
@@ -102,6 +106,7 @@ def run_canary(
         markdown=md,
         error=err,
         selector_empty=not sel_ok,
+        schema_invalid=bool(extract_err),
     )
     checks.append({
         "name": "http_distill_selector",
@@ -112,7 +117,7 @@ def run_canary(
         "engine": eng,
         "markdown_chars": len(md),
         "selector_hits": extracted[:3],
-        "error": err,
+        "error": err or extract_err,
     })
     if probe_bucket:
         buckets[probe_bucket].append("http_distill_selector")

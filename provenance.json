@@ -39,7 +39,7 @@
     },
     {
       "module": "distill_rust",
-      "upstream": ["Goldziher/html-to-markdown@3.23.5", "adbar/trafilatura@2.4.0", "kepano/defuddle"],
+      "upstream": ["Goldziher/html-to-markdown@3.23.5", "adbar/trafilatura@2.4.0", "kepano/defuddle@0.15.0"],
       "spdx": "MIT AND Apache-2.0"
     },
     {
@@ -59,7 +59,7 @@
     },
     {
       "module": "browser_pinchtab",
-      "upstream": ["pinchtab/pinchtab"],
+      "upstream": ["pinchtab/pinchtab@0.7.8"],
       "spdx": "MIT"
     },
     {
@@ -81,20 +81,20 @@
       "module": "gpu_vulkan",
       "upstream": [
         "ggml-org/llama.cpp@b12921",
-        "Qwen/Qwen3-Embedding-0.6B-GGUF",
-        "Voodisss/Qwen3-Reranker-0.6B-GGUF-llama_cpp",
-        "Qwen/Qwen3-VL-4B-Instruct-GGUF"
+        "Qwen/Qwen3-Embedding-0.6B-GGUF@Q8_0",
+        "Voodisss/Qwen3-Reranker-0.6B-GGUF-llama_cpp@Q8_0",
+        "Qwen/Qwen3-VL-4B-Instruct-GGUF@Q4_K_M"
       ],
       "spdx": "MIT AND Apache-2.0"
     },
     {
       "module": "search_oss",
-      "upstream": ["deedy5/ddgs@9.16.1", "karust/openserp", "rensa@0.6.0", "steipete/mcporter", "jackwener/opencli"],
+      "upstream": ["deedy5/ddgs@9.16.1", "karust/openserp@0.3.2", "rensa@0.6.0", "steipete/mcporter@0.7.3", "jackwener/opencli@1.8.0"],
       "spdx": "MIT AND Apache-2.0"
     },
     {
       "module": "doc_rust",
-      "upstream": ["pdf_oxide@0.3.78", "docling-project/docling (isolated venv)", "microsoft/markitdown@0.1.9", "yt-dlp/yt-dlp"],
+      "upstream": ["pdf_oxide@0.3.78", "docling-project/docling@2.89.0", "microsoft/markitdown@0.1.9", "yt-dlp/yt-dlp@2026.03.17"],
       "spdx": "MIT AND Unlicense"
     },
     {

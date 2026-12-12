@@ -8,6 +8,7 @@ import contextlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -56,6 +57,25 @@ class VulkanSidecar:
         self._hp: tuple[str, str, int] | None = None
         self._last_used = time.monotonic()
         self._in_flight = 0
+        self._evicting = False
+
+    def is_busy(self) -> bool:
+        with self._lock:
+            return self._in_flight > 0
+
+    def try_evict(self) -> bool:
+        """Atomically stop this sidecar only if zero requests are in-flight."""
+        with self._lock:
+            if self._in_flight > 0:
+                return False
+            self._evicting = True
+            self._terminate_locked()
+        with self._http_lock:
+            if self._conn is not None:
+                with contextlib.suppress(Exception):
+                    self._conn.close()
+                self._conn = None
+        return True
 
     @staticmethod
     def check_model_allowed(model_id: str) -> None:
@@ -94,6 +114,7 @@ class VulkanSidecar:
             cmd.extend(["--mmproj", str(mmproj_path)])
 
         with self._lock:
+            self._evicting = False
             self._terminate_locked()
             fd, err_name = tempfile.mkstemp(prefix=f"wsc-llama-{mode}-", suffix=".log")
             self._err_file = Path(err_name)
@@ -155,6 +176,8 @@ class VulkanSidecar:
             except Exception:
                 with contextlib.suppress(OSError):
                     self._proc.kill()
+                with contextlib.suppress(Exception):
+                    self._proc.wait(timeout=3)
             self._proc = None
         if self._err_file is not None:
             with contextlib.suppress(OSError):
@@ -188,10 +211,10 @@ class VulkanSidecar:
         except Exception:
             return False
 
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post(self, path: str, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         if not self.base_url:
             raise RuntimeError("sidecar not configured")
-        self._last_used = time.monotonic()
+        eff_timeout = float(timeout) if timeout is not None else float(self.timeout)
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         p = urllib.parse.urlsplit(self.base_url)
         scheme = (p.scheme or "http").lower()
@@ -199,7 +222,10 @@ class VulkanSidecar:
         port = p.port or (443 if scheme == "https" else 80)
         full_path = (p.path.rstrip("/") + path) if p.path else path
         with self._lock:
+            if self._evicting:
+                raise RuntimeError("sidecar evicted")
             self._in_flight += 1
+            self._last_used = time.monotonic()
         try:
             with self._http_lock:
                 for attempt in range(2):
@@ -208,8 +234,13 @@ class VulkanSidecar:
                             with contextlib.suppress(Exception):
                                 self._conn.close()
                         cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-                        self._conn = cls(host, port, timeout=self.timeout)
+                        self._conn = cls(host, port, timeout=eff_timeout)
                         self._hp = (scheme, host, port)
+                    else:
+                        self._conn.timeout = eff_timeout
+                        if self._conn.sock is not None:
+                            with contextlib.suppress(OSError):
+                                self._conn.sock.settimeout(eff_timeout)
                     try:
                         self._conn.request("POST", full_path, body=raw, headers={"Content-Type": "application/json", "Connection": "keep-alive"})
                         resp = self._conn.getresponse()
@@ -220,6 +251,8 @@ class VulkanSidecar:
                             self._conn.close()
                             self._conn = None
                         return json.loads(data.decode("utf-8"))
+                    except urllib.error.HTTPError:
+                        raise
                     except (http.client.HTTPException, OSError):
                         if self._conn is not None:
                             with contextlib.suppress(Exception):
@@ -321,20 +354,32 @@ class VulkanSidecar:
         obj = _extract_first_json_object(raw)
         if not obj:
             return {"found": False, "x": 0, "y": 0, "confidence": 0.0, "reason": "unparseable_vlm_output"}
-        found = bool(obj.get("found"))
+        raw_found = obj.get("found")
+        found = raw_found is True
+        reason = str(obj.get("reason") or "")[:160]
         try:
             if not found:
                 px, py = 0, 0
             elif obj.get("x_norm") is not None and obj.get("y_norm") is not None:
-                px = round(float(obj["x_norm"]) * int(width) / 1000.0)
-                py = round(float(obj["y_norm"]) * int(height) / 1000.0)
+                xn, yn = float(obj["x_norm"]), float(obj["y_norm"])
+                if not (math.isfinite(xn) and math.isfinite(yn)):
+                    raise ValueError("non-finite normalized coords")
+                px = round(xn * int(width) / 1000.0)
+                py = round(yn * int(height) / 1000.0)
+            elif obj.get("x") is not None and obj.get("y") is not None:
+                xf, yf = float(obj["x"]), float(obj["y"])
+                if not (math.isfinite(xf) and math.isfinite(yf)):
+                    raise ValueError("non-finite pixel coords")
+                px, py = round(xf), round(yf)
             else:
-                px = round(float(obj.get("x") or 0))
-                py = round(float(obj.get("y") or 0))
+                found, px, py = False, 0, 0
+                reason = reason or "missing_coordinates"
         except (TypeError, ValueError):
             found, px, py = False, 0, 0
+            reason = reason or "invalid_coordinates"
         try:
-            conf = round(max(0.0, min(1.0, float(obj.get("confidence") or 0.0))), 3)
+            cf = float(obj.get("confidence") or 0.0)
+            conf = round(max(0.0, min(1.0, cf)), 3) if math.isfinite(cf) else 0.0
         except (TypeError, ValueError):
             conf = 0.0
         return {
@@ -342,7 +387,7 @@ class VulkanSidecar:
             "x": max(0, min(int(width) - 1, int(px))),
             "y": max(0, min(int(height) - 1, int(py))),
             "confidence": conf,
-            "reason": str(obj.get("reason") or "")[:160],
+            "reason": reason,
         }
 
 
@@ -354,10 +399,14 @@ def _evict_if_vram_tight(needed_mode: str) -> None:
         for k in ("vision", "ocr", "clean", "rerank", "embed"):
             if k != needed_mode and k in _POOL:
                 cand = _POOL[k]
-                if getattr(cand, "_in_flight", 0) > 0:
-                    continue
-                with contextlib.suppress(Exception):
-                    _POOL.pop(k).stop()
+                if hasattr(cand, "try_evict"):
+                    if not cand.try_evict():
+                        continue
+                else:
+                    if getattr(cand, "_in_flight", 0) > 0:
+                        continue
+                    cand.stop()
+                _POOL.pop(k, None)
                 if (f := free_vram_mib()) is None or f >= 2048:
                     break
 
@@ -393,9 +442,17 @@ def get_sidecar(mode: str, *, timeout: float = 30.0) -> VulkanSidecar | None:
     with mlock:
         with _POOL_LOCK:
             cur = _POOL.get(pool_key)
-        if cur is not None and cur.health():
-            cur._last_used = time.monotonic()
-            return cur
+        if cur is not None:
+            if cur.health() or (cur._proc is not None and cur._proc.poll() is None and cur.is_busy()):
+                with cur._lock:
+                    cur.timeout = float(timeout)
+                    cur._last_used = time.monotonic()
+                return cur
+            with _POOL_LOCK:
+                if _POOL.get(pool_key) is cur:
+                    _POOL.pop(pool_key, None)
+            with contextlib.suppress(Exception):
+                cur.stop()
         _evict_if_vram_tight(pool_key)
         sc = VulkanSidecar(timeout=timeout, pool_key=pool_key)
         sc.start(model_path=spec["model_path"], mode=pool_key, model_id=spec["model_id"], mmproj_path=spec.get("mmproj_path"))

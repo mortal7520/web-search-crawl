@@ -111,15 +111,15 @@ def rerank(query: str, rows: list[dict[str, Any]], *, top_k: int = 10) -> tuple[
         return rows[:top_k], "passthrough"
     docs = [f"{r.get('title', '')}. {r.get('snippet', '')}".strip() for r in rows]
 
-    sc = get_sidecar("rerank", timeout=20.0)
-    if sc is not None:
-        try:
+    try:
+        sc = get_sidecar("rerank", timeout=20.0)
+        if sc is not None:
             ranked = sc.rerank(query, docs, top_n=top_k)
             if ranked:
                 out = [{**rows[r["index"]], "score": round(r["score"], 6)} for r in ranked]
                 return out, "rtx_vulkan:Qwen3-Reranker-0.6B"
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         try:

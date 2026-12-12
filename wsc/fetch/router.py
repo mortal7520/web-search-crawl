@@ -12,7 +12,7 @@ from wsc.fetch.browsers_fast import fetch_cf, fetch_obscura, fetch_pinchtab
 from wsc.fetch.browsers_stealth import fetch_camoufox, fetch_cloakbrowser, fetch_scrapling
 from wsc.fetch.distill import is_waf_challenge_shell
 from wsc.fetch.http import fetch_http, fetch_robots_raw, fetch_wreq
-from wsc.kernel.archive import store_markdown_blob
+from wsc.kernel.archive import store_markdown_blob, write_response
 from wsc.kernel.cache import check_robots_txt, get_preferred_engine, record_domain_affinity
 from wsc.kernel.models import Page
 from wsc.kernel.net_guard import NetGuardError, scrub_credentials, validate_public_url
@@ -26,6 +26,33 @@ def _attach_archive_sha(page: Page, *, archive: bool) -> Page:
         if ref:
             page.body_sha = ref
             page.meta["archive_ref"] = ref
+    return page
+
+
+def _maybe_record_warc(page: Page, record_warc: Path | None) -> Page:
+    """Persist WARC record for explicit non-HTTP engines when requested and fail loudly on write errors."""
+    if record_warc is None or page.meta.get("warc_recorded") is not None:
+        return page
+    if not page.ok():
+        return page
+    raw_body = page.html or page.markdown or page.text
+    ctype = "text/html; charset=utf-8" if page.html else str(page.meta.get("content_type") or "text/markdown; charset=utf-8")
+    try:
+        written = write_response(
+            record_warc,
+            url=page.url,
+            status=page.status or 200,
+            body=raw_body.encode("utf-8", errors="replace"),
+            headers={"Content-Type": ctype},
+        )
+        page.meta["warc_recorded"] = written is not None
+        if written is None:
+            page.meta["warc_error"] = "warc_io module disabled"
+            page.error = "warc_write_failed: warc_io module disabled"
+    except Exception as wexc:
+        page.meta["warc_recorded"] = False
+        page.meta["warc_error"] = scrub_credentials(f"{type(wexc).__name__}: {wexc}")
+        page.error = scrub_credentials(f"warc_write_failed: {type(wexc).__name__}: {wexc}")
     return page
 
 
@@ -51,8 +78,9 @@ def _try_shadow_replay(
         record_warc=record_warc,
         exact_path=exact_path,
     )
+    json_parsed = bool(res.get("json_parsed", res.get("data") is not None))
     data = res.get("data")
-    md = _json.dumps(data, ensure_ascii=False, indent=2) if data is not None else str(res.get("raw_preview") or "")
+    md = _json.dumps(data, ensure_ascii=False, indent=2) if json_parsed else str(res.get("raw_preview") or "")
     return Page(
         url=str(res.get("url") or clean_url),
         status=int(res.get("status") or (200 if res.get("ok") else 0)),
@@ -61,7 +89,7 @@ def _try_shadow_replay(
         text=md,
         elapsed_ms=float(res.get("elapsed_ms") or 0.0),
         error="" if res.get("ok") else str(res.get("error") or "shadow_api_replay_failed"),
-        meta={"shadow_api_replay": True, "json_parsed": data is not None},
+        meta={"shadow_api_replay": True, "json_parsed": json_parsed},
     )
 
 
@@ -80,6 +108,7 @@ def fetch(
     archive: bool = True,
     use_gpu_clean: bool = False,
     use_shadow_api: bool = False,
+    prefer_html: bool = False,
 ) -> Page:
     """Unified SSRF-safe entry point with RFC 9111 cache, RFC 9309 robots.txt, domain affinity, explicit proxy/header enforcement, and WAF challenge escalation."""
     try:
@@ -97,28 +126,38 @@ def fetch(
     cache_ok = use_cache and is_module_enabled("cache_watch") and not private and not has_auth and not os.environ.get("PYTEST_CURRENT_TEST")
 
     if eng == "wreq":
-        return _attach_archive_sha(fetch_wreq(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_wreq(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private, prefer_html=prefer_html), record_warc), archive=archive)
     if eng in {"http", "primp"}:
         return _attach_archive_sha(
-            fetch_http(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private, use_cache=cache_ok, record_warc=record_warc, use_gpu_clean=use_gpu_clean),
+            fetch_http(
+                clean_url,
+                timeout=timeout,
+                headers=headers,
+                proxy=proxy,
+                private=private,
+                use_cache=cache_ok,
+                record_warc=record_warc,
+                use_gpu_clean=use_gpu_clean,
+                prefer_html=prefer_html,
+            ),
             archive=archive,
         )
     if eng == "obscura":
-        return _attach_archive_sha(fetch_obscura(clean_url, timeout=timeout, stealth=stealth, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_obscura(clean_url, timeout=timeout, stealth=stealth, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng in {"cf", "cf-browser-run"}:
-        return _attach_archive_sha(fetch_cf(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_cf(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng == "scrapling":
-        return _attach_archive_sha(fetch_scrapling(clean_url, timeout=timeout, stealth=stealth, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_scrapling(clean_url, timeout=timeout, stealth=stealth, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng in {"crawl4ai", "c4ai"}:
-        return _attach_archive_sha(fetch_crawl4ai(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_crawl4ai(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng in {"ego", "ego-lite"}:
-        return _attach_archive_sha(fetch_ego(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_ego(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng == "pinchtab":
-        return _attach_archive_sha(fetch_pinchtab(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_pinchtab(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng in {"cloak", "cloakbrowser"}:
-        return _attach_archive_sha(fetch_cloakbrowser(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_cloakbrowser(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng == "camoufox":
-        return _attach_archive_sha(fetch_camoufox(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_camoufox(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng in {"shadow", "shadow_api"}:
         if headers:
             return Page(url=clean_url, engine="shadow_api:http_replay", error="rejected: shadow replay does not accept arbitrary caller headers")
@@ -160,7 +199,17 @@ def fetch(
             return cand
 
     chain: list[dict[str, Any]] = []
-    p = fetch_http(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private, use_cache=cache_ok, record_warc=record_warc, use_gpu_clean=use_gpu_clean)
+    p = fetch_http(
+        clean_url,
+        timeout=timeout,
+        headers=headers,
+        proxy=proxy,
+        private=private,
+        use_cache=cache_ok,
+        record_warc=record_warc,
+        use_gpu_clean=use_gpu_clean,
+        prefer_html=prefer_html,
+    )
     waf_blocked = is_waf_challenge_shell(p.status, p.html, p.markdown)
     if p.ok() and not waf_blocked and len(p.markdown) >= 120:
         return _attach_archive_sha(p, archive=archive)
@@ -182,7 +231,7 @@ def fetch(
                 cand.meta["fallback_chain"] = chain
                 if cache_ok:
                     record_domain_affinity(clean_url, cand.engine.split(":", 1)[0])
-                return _attach_archive_sha(cand, archive=archive)
+                return _attach_archive_sha(_maybe_record_warc(cand, record_warc), archive=archive)
             chain.append({"engine": name, "status": cand.status, "error": cand.error, "waf_shell": cand_waf})
 
         # Optional Tailnet worker offload (e.g., jdcloud-win) when opted-in via WSC_TAILNET_WORKER_URL
@@ -206,7 +255,9 @@ def fetch(
                 meta={"fallback_chain": chain, "offload": str(remote.get("offload", ""))},
             )
             if rp.ok():
-                return _attach_archive_sha(rp, archive=archive)
+                return _attach_archive_sha(_maybe_record_warc(rp, record_warc), archive=archive)
 
     p.meta["fallback_chain"] = chain
+    if waf_blocked and not p.error:
+        p.error = "waf_challenge_shell"
     return _attach_archive_sha(p, archive=archive)

@@ -63,7 +63,7 @@ def federated_search(
     canon, meta = resolve_platform(platform)
     ckey = _cache_key(q, canon, limit, engines)
     use_disk_cache = cache_ttl > 0 and not os.environ.get("PYTEST_CURRENT_TEST")
-    if use_disk_cache and (cached := get_search_cache(ckey)):
+    if use_disk_cache and (cached := get_search_cache(ckey, max_age=cache_ttl)):
         return {**cached, "cached": True}
 
     if canon != "web":
@@ -202,25 +202,32 @@ def deep_research(
         return {"ok": False, "error": "empty query", "schema_version": schema_version}
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
+    fetch_budget = max(0, int(max_fetch))
     seen_urls: set[str] = set()
     round_logs: list[dict[str, Any]] = []
     all_pages: list[dict[str, Any]] = []
     all_search_hits: list[dict[str, Any]] = []
     cur_query = q
+    last_search_err = ""
 
     for ridx in range(1, n_rounds + 1):
         sres = federated_search(cur_query, platform="web", limit=limit)
-        hits = list(sres.get("results") or [])
+        s_ok = bool(sres.get("ok"))
+        s_err = str(sres.get("error") or "")
+        if not s_ok and s_err:
+            last_search_err = s_err
+        hits = list(sres.get("results") or []) if s_ok else []
         all_search_hits.extend(hits)
         to_fetch: list[str] = []
-        per_round_cap = max(1, max_fetch if ridx == 1 else max(1, max_fetch // 2))
-        for h in hits:
-            u = str(h.get("url") or "")
-            if u and u not in seen_urls:
-                seen_urls.add(u)
-                to_fetch.append(u)
-                if len(to_fetch) >= per_round_cap:
-                    break
+        per_round_cap = 0 if fetch_budget == 0 else (fetch_budget if ridx == 1 else max(1, fetch_budget // 2))
+        if per_round_cap > 0:
+            for h in hits:
+                u = str(h.get("url") or "")
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    to_fetch.append(u)
+                    if len(to_fetch) >= per_round_cap:
+                        break
         fetched: list[dict[str, Any]] = []
         if to_fetch:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
@@ -232,6 +239,8 @@ def deep_research(
         round_logs.append({
             "round": ridx,
             "query": cur_query,
+            "ok": s_ok,
+            "error": s_err,
             "sources": sres.get("sources") or [],
             "hits": len(hits),
             "fetched": len(fetched),
@@ -239,9 +248,28 @@ def deep_research(
         if ridx < n_rounds:
             cur_query = _derive_followup_query(q, fetched)
 
+    any_round_ok = any(r["ok"] for r in round_logs)
     if int(schema_version) <= 1:
-        return {"ok": True, "schema_version": 1, "query": q, "search": {"count": len(all_search_hits), "results": all_search_hits[:limit]}, "fetched": all_pages}
+        out_v1: dict[str, Any] = {
+            "ok": any_round_ok,
+            "schema_version": 1,
+            "query": q,
+            "search": {"count": len(all_search_hits), "results": all_search_hits[:limit]},
+            "fetched": all_pages,
+        }
+        if not any_round_ok:
+            out_v1["error"] = last_search_err or "all search rounds failed"
+        return out_v1
 
+    good_pages = [
+        p for p in all_pages
+        if not p.get("error") and 200 <= int(p.get("status") or 0) < 400 and len((p.get("markdown") or "").strip()) > 0
+    ]
+    failed_fetches = [
+        {"url": p.get("url"), "engine": p.get("engine"), "status": p.get("status"), "error": p.get("error") or "empty_content"}
+        for p in all_pages
+        if p not in good_pages
+    ]
     citations = [
         {
             "index": i,
@@ -252,14 +280,18 @@ def deep_research(
             "chars": len(p.get("markdown") or ""),
             "archive_ref": p.get("body_sha") or (p.get("meta") or {}).get("archive_ref", ""),
         }
-        for i, p in enumerate(all_pages, 1)
+        for i, p in enumerate(good_pages, 1)
     ]
-    return {
-        "ok": True,
+    out_v2: dict[str, Any] = {
+        "ok": any_round_ok,
         "schema_version": 2,
         "query": q,
         "rounds": round_logs,
         "citations": citations,
+        "failed_fetches": failed_fetches,
         "fetched": all_pages,
         "search_hits": all_search_hits[: limit * 2],
     }
+    if not any_round_ok:
+        out_v2["error"] = last_search_err or "all search rounds failed"
+    return out_v2

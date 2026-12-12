@@ -157,6 +157,10 @@ def run_provenance_audit(repo: Path | None = None) -> dict[str, Any]:
             continue
         if not isinstance(upstream, list) or not any(str(u).strip() for u in upstream):
             violations.append({"scope": mod, "issue": "missing or empty upstream list"})
+        else:
+            unpinned = [str(u).strip() for u in upstream if "@" not in str(u) or not str(u).split("@", 1)[1].strip()]
+            if unpinned:
+                violations.append({"scope": mod, "issue": f"unpinned upstream entries (require name@version): {unpinned}"})
         if not is_license_compliant(spdx):
             violations.append({"scope": mod, "issue": f"forbidden SPDX expression: {spdx}"})
         elif allowed_set:
@@ -181,6 +185,26 @@ def _file_sha16(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()[:16] if p.is_file() else ""
 
 
+def _source_tree_fingerprint(root: Path) -> str:
+    """Fast deterministic fingerprint of `wsc/**/*.py` mtimes/sizes + installed distribution set (invalidates cached audit on code or dep edits)."""
+    h = hashlib.sha256()
+    wsc_dir = root / "wsc"
+    if wsc_dir.is_dir():
+        for py in sorted(wsc_dir.rglob("*.py"), key=lambda p: str(p).lower()):
+            try:
+                st = py.stat()
+                h.update(f"{py.relative_to(root).as_posix()}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+            except OSError:
+                continue
+    dist_sig = sorted(
+        f"{(d.metadata.get('Name') or '').lower()}=={d.version}"
+        for d in importlib.metadata.distributions()
+        if d.metadata.get("Name")
+    )
+    h.update(("\n".join(dist_sig)).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
 def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> dict[str, Any]:
     """Run official `tach check` + `tach check-external` + SPDX firewall + provenance.json + module contracts + tombstones + out-of-tree receipt."""
     root = repo or SRC_ROOT
@@ -189,15 +213,20 @@ def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> d
     prov_res = run_provenance_audit(root)
     mods = load_modules(repo_root=root)
     spec_err = last_spec_error()
+    if not spec_err and (not mods or "kernel_core" not in mods):
+        spec_err = "ValueError: missing required baseline module 'kernel_core' in modules.toml"
     resurrected = check_tombstones(repo_root=root)
     missing_contracts = {k: v["missing_paths"] for k, v in mods.items() if v.get("state") == "MISSING_CONTRACT"}
     spec_sha = _file_sha16(root / "modules.toml")
     prov_sha = _file_sha16(root / "provenance.json")
     tach_sha = _file_sha16(root / "tach.toml")
+    src_fp = _source_tree_fingerprint(root)
     report = {
         "ok": bool(tach_res.get("ok"))
         and bool(lic_res.get("ok"))
         and bool(prov_res.get("ok"))
+        and bool(mods)
+        and ("kernel_core" in mods)
         and not spec_err
         and not resurrected
         and not missing_contracts,
@@ -207,6 +236,7 @@ def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> d
         "modules_spec_sha256": spec_sha,
         "provenance_sha256": prov_sha,
         "tach_sha256": tach_sha,
+        "source_deps_sha256": src_fp,
         "spec_error": spec_err,
         "active_modules": sorted(k for k, v in mods.items() if v["state"] == "ACTIVE"),
         "degraded_modules": sorted(k for k, v in mods.items() if v["state"] == "DEGRADED"),
@@ -228,7 +258,7 @@ def run_full_audit(*, write_receipt: bool = True, repo: Path | None = None) -> d
 
 
 def load_or_run_audit(*, max_age_sec: float = 300.0, repo: Path | None = None) -> dict[str, Any]:
-    """Return a fresh out-of-tree `audit_receipt.json` cache when `modules.toml`, `provenance.json`, `tach.toml`, and `repo` are unchanged."""
+    """Return a fresh out-of-tree `audit_receipt.json` cache when configs, `wsc/**/*.py`, installed deps, and `repo` are unchanged."""
     root = repo or SRC_ROOT
     receipt_path = STATUS_DIR / "audit_receipt.json"
     try:
@@ -240,6 +270,7 @@ def load_or_run_audit(*, max_age_sec: float = 300.0, repo: Path | None = None) -
                 and cached.get("modules_spec_sha256") == _file_sha16(root / "modules.toml")
                 and cached.get("provenance_sha256") == _file_sha16(root / "provenance.json")
                 and cached.get("tach_sha256") == _file_sha16(root / "tach.toml")
+                and cached.get("source_deps_sha256") == _source_tree_fingerprint(root)
             ):
                 cached["cached_receipt"] = True
                 return cached

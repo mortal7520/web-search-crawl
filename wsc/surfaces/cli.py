@@ -157,7 +157,7 @@ def _watch_check_one(url: str) -> dict[str, Any]:
     import sqlite3
     from wsc.fetch.router import fetch
     from wsc.kernel.archive import read_markdown_blob
-    from wsc.kernel.cache import _db_path, watch_update
+    from wsc.kernel.cache import _db_path, watch_touch_304, watch_update
 
     hdrs: dict[str, str] = {}
     db = _db_path()
@@ -175,6 +175,8 @@ def _watch_check_one(url: str) -> dict[str, Any]:
 
     pg = fetch(url, engine="auto", headers=hdrs or None, use_cache=False)
     if pg.status == 304:
+        with contextlib.suppress(Exception):
+            watch_touch_304(url, etag=str(pg.meta.get("etag") or ""), last_modified=str(pg.meta.get("last_modified") or ""))
         return {"ok": True, "url": url, "change_status": "same", "changed": False, "not_modified_304": True}
     if not pg.ok():
         return {"url": url, "ok": False, "error": pg.error}
@@ -200,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd in {"fetch", "read"}:
         from wsc.fetch.router import fetch
 
+        fmt = "json" if args.json else args.format
         page = fetch(
             args.url,
             engine=args.engine,
@@ -211,14 +214,21 @@ def main(argv: list[str] | None = None) -> int:
             record_warc=Path(args.warc) if args.warc else None,
             use_gpu_clean=args.gpu_clean,
             use_shadow_api=args.shadow,
+            prefer_html=(fmt == "html"),
         )
-        fmt = "json" if args.json else args.format
         if fmt == "json":
             _dump(page.to_dict())
-        elif fmt == "html":
-            print(page.html if page.ok() else f"ERROR ({page.engine}): {page.error}")
-        else:
-            print(page.markdown if page.ok() else f"ERROR ({page.engine}): {page.error}")
+            return 0 if page.ok() else 1
+        if fmt == "html":
+            if not page.ok():
+                print(f"ERROR ({page.engine}): {page.error}")
+                return 1
+            if not (page.html or "").strip():
+                print(f"ERROR ({page.engine}): html_unavailable: response did not return HTML")
+                return 1
+            print(page.html)
+            return 0
+        print(page.markdown if page.ok() else f"ERROR ({page.engine}): {page.error}")
         return 0 if page.ok() else 1
 
     if args.cmd == "map":
@@ -238,8 +248,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "batch":
         if args.engine == "scrapling":
             from wsc.fetch.browsers_stealth import fetch_batch_stealth
+            from wsc.store.pipeline import attach_ingestion
 
             res = fetch_batch_stealth(args.urls, max_pages=args.concurrency)
+            if args.ingest and res.get("pages"):
+                attach_ingestion(res)
         else:
             from wsc.store.pipeline import crawl_batch
 
@@ -303,9 +316,12 @@ def main(argv: list[str] | None = None) -> int:
         if not args.css and not args.tables:
             _dump({"ok": False, "error": "provide --css JSON and/or --tables"})
             return 2
-        page = fetch(args.url)
+        page = fetch(args.url, prefer_html=True)
         if not page.ok():
             _dump({"ok": False, "error": page.error})
+            return 1
+        if not (page.html or "").strip():
+            _dump({"ok": False, "url": page.url, "error": "html_unavailable: response did not contain HTML for DOM extraction"})
             return 1
         out: dict[str, Any] = {"ok": True, "url": page.url}
         if args.css:
@@ -358,7 +374,14 @@ def main(argv: list[str] | None = None) -> int:
         if not safe_is_file(p):
             _dump({"ok": False, "error": f"file not found: {p}"})
             return 1
-        md = convert_document(p).get("markdown", "") if p.suffix.lower() == ".pdf" else p.read_text(encoding="utf-8", errors="replace")
+        if p.suffix.lower() == ".pdf":
+            conv = convert_document(p)
+            if not conv.get("ok") or not (conv.get("markdown") or "").strip():
+                _dump({"ok": False, "error": str(conv.get("error") or "pdf_conversion_failed"), "file": str(p)})
+                return 1
+            md = str(conv.get("markdown") or "")
+        else:
+            md = p.read_text(encoding="utf-8", errors="replace")
         res = query_toc_tree(md, args.query, top_k=args.top_k, use_gpu_reasoner=args.gpu)
         _dump(res)
         return 0 if res.get("ok", True) else 1
@@ -409,8 +432,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         targets = [args.url] if args.url else [w["url"] for w in watch_list()]
         results = [_watch_check_one(u) for u in targets]
-        _dump({"ok": True, "checked": len(results), "results": results})
-        return 0
+        succeeded = sum(1 for r in results if r.get("ok"))
+        failed = len(results) - succeeded
+        _dump({"ok": failed == 0, "checked": len(results), "succeeded": succeeded, "failed": failed, "results": results})
+        return 0 if failed == 0 else 1
 
     if args.cmd == "warc":
         if args.contract:

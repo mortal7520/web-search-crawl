@@ -36,8 +36,11 @@ def _convert_docling_isolated(path: Path, *, timeout: float = 120.0) -> dict[str
 
 
 def _ocr_pdf_gpu(path: Path, *, max_pages: int = 8) -> dict[str, Any] | None:
-    """Render scanned PDF pages to temp PNGs and transcribe via local loopback RTX GPU OCR (`LightOnOCR-3` / `Qwen3-VL`)."""
-    sc = get_sidecar("ocr", timeout=45.0)
+    """Render scanned PDF pages to temp PNGs and transcribe via local loopback RTX GPU OCR (reporting explicit page coverage)."""
+    try:
+        sc = get_sidecar("ocr", timeout=45.0)
+    except Exception:
+        return None
     if sc is None:
         return None
     try:
@@ -45,22 +48,44 @@ def _ocr_pdf_gpu(path: Path, *, max_pages: int = 8) -> dict[str, Any] | None:
     except Exception:
         return None
     parts: list[str] = []
+    total_pages = 0
+    processed_pages = 0
     try:
         doc = pdfium.PdfDocument(str(path))
-        n = min(len(doc), max(1, int(max_pages)))
+        total_pages = len(doc)
+        n = total_pages if int(max_pages) <= 0 else min(total_pages, int(max_pages))
         with tempfile.TemporaryDirectory(prefix="wsc-ocr-") as td:
             for i in range(n):
                 img_path = Path(td) / f"page_{i + 1}.png"
                 doc[i].render(scale=2.0).to_pil().save(img_path)
                 page_md = sc.ocr_image(img_path)
+                processed_pages += 1
                 if page_md:
                     parts.append(f"<!-- Page {i + 1} -->\n{page_md}")
     except Exception as exc:
-        return {"ok": False, "engine": "rtx_vulkan:gpu_ocr", "path": str(path), "error": str(exc), "markdown": ""}
+        return {
+            "ok": False,
+            "engine": "rtx_vulkan:gpu_ocr",
+            "path": str(path),
+            "total_pages": total_pages,
+            "processed_pages": processed_pages,
+            "truncated": total_pages > processed_pages,
+            "error": str(exc),
+            "markdown": "",
+        }
     if not parts:
         return None
     md = "\n\n".join(parts)
-    return {"ok": True, "engine": "rtx_vulkan:gpu_ocr", "path": str(path), "chars": len(md), "markdown": md}
+    return {
+        "ok": True,
+        "engine": "rtx_vulkan:gpu_ocr",
+        "path": str(path),
+        "chars": len(md),
+        "total_pages": total_pages,
+        "processed_pages": processed_pages,
+        "truncated": total_pages > processed_pages,
+        "markdown": md,
+    }
 
 
 def convert_document(path: str | Path, *, deep: bool = False, ocr: bool = False) -> dict[str, Any]:

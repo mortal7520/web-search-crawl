@@ -65,7 +65,7 @@ def _check_mcp_local_path(raw_path: str) -> tuple[Path | None, str]:
 
 
 def _spill_large_result(prefix: str, payload: dict[str, Any], *, max_chars: int = 24_000, text_field: str = "markdown") -> str:
-    """Protect LLM context windows by scrubbing & spilling oversized payloads cleanly to `OUT_DIR` with a bounded preview."""
+    """Protect LLM context windows by scrubbing & spilling oversized payloads cleanly to `OUT_DIR` with a strictly bounded summary."""
     from wsc.kernel.net_guard import scrub_credentials
 
     raw = scrub_credentials(_j(payload))
@@ -77,20 +77,32 @@ def _spill_large_result(prefix: str, payload: dict[str, Any], *, max_chars: int 
     out_file = OUT_DIR / f"{prefix}_{int(time.time())}_{secrets.token_hex(4)}.json"
     out_file.write_text(raw, encoding="utf-8")
     text_val = scrub_credentials(str(payload.get(text_field) or ""))
-    preview_cap = max(0, min(max_chars // 2, 4000))
+    preview_key = f"{text_field}_preview"
     compact: dict[str, Any] = {
-        **{k: v for k, v in payload.items() if k not in {text_field, "text", "html"}},
         "spilled": True,
         "output_file": str(out_file),
         "total_chars": len(raw),
         f"{text_field}_chars": len(text_val),
-        f"{text_field}_preview": text_val[:preview_cap],
     }
-    if len(_j(compact)) > max_chars:
-        compact.pop("links", None)
-        compact.pop("meta", None)
-        compact[f"{text_field}_preview"] = text_val[: max(0, min(preview_cap, max_chars // 4))]
-    return scrub_credentials(_j(compact))
+    for k in ("ok", "status", "engine", "url", "path", "title", "error"):
+        if k in payload and payload[k] not in (None, ""):
+            v = payload[k]
+            compact[k] = scrub_credentials(str(v))[:160] if isinstance(v, str) else v
+    compact[preview_key] = ""
+    base_len = len(_j(compact))
+    budget = max(0, min(4000, max_chars - base_len - 16))
+    if budget > 0 and text_val:
+        compact[preview_key] = text_val[:budget]
+    out_str = scrub_credentials(_j(compact))
+    if len(out_str) > max_chars:
+        compact.pop("title", None)
+        compact.pop("error", None)
+        compact[preview_key] = ""
+        out_str = scrub_credentials(_j(compact))
+    if len(out_str) > max_chars:
+        minimal = {"spilled": True, "output_file": str(out_file), "total_chars": len(raw)}
+        out_str = json.dumps(minimal, ensure_ascii=False)
+    return out_str
 
 
 @mcp.tool()
@@ -232,7 +244,9 @@ def crawl_watch(action: str = "list", url: str = "", label: str = "") -> str:
     if act == "check":
         targets = [url] if url else [w["url"] for w in watch_list()]
         out = [_watch_check_one(u) for u in targets]
-        return _j({"ok": True, "checked": len(out), "results": out})
+        succeeded = sum(1 for r in out if r.get("ok"))
+        failed = len(out) - succeeded
+        return _j({"ok": failed == 0, "checked": len(out), "succeeded": succeeded, "failed": failed, "results": out})
     return _j({"ok": False, "error": f"unknown action: {act}"})
 
 
@@ -249,8 +263,12 @@ def crawl_batch(urls: list[str], engine: str = "crawl4ai", query: str = "", max_
     """RAM-bounded parallel batch crawl via Crawl4AI MemoryAdaptiveDispatcher or Scrapling AsyncStealthySession."""
     if engine.strip().lower() == "scrapling":
         from wsc.fetch.browsers_stealth import fetch_batch_stealth
+        from wsc.store.pipeline import attach_ingestion
 
-        return _j(fetch_batch_stealth(urls, max_pages=max_concurrency))
+        res = fetch_batch_stealth(urls, max_pages=max_concurrency)
+        if ingest_memory and res.get("pages"):
+            attach_ingestion(res)
+        return _j(res)
     from wsc.store.pipeline import crawl_batch as _crawl_batch
 
     return _j(_crawl_batch(urls, query=query, max_concurrency=max_concurrency, ingest_memory=ingest_memory))

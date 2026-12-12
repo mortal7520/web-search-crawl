@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
 from typing import Any
 
 from wsc.kernel.config import MODELS_DIR, find_bin
+
+_SIZE_TOK_RE = re.compile(r"(?:^|[-_.])(\d+(?:\.\d+)?b)(?:[-_.]|$)", re.I)
 
 BLOCKED_NONCOMMERCIAL_MODELS = frozenset({
     "jinaai/readerlm-v2",
@@ -43,22 +46,58 @@ def find_llama_server() -> Path | None:
     return Path(hit) if hit else None
 
 
+def _match_mmproj(model_file: Path, all_files: list[Path], family_tokens: tuple[str, ...]) -> Path | None:
+    """Match a multimodal projector (`mmproj`) strictly by model family, optional size token, and parent directory."""
+    m_low = model_file.name.lower()
+    m_size = _SIZE_TOK_RE.search(m_low)
+    size_tok = m_size.group(1).lower() if m_size else ""
+    cands: list[tuple[int, Path]] = []
+    for cand in all_files:
+        c_low = cand.name.lower()
+        if "mmproj" not in c_low or not any(tok in c_low for tok in family_tokens):
+            continue
+        c_size = _SIZE_TOK_RE.search(c_low)
+        c_size_tok = c_size.group(1).lower() if c_size else ""
+        if size_tok and c_size_tok and c_size_tok != size_tok:
+            continue
+        score = 0
+        if cand.parent == model_file.parent:
+            score += 4
+        if size_tok and c_size_tok == size_tok:
+            score += 2
+        cands.append((score, cand))
+    if not cands:
+        return None
+    cands.sort(key=lambda pair: (-pair[0], pair[1].name.lower()))
+    if len(cands) > 1 and cands[0][0] == cands[1][0]:
+        return None
+    return cands[0][1]
+
+
 def discover_models(models_dir: Path | None = None) -> dict[str, dict[str, str]]:
-    """Auto-discover verified Apache-2.0/MIT GGUF weights (explicit allowlist; rejects blocked CC-BY-NC files)."""
+    """Auto-discover verified Apache-2.0/MIT GGUF weights (recursive mtime cache, strict projector pairing, CC-BY-NC firewall)."""
     global _MODELS_CACHE
     root = models_dir or MODELS_DIR
     if not root.is_dir():
         return {}
     try:
         root_key = str(root.resolve())
-        dir_mtimes: list[tuple[str, int]] = [(root_key, root.stat().st_mtime_ns)]
-        for sub in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        sig_items: list[tuple[str, int]] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort(key=str.lower)
             try:
-                if sub.is_dir():
-                    dir_mtimes.append((sub.name, sub.stat().st_mtime_ns))
+                sig_items.append((os.path.relpath(dirpath, root), os.stat(dirpath).st_mtime_ns))
             except OSError:
                 continue
-        sig = tuple(dir_mtimes)
+            for fn in sorted(filenames, key=str.lower):
+                if fn.lower().endswith(".gguf"):
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        st = os.stat(fp)
+                        sig_items.append((os.path.relpath(fp, root), st.st_mtime_ns ^ st.st_size))
+                    except OSError:
+                        continue
+        sig = tuple(sig_items)
     except OSError:
         return {}
     with _MODELS_CACHE_LOCK:
@@ -83,13 +122,13 @@ def discover_models(models_dir: Path | None = None) -> dict[str, dict[str, str]]
         elif ("qwen3" in low and "reranker" in low) and "rerank" not in out:
             out["rerank"] = {"model_path": str(p), "model_id": "Voodisss/Qwen3-Reranker-0.6B-GGUF-llama_cpp", "license": "Apache-2.0"}
         elif "lightonocr" in low and "ocr" not in out:
-            mm = next((m for m in files if "mmproj" in m.name.lower() and "lightonocr" in m.name.lower()), None)
+            mm = _match_mmproj(p, files, ("lightonocr",))
             entry = {"model_path": str(p), "model_id": "lightonai/LightOnOCR-GGUF", "license": "Apache-2.0"}
             if mm is not None:
                 entry["mmproj_path"] = str(mm)
             out["ocr"] = entry
         elif ("qwen3vl" in low or "qwen3-vl" in low) and "vision" not in out:
-            mm = next((m for m in files if "mmproj" in m.name.lower() and ("qwen3vl" in m.name.lower() or "qwen3-vl" in m.name.lower() or "vl" in m.name.lower())), None)
+            mm = _match_mmproj(p, files, ("qwen3vl", "qwen3-vl", "qwen3_vl"))
             if mm is not None:
                 out["vision"] = {
                     "model_path": str(p),

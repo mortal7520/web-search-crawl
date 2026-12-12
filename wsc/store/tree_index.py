@@ -12,10 +12,11 @@ from wsc.gpu import get_sidecar
 from wsc.kernel.config import ARCHIVE_DIR
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 
 
 def build_toc_tree(markdown: str, *, doc_id: str = "", title: str = "") -> dict[str, Any]:
-    """Parse a long Markdown document into a nested heading tree with line spans and concise previews."""
+    """Parse a long Markdown document into a nested heading tree (ignoring fenced code comments and preserving preamble)."""
     lines = (markdown or "").splitlines()
     root: dict[str, Any] = {
         "doc_id": doc_id or hashlib.sha256((markdown or "").encode("utf-8")).hexdigest()[:16],
@@ -24,7 +25,18 @@ def build_toc_tree(markdown: str, *, doc_id: str = "", title: str = "") -> dict[
         "nodes": [],
     }
     flat: list[dict[str, Any]] = []
+    fence_char = ""
+    fence_len = 0
     for idx, line in enumerate(lines, 1):
+        if fm := _FENCE_RE.match(line):
+            tok = fm.group(1)
+            if not fence_char:
+                fence_char, fence_len = tok[0], len(tok)
+            elif tok[0] == fence_char and len(tok) >= fence_len:
+                fence_char, fence_len = "", 0
+            continue
+        if fence_char:
+            continue
         if m := _HEADING_RE.match(line):
             flat.append({
                 "id": f"n{len(flat) + 1}",
@@ -37,6 +49,18 @@ def build_toc_tree(markdown: str, *, doc_id: str = "", title: str = "") -> dict[
             })
     if not flat:
         flat.append({"id": "n1", "level": 1, "title": root["title"], "start_line": 1, "end_line": max(1, len(lines)), "summary": "", "children": []})
+    elif flat[0]["start_line"] > 1:
+        pre_text = "\n".join(lines[: flat[0]["start_line"] - 1]).strip()
+        if pre_text:
+            flat.insert(0, {
+                "id": "n0",
+                "level": 1,
+                "title": "Preamble",
+                "start_line": 1,
+                "end_line": flat[0]["start_line"] - 1,
+                "summary": "",
+                "children": [],
+            })
 
     for i, node in enumerate(flat):
         if i + 1 < len(flat):
@@ -99,21 +123,24 @@ def query_toc_tree(
     reasoner = "lexical_toc"
 
     if use_gpu_reasoner and len(nodes) > top_k:
-        sc = get_sidecar("clean", timeout=25.0)
-        if sc is not None:
-            compact = [{"id": n["id"], "title": n["title"], "summary": n["summary"][:120]} for n in nodes[:40]]
-            prompt = (
-                f"Query: {query}\nSelect up to {top_k} section IDs from this document TOC that best answer the query.\n"
-                f"TOC: {json.dumps(compact, ensure_ascii=False)}\n"
-                'Return ONLY JSON: {"ids": ["n1", ...]}'
-            )
-            obj = sc.chat_json(prompt, max_tokens=160)
-            if obj and isinstance(obj.get("ids"), list):
-                by_id = {n["id"]: n for n in nodes}
-                picked = [by_id[i] for i in obj["ids"] if i in by_id]
-                if picked:
-                    chosen = picked[:top_k]
-                    reasoner = "rtx_vulkan:toc_tree"
+        try:
+            sc = get_sidecar("clean", timeout=25.0)
+            if sc is not None:
+                compact = [{"id": n["id"], "title": n["title"], "summary": n["summary"][:120]} for n in nodes[:40]]
+                prompt = (
+                    f"Query: {query}\nSelect up to {top_k} section IDs from this document TOC that best answer the query.\n"
+                    f"TOC: {json.dumps(compact, ensure_ascii=False)}\n"
+                    'Return ONLY JSON: {"ids": ["n1", ...]}'
+                )
+                obj = sc.chat_json(prompt, max_tokens=160)
+                if obj and isinstance(obj.get("ids"), list):
+                    by_id = {n["id"]: n for n in nodes}
+                    picked = [by_id[i] for i in obj["ids"] if i in by_id]
+                    if picked:
+                        chosen = picked[:top_k]
+                        reasoner = "rtx_vulkan:toc_tree"
+        except Exception:
+            pass
 
     sections = []
     for n in chosen:

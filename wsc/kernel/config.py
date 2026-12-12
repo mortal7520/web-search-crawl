@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import concurrent.futures
 import contextlib
 import ctypes
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -114,6 +116,39 @@ def sqlite_journal_mode(db_path: str | Path) -> str:
         if raw.startswith("/mnt/"):
             return "DELETE"
     return "WAL"
+
+
+def native_sqlite_dir(preferred: Path | None = None) -> Path:
+    """Return a WAL-safe directory for third-party SQLite stores (`hishel`, `scrapling`) that hardcode WAL mode."""
+    base = preferred or STATE_DIR
+    if os.name != "nt" and str(base).replace("\\", "/").startswith("/mnt/"):
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        root = Path(xdg) if xdg else (Path.home() / ".cache")
+        return root / "web-search-crawl" / "state"
+    return base
+
+
+_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?([a-zA-Z0-9._-]+)", re.I)
+
+
+def decode_http_bytes(raw: bytes, content_type: str = "") -> str:
+    """Decode HTTP/WARC bytes honoring declared `Content-Type` charset, BOMs, and UTF-8 fallback."""
+    if not raw:
+        return ""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        with contextlib.suppress(UnicodeDecodeError):
+            return raw.decode("utf-16")
+    if m := _CHARSET_RE.search(content_type or ""):
+        enc = m.group(1).strip().strip("\"'")
+        with contextlib.suppress(LookupError, UnicodeDecodeError):
+            codecs.lookup(enc)
+            return raw.decode(enc, errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
 
 
 def find_bin(*names: str, extra: tuple[Path, ...] = ()) -> str | None:
@@ -321,7 +356,8 @@ def file_lock(lock_path: str | Path, *, timeout: float = 15.0):
             fh.close()
 
 
-def kill_process_tree(proc: subprocess.Popen) -> None:
+def kill_process_tree(proc: subprocess.Popen, *, own_process_group: bool = False) -> None:
+    """Terminate child process (and its isolated process group ONLY when child owns a separate PGID)."""
     if os.name == "nt":
         with contextlib.suppress(Exception):
             subprocess.run(
@@ -334,7 +370,10 @@ def kill_process_tree(proc: subprocess.Popen) -> None:
             )
     else:
         with contextlib.suppress(OSError):
-            os.killpg(os.getpgid(proc.pid), 9)
+            pgid = os.getpgid(proc.pid)
+            my_pgid = os.getpgrp()
+            if pgid != my_pgid and (own_process_group or pgid == proc.pid):
+                os.killpg(pgid, 9)
     with contextlib.suppress(OSError):
         proc.kill()
     with contextlib.suppress(Exception):
@@ -352,7 +391,7 @@ def run_cmd(
     cancel_event: threading.Event | None = None,
     allow_shell_shim: bool = False,
 ) -> tuple[int, bytes, bytes]:
-    """Run subprocess with hard timeout, BatBadBut `.cmd`/`.bat` defense, optional cancel_event, output byte caps, and process-tree cleanup."""
+    """Run subprocess with hard timeout (covering stdin write), BatBadBut `.cmd`/`.bat` defense, cancel_event, output caps, and isolated PGID cleanup."""
     if os.name == "nt" and not allow_shell_shim and cmd and str(cmd[0]).strip().lower().endswith((".cmd", ".bat")):
         raise ValueError(f"Refusing to execute Windows shell shim (.cmd/.bat): {cmd[0]}")
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -369,6 +408,7 @@ def run_cmd(
         creationflags=creationflags,
         **popen_kw,
     )
+    deadline = time.monotonic() + max(0.05, float(timeout))
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
 
@@ -383,22 +423,37 @@ def run_cmd(
             with contextlib.suppress(OSError):
                 pipe.close()
 
+    def _feed_stdin(pipe: Any, data: bytes) -> None:
+        try:
+            view = memoryview(data)
+            pos = 0
+            while pos < len(view):
+                written = pipe.write(view[pos : pos + 65536])
+                if not written:
+                    break
+                pos += written
+            pipe.flush()
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
     t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, max_stdout), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, 256 * 1024), daemon=True)
     t_out.start()
     t_err.start()
+    t_in: threading.Thread | None = None
+    if stdin_bytes is not None and proc.stdin is not None:
+        t_in = threading.Thread(target=_feed_stdin, args=(proc.stdin, stdin_bytes), daemon=True)
+        t_in.start()
     try:
-        if stdin_bytes is not None and proc.stdin is not None:
-            with contextlib.suppress(OSError):
-                proc.stdin.write(stdin_bytes)
-                proc.stdin.close()
-        deadline = time.monotonic() + max(1.0, float(timeout))
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout)
             if cancel_event is not None and cancel_event.is_set():
-                kill_process_tree(proc)
+                kill_process_tree(proc, own_process_group=True)
                 raise TimeoutError(f"command cancelled: {cmd[0]}")
             step = min(rem, 0.2) if cancel_event is not None else rem
             try:
@@ -408,9 +463,11 @@ def run_cmd(
                 if cancel_event is None:
                     raise
     except subprocess.TimeoutExpired:
-        kill_process_tree(proc)
+        kill_process_tree(proc, own_process_group=True)
         raise TimeoutError(f"command timed out after {timeout:.1f}s: {cmd[0]}")
     finally:
+        if t_in is not None:
+            t_in.join(timeout=1.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
     return int(proc.returncode or 0), b"".join(out_chunks), b"".join(err_chunks)

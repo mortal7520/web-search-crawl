@@ -98,11 +98,13 @@ def fetch_crawl4ai(
 
     try:
         res = run_async(_run())
-        final_url = str(getattr(res, "url", url) or url)
+        final_url = str(getattr(res, "redirected_url", None) or getattr(res, "url", None) or url)
         validate_public_url(final_url, allow_private=private)
         p.url = final_url
-        p.status = int(getattr(res, "status_code", 200) or 200)
-        if not getattr(res, "success", False):
+        success = bool(getattr(res, "success", False))
+        raw_st = getattr(res, "status_code", None)
+        p.status = int(raw_st) if raw_st is not None else (200 if success else 0)
+        if not success:
             p.error = str(getattr(res, "error_message", "crawl4ai failed"))[:240]
         else:
             p.html = str(getattr(res, "html", "") or "")
@@ -215,11 +217,14 @@ def map_site(
 
 def _format_results(raw_results: list[Any], *, engine: str, private: bool) -> dict[str, Any]:
     pages: list[dict[str, Any]] = []
+    succeeded = 0
+    failed = 0
     for r in raw_results:
-        u = str(getattr(r, "url", "") or "")
+        u = str(getattr(r, "redirected_url", None) or getattr(r, "url", None) or "")
         try:
             validate_public_url(u, allow_private=private, resolve_dns=True)
         except NetGuardError:
+            failed += 1
             continue
         html = str(getattr(r, "html", "") or "")
         md_obj = getattr(r, "markdown", "")
@@ -227,15 +232,30 @@ def _format_results(raw_results: list[Any], *, engine: str, private: bool) -> di
         title, fallback_md, links = html_to_md(html, u)
         if not md:
             md = fallback_md
-        st = int(getattr(r, "status_code", 200) or 200)
-        err = "" if getattr(r, "success", True) else str(getattr(r, "error_message", ""))[:200]
+        success = bool(getattr(r, "success", True))
+        raw_st = getattr(r, "status_code", None)
+        st = int(raw_st) if raw_st is not None else (200 if success else 0)
+        err = "" if success else str(getattr(r, "error_message", "crawl4ai failed"))[:200]
         if not err and st >= 400:
             err = f"HTTP {st}"
+        if not err and st == 0:
+            err = "transport_error"
         pg = Page(url=u, status=st, engine=engine, title=title, markdown=md, text=md, links=links, error=err)
         if tables := getattr(r, "tables", None):
             pg.meta["tables"] = tables[:10]
+        if pg.ok():
+            succeeded += 1
+        else:
+            failed += 1
         pages.append(pg.to_dict())
-    return {"ok": True, "engine": engine, "count": len(pages), "pages": pages}
+    return {
+        "ok": succeeded > 0 and failed == 0,
+        "engine": engine,
+        "count": len(pages),
+        "succeeded": succeeded,
+        "failed": failed,
+        "pages": pages,
+    }
 
 
 def crawl_batch_pages(

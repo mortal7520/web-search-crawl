@@ -27,7 +27,7 @@ const C = __CFG__;
 let TOK = String(process.env.WSC_EGO_TOKEN || '');
 if (!TOK && C.tokenFile) { try { TOK = fs.readFileSync(C.tokenFile, 'utf8').trim(); } catch {} try { fs.unlinkSync(C.tokenFile); } catch {} }
 for (const s of await listTaskSpaces()) if (String(s.name||'').startsWith(C.prefix)) try { await (await taskSpace(s.name)).finish({ keep: [] }); } catch {}
-const sock = net.connect(C.port, '127.0.0.1'), active = new Set();
+const sock = net.connect(C.port, '127.0.0.1'), active = new Set(), byId = new Map();
 let closed = false, idle = null, inFlight = 0, buf = '';
 const BLOCKED_URLS = [
   'file://*', '*://localhost/*', '*://localhost:*/*', '*://*.localhost/*', '*://*.local/*', '*://*.internal/*',
@@ -40,27 +40,39 @@ const BLOCKED_URLS = [
   '*://[fc*/*', '*://[fd*/*', '*://[fe8*/*', '*://[fe9*/*', '*://[fea*/*', '*://[feb*/*',
 ];
 const send = (o) => { if (!closed) try { sock.write(JSON.stringify(o) + '\\n'); } catch {} };
-const stop = async () => { if (closed) return; closed = true; clearTimeout(idle); for (const sp of Array.from(active)) try { await sp.finish({ keep: [] }); } catch {} active.clear(); try { sock.destroy(); } catch {} process.exit(0); };
+const finishSpace = async (space) => { if (!space) return; active.delete(space); try { await space.finish({ keep: [] }); } catch {} };
+const stop = async () => { if (closed) return; closed = true; clearTimeout(idle); for (const sp of Array.from(active)) await finishSpace(sp); active.clear(); byId.clear(); try { sock.destroy(); } catch {} process.exit(0); };
 const bump = () => { clearTimeout(idle); if (inFlight <= 0) idle = setTimeout(stop, 90000); };
+const withDeadline = (p, ms, onTimeout) => new Promise((resolve, reject) => {
+  const t = setTimeout(() => { try { onTimeout && onTimeout(); } catch {} reject(new Error('ego_worker_timeout')); }, ms);
+  Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+});
 const handle = async (r) => {
   if (!TOK || r.token !== TOK) return send({ id: r.id, ok: false, error: 'auth' });
   if (r.cmd === 'quit') { send({ id: r.id, ok: true }); return stop(); }
-  inFlight++; clearTimeout(idle); let space = null;
+  if (r.cmd === 'cancel') { const entry = byId.get(r.cancelId); if (entry) { entry.cancelled = true; await finishSpace(entry.space); } return; }
+  inFlight++; clearTimeout(idle); const entry = { space: null, cancelled: false }; byId.set(r.id, entry);
   try {
-    space = await taskSpace(r.spaceName); active.add(space);
-    const page = space.page('p1');
-    if (!r.allowPrivate) {
-      if (typeof page.cdp !== 'function') throw new Error('ego_fail_closed_no_cdp_api');
-      await page.cdp('Network.enable', {});
-      await page.cdp('Network.setBlockedURLs', { urls: BLOCKED_URLS });
-    }
-    await page.goto(r.url, { timeout: r.timeoutMs });
-    const doc = await page.evaluate(() => { const n = performance.getEntriesByType('navigation')[0]; return { final_url: location.href, title: document.title||'', status: n && typeof n.responseStatus==='number' ? n.responseStatus : 200, html: document.documentElement ? document.documentElement.outerHTML.slice(0, 4000000) : '', text_len: document.body ? (document.body.innerText||'').trim().length : 0 }; });
-    let snapshot = '';
-    if (doc.text_len < 120 && typeof page.snapshot === 'function') try { snapshot = String(await page.snapshot({ scope: 'full_page' })).slice(0, 120000); } catch {}
-    send({ id: r.id, ok: true, ...doc, snapshot });
+    const work = (async () => {
+      const space = await taskSpace(r.spaceName); entry.space = space; active.add(space);
+      if (entry.cancelled) throw new Error('ego_cancelled');
+      const page = typeof space.newPage === 'function' ? await space.newPage() : space.page('p1');
+      if (!r.allowPrivate) {
+        if (typeof page.cdp !== 'function') throw new Error('ego_fail_closed_no_cdp_api');
+        await page.cdp('Network.enable', {});
+        await page.cdp('Network.setBlockedURLs', { urls: BLOCKED_URLS });
+      }
+      await page.goto(r.url, { timeout: r.timeoutMs });
+      if (entry.cancelled) throw new Error('ego_cancelled');
+      const doc = await page.evaluate(() => { const n = performance.getEntriesByType('navigation')[0]; return { final_url: location.href, title: document.title||'', status: n && typeof n.responseStatus==='number' ? n.responseStatus : 200, html: document.documentElement ? document.documentElement.outerHTML.slice(0, 4000000) : '', text_len: document.body ? (document.body.innerText||'').trim().length : 0 }; });
+      let snapshot = '';
+      if (!entry.cancelled && doc.text_len < 120 && typeof page.snapshot === 'function') try { snapshot = String(await page.snapshot({ scope: 'full_page' })).slice(0, 120000); } catch {}
+      return { ...doc, snapshot };
+    })();
+    const out = await withDeadline(work, Math.max(2000, Number(r.timeoutMs || 35000)) + 1500, () => { entry.cancelled = true; void finishSpace(entry.space); });
+    send({ id: r.id, ok: true, ...out });
   } catch (e) { send({ id: r.id, ok: false, error: String(e?.message || e).slice(0, 240) }); }
-  finally { if (space) { active.delete(space); try { await space.finish({ keep: [] }); } catch {} } inFlight = Math.max(0, inFlight - 1); bump(); }
+  finally { byId.delete(r.id); await finishSpace(entry.space); inFlight = Math.max(0, inFlight - 1); bump(); }
 };
 bump(); sock.setEncoding('utf8');
 sock.on('connect', () => send({ ready: true, token: TOK })); sock.on('close', stop); sock.on('error', stop);
@@ -191,16 +203,25 @@ class _EgoWarmPool:
                     self._pending.pop(rid, None)
                     self._close_locked()
                 raise
-            # Wait slightly longer than Node's page.goto timeout so Node completes `space.finish({ keep: [] })`.
+            # Wait slightly longer than Node's worker deadline so Node completes `space.finish({ keep: [] })`.
             if not ev.wait(timeout=timeout + 3.0):
                 with self._lock:
                     self._pending.pop(rid, None)
+                    cancel_sock = self._sock
+                if cancel_sock is not None:
+                    with contextlib.suppress(OSError):
+                        with self._wlock:
+                            cancel_sock.sendall((json.dumps({"id": 0, "token": tok, "cmd": "cancel", "cancelId": rid}) + "\n").encode())
                 raise TimeoutError(f"ego-lite timed out after {timeout:.1f}s")
             return box[0] if box else {"ok": False, "error": "empty ego-lite reply"}
 
     def _close_locked(self) -> None:
         sock, proc = self._sock, self._proc
         self._sock = self._proc = None
+        for ev, box in self._pending.values():
+            box.append({"ok": False, "error": "ego-lite pool closed"})
+            ev.set()
+        self._pending.clear()
         if sock:
             with contextlib.suppress(OSError):
                 sock.settimeout(1.0)

@@ -89,7 +89,7 @@ license = "Apache-2.0"
 enabled = true
 depends_on = ["kernel_core", "distill_rust"]
 required_paths = ["wsc/fetch/browsers_fast.py"]
-verify_cmd = "pytest -q tests/test_fetch_and_security.py -k detach"
+verify_cmd = "pytest -q tests/test_astra63_audit_fixes.py -k obscura"
 upgrade_policy = "manual-binary-sha256"
 kill_switch = "WSC_DISABLE_MODULES=browser_obscura"
 
@@ -102,7 +102,7 @@ license = "Cloudflare CLI"
 enabled = false
 depends_on = ["kernel_core"]
 required_paths = ["wsc/fetch/browsers_fast.py"]
-verify_cmd = "pytest -q tests/test_fetch_and_security.py -k cf"
+verify_cmd = "pytest -q tests/test_astra63_audit_fixes.py -k cf_offload"
 upgrade_policy = "opt-in-overlay"
 kill_switch = "WSC_CF_OFFLOAD_DISABLED=1"
 
@@ -115,7 +115,7 @@ license = "Apache-2.0"
 enabled = true
 depends_on = ["kernel_core", "distill_rust"]
 required_paths = ["wsc/fetch/browsers_crawl.py"]
-verify_cmd = "pytest -q tests/test_fetch_and_security.py -k crawl4ai"
+verify_cmd = "pytest -q tests/test_collabhub_audit_fixes.py tests/test_astra63_audit_fixes.py -k crawl4ai"
 upgrade_policy = "minor-pin"
 kill_switch = "WSC_DISABLE_MODULES=browser_crawl4ai"
 
@@ -154,7 +154,7 @@ license = "MIT"
 enabled = true
 depends_on = ["kernel_core"]
 required_paths = ["wsc/fetch/browsers_fast.py"]
-verify_cmd = "pytest -q tests/test_fetch_and_security.py -k pinchtab"
+verify_cmd = "pytest -q tests/test_astra63_audit_fixes.py -k pinchtab"
 upgrade_policy = "manual-binary-sha256"
 kill_switch = "WSC_DISABLE_MODULES=browser_pinchtab"
 
@@ -167,7 +167,7 @@ license = "MIT / Apache-2.0"
 enabled = true
 depends_on = ["kernel_core", "distill_rust"]
 required_paths = ["wsc/fetch/browsers_stealth.py"]
-verify_cmd = "pytest -q tests/test_fetch_and_security.py -k antibot"
+verify_cmd = "pytest -q tests/test_astra63_audit_fixes.py -k antibot"
 upgrade_policy = "minor-pin"
 kill_switch = "WSC_DISABLE_MODULES=browser_antibot"
 
@@ -219,7 +219,7 @@ license = "MIT / Apache-2.0 / Unlicense"
 enabled = true
 depends_on = ["kernel_core", "gpu_vulkan"]
 required_paths = ["wsc/store/docs_media.py"]
-verify_cmd = "pytest -q tests/test_store_and_knowledge.py -k doc"
+verify_cmd = "pytest -q tests/test_astra63_audit_fixes.py -k docs_ocr"
 upgrade_policy = "minor-pin"
 kill_switch = "WSC_DISABLE_MODULES=doc_rust"
 
@@ -245,7 +245,7 @@ license = "BSD-3-Clause"
 enabled = false
 depends_on = ["kernel_core"]
 required_paths = ["wsc/kernel/tailnet.py"]
-verify_cmd = "pytest -q tests/test_desktop_and_governance.py -k tailnet"
+verify_cmd = "pytest -q tests/test_astra63_audit_fixes.py -k tailnet"
 upgrade_policy = "opt-in-overlay"
 kill_switch = "WSC_DISABLE_MODULES=desktop_tailnet"
 

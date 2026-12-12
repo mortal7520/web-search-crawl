@@ -181,6 +181,9 @@ def fetch_pinchtab(
                     env["CHROME_BINARY"] = str(chrome)
                     env["CHROME_BIN"] = str(chrome)
                 flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                popen_kw: dict[str, Any] = {}
+                if os.name != "nt":
+                    popen_kw["start_new_session"] = True
                 proc = subprocess.Popen(
                     [exe, "bridge"],
                     stdin=subprocess.DEVNULL,
@@ -188,9 +191,11 @@ def fetch_pinchtab(
                     stderr=subprocess.DEVNULL,
                     env=env,
                     creationflags=flags,
+                    **popen_kw,
                 )
                 attach_kill_on_close(proc)
                 ready = False
+                no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 deadline = time.monotonic() + min(max(timeout * 0.4, 8.0), 15.0)
                 while time.monotonic() < deadline and proc.poll() is None:
                     try:
@@ -198,7 +203,7 @@ def fetch_pinchtab(
                             f"http://127.0.0.1:{port}/health",
                             headers={"Authorization": f"Bearer {tok}"},
                         )
-                        with urllib.request.urlopen(req, timeout=1.0) as r:
+                        with no_proxy_opener.open(req, timeout=1.0) as r:
                             if r.status == 200:
                                 ready = True
                                 break
@@ -220,7 +225,7 @@ def fetch_pinchtab(
                         p.error = (err_b.decode("utf-8", errors="replace").strip() or f"pinchtab nav rc={rc}")[:240]
             finally:
                 if proc is not None and proc.poll() is None:
-                    kill_process_tree(proc)
+                    kill_process_tree(proc, own_process_group=True)
                 shutil.rmtree(td, ignore_errors=True)
     except Exception as exc:
         p.error = scrub_credentials(str(exc))

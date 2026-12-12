@@ -1,4 +1,4 @@
-"""L4a crawl-to-memory pipeline bridging pure L2 `wsc.fetch.browsers_crawl` with L4a `MemoryStore` (zero upward L2->L4 edges)."""
+"""L4a crawl-to-memory pipeline bridging pure L2 `wsc.fetch` with L4a `MemoryStore` (zero upward L2->L4 edges)."""
 
 from __future__ import annotations
 
@@ -8,16 +8,46 @@ from wsc.fetch.browsers_crawl import crawl_batch_pages, crawl_site_pages, map_si
 from wsc.store.memory import MemoryStore
 
 
-def _ingest_pages(pages: list[dict[str, Any]]) -> int:
+def ingest_pages(pages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Ingest successful pages into `MemoryStore`, checking per-page outcomes and only rebuilding indexes on real writes."""
     mem = MemoryStore()
     count = 0
+    errors: list[dict[str, str]] = []
     for pg in pages:
         if not pg.get("error") and 200 <= int(pg.get("status") or 0) < 400 and (pg.get("markdown") or "").strip():
-            mem.ingest(url=str(pg["url"]), title=str(pg.get("title") or ""), markdown=str(pg["markdown"]), build_fts=False)
-            count += 1
+            url = str(pg["url"])
+            res = mem.ingest(url=url, title=str(pg.get("title") or ""), markdown=str(pg["markdown"]), build_fts=False)
+            if res.get("ok") and int(res.get("chunks") or 0) > 0:
+                count += 1
+            elif not res.get("ok"):
+                errors.append({"url": url, "error": str(res.get("error") or "ingest_failed")})
+    index_res: dict[str, Any] = {"ok": True, "errors": []}
     if count > 0:
-        mem.rebuild_indexes()
-    return count
+        index_res = mem.rebuild_indexes()
+    return {
+        "ingested_pages": count,
+        "ingest_errors": errors,
+        "index_ok": bool(index_res.get("ok", True)),
+        "index_errors": list(index_res.get("errors") or []),
+    }
+
+
+def _ingest_pages(pages: list[dict[str, Any]]) -> int:
+    return int(ingest_pages(pages)["ingested_pages"])
+
+
+def attach_ingestion(res: dict[str, Any]) -> dict[str, Any]:
+    """Attach verified ingestion counts & errors to any batch/site crawl result dict."""
+    if res.get("pages"):
+        info = ingest_pages(res["pages"])
+        res["ingested_pages"] = info["ingested_pages"]
+        if info["ingest_errors"]:
+            res["ingest_errors"] = info["ingest_errors"]
+        if not info["index_ok"]:
+            res["index_errors"] = info["index_errors"]
+    else:
+        res["ingested_pages"] = 0
+    return res
 
 
 def crawl_batch(
@@ -40,8 +70,8 @@ def crawl_batch(
         proxy=proxy,
         private=private,
     )
-    if ingest_memory and res.get("ok") and res.get("pages"):
-        res["ingested_pages"] = _ingest_pages(res["pages"])
+    if ingest_memory and res.get("pages"):
+        attach_ingestion(res)
     return res
 
 
@@ -71,9 +101,9 @@ def crawl_site(
         proxy=proxy,
         private=private,
     )
-    if ingest_memory and res.get("ok") and res.get("pages"):
-        res["ingested_pages"] = _ingest_pages(res["pages"])
+    if ingest_memory and res.get("pages"):
+        attach_ingestion(res)
     return res
 
 
-__all__ = ["crawl_batch", "crawl_site", "map_site"]
+__all__ = ["attach_ingestion", "crawl_batch", "crawl_site", "ingest_pages", "map_site"]
