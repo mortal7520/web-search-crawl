@@ -600,10 +600,11 @@ def test_module_obscura_cf_offload_pinchtab_antibot_crawl4ai_docs_ocr_tailnet(tm
     assert _ocr_pdf_gpu(tmp_path / "nope.pdf") is None
 
     # desktop_tailnet
-    monkeypatch.setenv("WSC_TAILNET_SEARXNG_URL", "http://8.8.8.8:8080")
-    assert resolve_tailnet_endpoint("WSC_TAILNET_SEARXNG_URL") == ""
-    monkeypatch.setenv("WSC_TAILNET_SEARXNG_URL", "http://100.64.1.2:8080")
-    assert resolve_tailnet_endpoint("WSC_TAILNET_SEARXNG_URL") == "http://100.64.1.2:8080"
+    with mock.patch("wsc.kernel.tailnet.is_module_enabled", return_value=True):
+        monkeypatch.setenv("WSC_TAILNET_SEARXNG_URL", "http://8.8.8.8:8080")
+        assert resolve_tailnet_endpoint("WSC_TAILNET_SEARXNG_URL") == ""
+        monkeypatch.setenv("WSC_TAILNET_SEARXNG_URL", "http://100.64.1.2:8080")
+        assert resolve_tailnet_endpoint("WSC_TAILNET_SEARXNG_URL") == "http://100.64.1.2:8080"
     monkeypatch.delenv("WSC_TAILNET_SEARXNG_URL", raising=False)
 
 
