@@ -13,9 +13,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_official_rust_tach_spdx_firewall_and_full_audit():
-    from wsc.governance.audit import is_license_compliant, run_full_audit, run_license_audit, run_tach_check
+    from wsc.governance.audit import is_license_compliant, run_full_audit
 
-    tach_res = run_tach_check(ROOT)
+    rep = run_full_audit(write_receipt=False, repo=ROOT)
+    tach_res = rep["tach"]
     assert tach_res["ok"] is True, f"tach check/check-external failed: {tach_res}"
 
     assert is_license_compliant("MIT") is True
@@ -24,10 +25,9 @@ def test_official_rust_tach_spdx_firewall_and_full_audit():
     for bad in ("GPL", "AGPL-3.0", "EUPL-1.2", "OSL-3.0", "EPL-2.0", "CC-BY-NC-4.0", "OSI Approved | GPLv3"):
         assert is_license_compliant(bad) is False, f"Should have blocked {bad}"
 
-    lic = run_license_audit()
+    lic = rep["licenses"]
     assert lic["ok"] is True, f"Blocked licenses found: {lic['blocked']}"
 
-    rep = run_full_audit(write_receipt=False, repo=ROOT)
     assert rep["ok"] is True and not rep["missing_contracts"] and not rep["resurrected_tombstones"]
 
 
