@@ -67,6 +67,16 @@ def load_modules(
     *,
     repo_root: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
+    """Return a caller-owned copy. Nested metadata may be edited without changing later reads."""
+    return copy.deepcopy(_module_snapshot(modules_toml, overlay_toml, repo_root=repo_root))
+
+
+def _module_snapshot(
+    modules_toml: Path | None = None,
+    overlay_toml: Path | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, dict[str, Any]]:
     """Load `modules.toml` merged with `local/overlay.toml` & env overrides, computing reverse `used_by` & transitive 4-state contracts."""
     global _MOD_CACHE, _LAST_SPEC_ERROR
     root = repo_root or SRC_ROOT
@@ -88,7 +98,7 @@ def load_modules(
             req_sig = _MOD_CACHE[1]
             if all((root / rel).exists() == existed for rel, existed in req_sig):
                 _LAST_SPEC_ERROR = ""
-                return copy.deepcopy(_MOD_CACHE[2])
+                return _MOD_CACHE[2]
 
     data = load_spec_raw(spec_path)
     raw_mods = dict(data.get("modules") or {})
@@ -175,12 +185,12 @@ def load_modules(
 
     if not _LAST_SPEC_ERROR:
         with _MOD_CACHE_LOCK:
-            _MOD_CACHE = (ckey, tuple(dict.fromkeys(tracked_req_paths)), copy.deepcopy(out))
-    return copy.deepcopy(out)
+            _MOD_CACHE = (ckey, tuple(dict.fromkeys(tracked_req_paths)), out)
+    return out
 
 
 def is_module_enabled(module_id: str) -> bool:
-    info = load_modules().get(module_id)
+    info = _module_snapshot().get(module_id)
     if not info or not info.get("enabled"):
         return False
     if info.get("state") == "MISSING_CONTRACT" or info.get("has_missing_dep"):

@@ -226,28 +226,9 @@ def crawl_vision_locate(screenshot_path: str, target_description: str, width: in
 @mcp.tool()
 def crawl_watch(action: str = "list", url: str = "", label: str = "") -> str:
     """Zero-token URL change monitor (`add`|`list`|`check`) with real `If-None-Match` 304 and single-truth archive diff."""
-    from wsc.kernel.cache import watch_add, watch_list
-    from wsc.kernel.net_guard import NetGuardError, validate_public_url
-    from wsc.surfaces.cli import _watch_check_one
+    from wsc.surfaces.watch import run_watch
 
-    act = (action or "list").strip().lower()
-    if act == "list":
-        return _j({"ok": True, "watches": watch_list()})
-    if act == "add":
-        if not url:
-            return _j({"ok": False, "error": "url required"})
-        try:
-            clean_u, _ = validate_public_url(url, allow_private=False, resolve_dns=False)
-        except NetGuardError as exc:
-            return _j({"ok": False, "error": exc.reason})
-        return _j(watch_add(clean_u, label=label))
-    if act == "check":
-        targets = [url] if url else [w["url"] for w in watch_list()]
-        out = [_watch_check_one(u) for u in targets]
-        succeeded = sum(1 for r in out if r.get("ok"))
-        failed = len(out) - succeeded
-        return _j({"ok": failed == 0, "checked": len(out), "succeeded": succeeded, "failed": failed, "results": out})
-    return _j({"ok": False, "error": f"unknown action: {act}"})
+    return _j(run_watch(action, url, label))
 
 
 @mcp.tool()
@@ -261,17 +242,9 @@ def crawl_map(domain: str, query: str = "", source: str = "sitemap+cc", max_urls
 @mcp.tool()
 def crawl_batch(urls: list[str], engine: str = "crawl4ai", query: str = "", max_concurrency: int = 4, ingest_memory: bool = False) -> str:
     """RAM-bounded parallel batch crawl via Crawl4AI MemoryAdaptiveDispatcher or Scrapling AsyncStealthySession."""
-    if engine.strip().lower() == "scrapling":
-        from wsc.fetch.browsers_stealth import fetch_batch_stealth
-        from wsc.store.pipeline import attach_ingestion
-
-        res = fetch_batch_stealth(urls, max_pages=max_concurrency)
-        if ingest_memory and res.get("pages"):
-            attach_ingestion(res)
-        return _j(res)
     from wsc.store.pipeline import crawl_batch as _crawl_batch
 
-    return _j(_crawl_batch(urls, query=query, max_concurrency=max_concurrency, ingest_memory=ingest_memory))
+    return _j(_crawl_batch(urls, engine=engine, query=query, max_concurrency=max_concurrency, ingest_memory=ingest_memory))
 
 
 @mcp.tool()

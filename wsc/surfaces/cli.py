@@ -152,45 +152,6 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _watch_check_one(url: str) -> dict[str, Any]:
-    import contextlib
-    import sqlite3
-    from wsc.fetch.router import fetch
-    from wsc.kernel.archive import read_markdown_blob
-    from wsc.kernel.cache import _db_path, watch_touch_304, watch_update
-
-    hdrs: dict[str, str] = {}
-    db = _db_path()
-    if db.is_file():
-        try:
-            with contextlib.closing(sqlite3.connect(str(db), timeout=5.0)) as conn:
-                row = conn.execute("SELECT etag, last_modified FROM watches WHERE url = ?", (url,)).fetchone()
-                if row:
-                    if row[0]:
-                        hdrs["If-None-Match"] = str(row[0])
-                    if row[1]:
-                        hdrs["If-Modified-Since"] = str(row[1])
-        except Exception:
-            pass
-
-    pg = fetch(url, engine="auto", headers=hdrs or None, use_cache=False)
-    if pg.status == 304:
-        with contextlib.suppress(Exception):
-            watch_touch_304(url, etag=str(pg.meta.get("etag") or ""), last_modified=str(pg.meta.get("last_modified") or ""))
-        return {"ok": True, "url": url, "change_status": "same", "changed": False, "not_modified_304": True}
-    if not pg.ok():
-        return {"url": url, "ok": False, "error": pg.error}
-    upd = watch_update(
-        url,
-        markdown=pg.markdown,
-        etag=str(pg.meta.get("etag") or ""),
-        last_modified=str(pg.meta.get("last_modified") or ""),
-        archive_ref=pg.body_sha or str(pg.meta.get("archive_ref") or ""),
-        resolve_archive=read_markdown_blob,
-    )
-    return {"ok": True, **upd}
-
-
 def main(argv: list[str] | None = None) -> int:
     ensure_utf8_stdio()
     parser = _build_parser()
@@ -246,17 +207,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "batch":
-        if args.engine == "scrapling":
-            from wsc.fetch.browsers_stealth import fetch_batch_stealth
-            from wsc.store.pipeline import attach_ingestion
+        from wsc.store.pipeline import crawl_batch
 
-            res = fetch_batch_stealth(args.urls, max_pages=args.concurrency)
-            if args.ingest and res.get("pages"):
-                attach_ingestion(res)
-        else:
-            from wsc.store.pipeline import crawl_batch
-
-            res = crawl_batch(args.urls, query=args.query, max_concurrency=args.concurrency, ingest_memory=args.ingest)
+        res = crawl_batch(args.urls, engine=args.engine, query=args.query, max_concurrency=args.concurrency, ingest_memory=args.ingest)
         _dump(res)
         return 0 if res.get("ok") else 1
 
@@ -413,29 +366,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("found") else 1
 
     if args.cmd == "watch":
-        from wsc.kernel.cache import watch_add, watch_list
-        from wsc.kernel.net_guard import NetGuardError, validate_public_url
+        from wsc.surfaces.watch import run_watch
 
-        if args.action == "list":
-            _dump({"ok": True, "watches": watch_list()})
+        res = run_watch(args.action, args.url, args.label)
+        _dump(res)
+        if res.get("ok"):
             return 0
-        if args.action == "add":
-            if not args.url:
-                _dump({"ok": False, "error": "url required"})
-                return 2
-            try:
-                clean_u, _ = validate_public_url(args.url, allow_private=False, resolve_dns=False)
-            except NetGuardError as exc:
-                _dump({"ok": False, "error": exc.reason})
-                return 2
-            _dump(watch_add(clean_u, label=args.label))
-            return 0
-        targets = [args.url] if args.url else [w["url"] for w in watch_list()]
-        results = [_watch_check_one(u) for u in targets]
-        succeeded = sum(1 for r in results if r.get("ok"))
-        failed = len(results) - succeeded
-        _dump({"ok": failed == 0, "checked": len(results), "succeeded": succeeded, "failed": failed, "results": results})
-        return 0 if failed == 0 else 1
+        return 2 if args.action == "add" else 1
 
     if args.cmd == "warc":
         if args.contract:
@@ -526,8 +463,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "bench":
         from wsc.surfaces.bench import run_honest_bench
 
-        _dump(run_honest_bench())
-        return 0
+        res = run_honest_bench()
+        _dump(res)
+        return 0 if res.get("ok") else 1
 
     return 1
 

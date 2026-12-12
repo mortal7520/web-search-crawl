@@ -55,8 +55,12 @@ def run_honest_bench(*, write_receipt: bool = True) -> dict[str, Any]:
         finally:
             close_all()
 
+    # Every source ranks the same distinct pages, followed by a mirror of the first.
+    topics = "algebra biology ceramics dance ecology farming geology history insects jazz knitting linguistics music navigation".split()
+    pages = [{"title": topic, "url": f"https://ex.org/{topic}"} for topic in topics]
+    mirror = {**pages[0], "url": "https://ex.org/mirror"}
+    rows = {f"s{i}": [*pages, mirror] for i in range(4)}
     t5 = time.perf_counter()
-    rows = {f"s{i}": [{"title": f"Item {j}", "url": f"https://ex.org/{j}", "snippet": f"Snippet body text {j}"} for j in range(15)] for i in range(4)}
     fused = fuse_and_deduplicate(rows)
     results["rrf_rensa_dedup_ms"] = round((time.perf_counter() - t5) * 1000.0, 2)
     results["rrf_unique_count"] = len(fused)
@@ -66,7 +70,10 @@ def run_honest_bench(*, write_receipt: bool = True) -> dict[str, Any]:
         "hishel_cache_hit_ok": bool(results.get("hishel_cache_hit_ok")),
         "lancedb_ingest_ok": bool(results.get("lancedb_ingest_ok")),
         "lancedb_hits_ok": int(results.get("lancedb_hits") or 0) > 0,
-        "rrf_unique_ok": int(results.get("rrf_unique_count") or 0) > 0,
+        "rrf_unique_ok": (
+            [row.get("url") for row in fused] == [p["url"] for p in pages]
+            and all(set(row.get("sources") or ()) == rows.keys() for row in fused)
+        ),
     }
     payload = {
         "ok": all(assertions.values()),
