@@ -32,10 +32,6 @@ def ingest_pages(pages: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _ingest_pages(pages: list[dict[str, Any]]) -> int:
-    return int(ingest_pages(pages)["ingested_pages"])
-
-
 def attach_ingestion(res: dict[str, Any]) -> dict[str, Any]:
     """Attach verified ingestion counts & errors to any batch/site crawl result dict."""
     if res.get("pages"):
@@ -53,6 +49,7 @@ def attach_ingestion(res: dict[str, Any]) -> dict[str, Any]:
 def crawl_batch(
     urls: list[str],
     *,
+    engine: str = "crawl4ai",
     query: str = "",
     max_concurrency: int = 6,
     memory_threshold: float = 75.0,
@@ -61,15 +58,20 @@ def crawl_batch(
     proxy: str | None = None,
     private: bool = False,
 ) -> dict[str, Any]:
-    res = crawl_batch_pages(
-        urls,
-        query=query,
-        max_concurrency=max_concurrency,
-        memory_threshold=memory_threshold,
-        use_cache=use_cache,
-        proxy=proxy,
-        private=private,
-    )
+    if engine.strip().lower() == "scrapling":
+        from wsc.fetch.browsers_stealth import fetch_batch_stealth
+
+        res = fetch_batch_stealth(urls, max_pages=max_concurrency, proxies=[proxy] if proxy else None, private=private)
+    else:
+        res = crawl_batch_pages(
+            urls,
+            query=query,
+            max_concurrency=max_concurrency,
+            memory_threshold=memory_threshold,
+            use_cache=use_cache,
+            proxy=proxy,
+            private=private,
+        )
     if ingest_memory and res.get("pages"):
         attach_ingestion(res)
     return res

@@ -13,9 +13,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_official_rust_tach_spdx_firewall_and_full_audit():
-    from wsc.governance.audit import is_license_compliant, run_full_audit, run_license_audit, run_tach_check
+    from wsc.governance.audit import is_license_compliant, run_full_audit
 
-    tach_res = run_tach_check(ROOT)
+    rep = run_full_audit(write_receipt=False, repo=ROOT)
+    tach_res = rep["tach"]
     assert tach_res["ok"] is True, f"tach check/check-external failed: {tach_res}"
 
     assert is_license_compliant("MIT") is True
@@ -24,10 +25,9 @@ def test_official_rust_tach_spdx_firewall_and_full_audit():
     for bad in ("GPL", "AGPL-3.0", "EUPL-1.2", "OSL-3.0", "EPL-2.0", "CC-BY-NC-4.0", "OSI Approved | GPLv3"):
         assert is_license_compliant(bad) is False, f"Should have blocked {bad}"
 
-    lic = run_license_audit()
+    lic = rep["licenses"]
     assert lic["ok"] is True, f"Blocked licenses found: {lic['blocked']}"
 
-    rep = run_full_audit(write_receipt=False, repo=ROOT)
     assert rep["ok"] is True and not rep["missing_contracts"] and not rep["resurrected_tombstones"]
 
 
@@ -64,6 +64,46 @@ def test_cli_sibling_compat_and_win_safe_inline_memory_text(monkeypatch, capsys)
     from wsc.kernel.config import safe_is_file
 
     assert safe_is_file("title: test? <x> | invalid*path") is False
+
+
+def test_watch_cli_and_mcp_keep_partial_failures(monkeypatch, capsys, tmp_path):
+    from wsc.kernel import cache
+    from wsc.kernel.models import Page
+    from wsc.surfaces import cli, mcp_crawl
+
+    urls = ["https://example.org/a", "https://example.org/b"]
+    monkeypatch.setattr(cache, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(cache, "watch_list", lambda: [{"url": u} for u in urls])
+    monkeypatch.setattr(cache, "watch_touch_304", lambda *args, **kwargs: None)
+    responses = {urls[0]: Page(url=urls[0], status=304), urls[1]: Page(url=urls[1], status=503, error="offline")}
+    monkeypatch.setattr("wsc.fetch.router.fetch", lambda url, **kwargs: responses[url])
+    assert cli.main(["watch", "check"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report == json.loads(mcp_crawl.crawl_watch("check"))
+    assert not report["ok"] and report["failed"] == report["succeeded"] == 1
+    assert report["results"][0]["not_modified_304"]
+
+
+def test_batch_cli_and_mcp_keep_engine_and_ingestion(monkeypatch, capsys):
+    from wsc.store import pipeline
+    from wsc.surfaces import cli, mcp_crawl
+
+    url = "https://example.org/"
+
+    def fake_crawl(urls, *, max_concurrency, **kwargs):
+        return {"ok": True, "pages": urls, "engine": "crawl4ai", "limit": max_concurrency}
+
+    def fake_scrape(urls, *, max_pages, **kwargs):
+        return {"ok": True, "pages": urls, "engine": "scrapling", "limit": max_pages}
+
+    monkeypatch.setattr(pipeline, "ingest_pages", lambda pages: {"ingested_pages": len(pages), "ingest_errors": [], "index_ok": True})
+    monkeypatch.setattr(pipeline, "crawl_batch_pages", fake_crawl)
+    monkeypatch.setattr("wsc.fetch.browsers_stealth.fetch_batch_stealth", fake_scrape)
+    for engine in ("crawl4ai", "scrapling"):
+        assert cli.main(["batch", url, "--engine", engine, "--concurrency", "3", "--ingest"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report == json.loads(mcp_crawl.crawl_batch([url], engine, max_concurrency=3, ingest_memory=True))
+        assert report["engine"] == engine and report["limit"] == 3 and report["ingested_pages"] == 1
 
 
 def test_mcp_servers_host_scripts_and_proxy_idle_reap_handshake_replay():

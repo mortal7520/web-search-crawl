@@ -80,8 +80,8 @@ def test_l0_sqlite_rollback_watch_label_robots_weaklock_and_max_age(tmp_path: Pa
         close_all()
 
 
-def test_l0_registry_req_path_invalidation_deepcopy_unknown_dep_and_missing_spec(tmp_path: Path) -> None:
-    from wsc.kernel.registry import last_spec_error, load_modules
+def test_l0_registry_req_path_invalidation_deepcopy_unknown_dep_and_missing_spec(tmp_path: Path, monkeypatch) -> None:
+    from wsc.kernel.registry import is_module_enabled, last_spec_error, load_modules
 
     # #59: Missing modules.toml reports spec error
     empty_dir = tmp_path / "no_spec"
@@ -109,17 +109,22 @@ required_paths = []
 """,
         encoding="utf-8",
     )
+    monkeypatch.setattr("wsc.kernel.registry.SRC_ROOT", repo)
+    monkeypatch.setattr("wsc.kernel.registry.OVERLAY_PATH", tmp_path / "no_overlay.toml")
     m1 = load_modules(repo_root=repo)
     assert m1["kernel_core"]["state"] == "ACTIVE"
     assert m1["broken_dep"]["state"] == "MISSING_CONTRACT"
 
     # Mutating returned nested list must NOT affect subsequent cached call
     m1["kernel_core"]["depends_on"].append("polluted")
+    m1["kernel_core"]["enabled"] = False
+    assert is_module_enabled("kernel_core") and not is_module_enabled("broken_dep")
     m2 = load_modules(repo_root=repo)
     assert m2["kernel_core"]["depends_on"] == []
 
     # Deleting required file invalidates cache immediately
     req_f.unlink()
+    assert not is_module_enabled("kernel_core")
     m3 = load_modules(repo_root=repo)
     assert m3["kernel_core"]["state"] == "MISSING_CONTRACT"
 
@@ -516,7 +521,7 @@ def test_l5_daemon_mcp_spill_cli_watch_extract_tree_canary_and_bench(tmp_path: P
     assert json.loads(spilled_str)["spilled"] is True
 
     # #75: Watch check returns ok=False and nonzero CLI exit when checks fail
-    with mock.patch("wsc.surfaces.cli._watch_check_one", return_value={"ok": False, "error": "HTTP 503"}):
+    with mock.patch("wsc.surfaces.watch._watch_check_one", return_value={"ok": False, "error": "HTTP 503"}):
         rc_w = cli_main(["watch", "check", "https://example.org"])
     out_w = json.loads(capsys.readouterr().out)
     assert rc_w == 1 and out_w["ok"] is False and out_w["failed"] == 1
@@ -550,6 +555,20 @@ def test_l5_daemon_mcp_spill_cli_watch_extract_tree_canary_and_bench(tmp_path: P
     # #81: Bench derives ok from real assertions (fails when memory detached)
     b_ok = run_honest_bench(write_receipt=False)
     assert b_ok["ok"] is True and all(b_ok["assertions"].values())
+    assert b_ok["metrics"]["rrf_unique_count"] == 14
+
+
+def test_bench_rejects_collapsed_results(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from wsc.surfaces import bench
+    from wsc.surfaces.cli import main
+
+    with (
+        mock.patch.object(bench, "STATUS_DIR", tmp_path),
+        mock.patch.object(bench, "fuse_and_deduplicate", return_value=[{"url": "https://ex.org/algebra"}]),
+    ):
+        assert main(["bench"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False and report["assertions"]["rrf_unique_ok"] is False
 
 
 # --- Dedicated module verify_cmd tests (#61: fixes all 7 zero-match selectors in modules.toml) ---
