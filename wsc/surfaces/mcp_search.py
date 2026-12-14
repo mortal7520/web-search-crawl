@@ -36,7 +36,7 @@ def read_url(url: str, engine: str = "auto", use_cache: bool = True) -> str:
     """Read a public URL to clean Markdown via curl_cffi/wreq -> Obscura Rust -> Cloudflare -> Scrapling/Crawl4AI/CloakBrowser."""
     from wsc.fetch.router import fetch
 
-    return _j(fetch(url, engine=engine, use_cache=use_cache).to_dict())
+    return _j(fetch(url, engine=engine, use_cache=use_cache).to_read_dict())
 
 
 @mcp.tool()

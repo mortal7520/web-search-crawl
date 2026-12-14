@@ -8,6 +8,7 @@ import secrets
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -64,11 +65,23 @@ def _check_mcp_local_path(raw_path: str) -> tuple[Path | None, str]:
     return None, "blocked_path: path outside allowed MCP roots (set WSC_DOC_ROOTS to extend)"
 
 
-def _spill_large_result(prefix: str, payload: dict[str, Any], *, max_chars: int = 24_000, text_field: str = "markdown") -> str:
-    """Protect LLM context windows by scrubbing & spilling oversized payloads cleanly to `OUT_DIR` with a strictly bounded summary."""
+def _scrub_fields(value: Any) -> Any:
+    """Redact values before JSON encoding: query secrets can otherwise eat closing quotes."""
     from wsc.kernel.net_guard import scrub_credentials
 
-    raw = scrub_credentials(_j(payload))
+    if isinstance(value, str):
+        return scrub_credentials(value)
+    if isinstance(value, dict):
+        return {_scrub_fields(k): _scrub_fields(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_fields(v) for v in value]
+    return value
+
+
+def _spill_large_result(prefix: str, payload: dict[str, Any], *, max_chars: int = 24_000, text_field: str = "markdown") -> str:
+    """Protect LLM context windows by scrubbing & spilling oversized payloads cleanly to `OUT_DIR` with a strictly bounded summary."""
+    payload = _scrub_fields(payload)
+    raw = _j(payload)
     if max_chars <= 0 or len(raw) <= max_chars:
         return raw
     from wsc.kernel.config import OUT_DIR
@@ -76,7 +89,7 @@ def _spill_large_result(prefix: str, payload: dict[str, Any], *, max_chars: int 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = OUT_DIR / f"{prefix}_{int(time.time())}_{secrets.token_hex(4)}.json"
     out_file.write_text(raw, encoding="utf-8")
-    text_val = scrub_credentials(str(payload.get(text_field) or ""))
+    text_val = str(payload.get(text_field) or "")
     preview_key = f"{text_field}_preview"
     compact: dict[str, Any] = {
         "spilled": True,
@@ -87,18 +100,18 @@ def _spill_large_result(prefix: str, payload: dict[str, Any], *, max_chars: int 
     for k in ("ok", "status", "engine", "url", "path", "title", "error"):
         if k in payload and payload[k] not in (None, ""):
             v = payload[k]
-            compact[k] = scrub_credentials(str(v))[:160] if isinstance(v, str) else v
+            compact[k] = v[:160] if isinstance(v, str) else v
     compact[preview_key] = ""
     base_len = len(_j(compact))
     budget = max(0, min(4000, max_chars - base_len - 16))
     if budget > 0 and text_val:
         compact[preview_key] = text_val[:budget]
-    out_str = scrub_credentials(_j(compact))
+    out_str = _j(compact)
     if len(out_str) > max_chars:
         compact.pop("title", None)
         compact.pop("error", None)
         compact[preview_key] = ""
-        out_str = scrub_credentials(_j(compact))
+        out_str = _j(compact)
     if len(out_str) > max_chars:
         minimal = {"spilled": True, "output_file": str(out_file), "total_chars": len(raw)}
         out_str = json.dumps(minimal, ensure_ascii=False)
@@ -119,13 +132,14 @@ def crawl_fetch(
 ) -> str:
     """Fetch a public URL to Markdown via auto|http|wreq|shadow|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox (spills >max_chars to OUT_DIR)."""
     from wsc.fetch.router import fetch
+    from wsc.kernel.net_guard import scrub_credentials
 
     warc_path: Path | None = None
     if warc:
         warc_path, err = _check_mcp_local_path(warc)
         if err:
             return _j({"ok": False, "error": err})
-    data = fetch(
+    page = fetch(
         url,
         engine=engine,
         timeout=timeout,
@@ -134,8 +148,10 @@ def crawl_fetch(
         respect_robots=respect_robots,
         record_warc=warc_path,
         use_gpu_clean=gpu_clean,
-    ).to_dict()
-    return _spill_large_result("crawl_fetch", data, max_chars=max_chars)
+    )
+    # Hash the redacted full text, not the original or the bounded spill preview.
+    safe_page = replace(page, markdown=scrub_credentials(page.markdown))
+    return _spill_large_result("crawl_fetch", safe_page.to_read_dict(), max_chars=max_chars)
 
 
 @mcp.tool()

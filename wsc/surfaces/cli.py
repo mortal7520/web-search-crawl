@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
             prefer_html=(fmt == "html"),
         )
         if fmt == "json":
-            _dump(page.to_dict())
+            _dump(page.to_read_dict())
             return 0 if page.ok() else 1
         if fmt == "html":
             if not page.ok():

@@ -148,6 +148,13 @@ wsc doctor
 wsc audit
 ```
 
+**单页证据。** `wsc read <url> --json` 和 `wsc fetch <url> --json` 保留原有字段。
+读取成功且 Markdown 非空白时，额外返回 `evidence`：`schema_version` 为 1，包含
+`url`、`status`、`engine`、已有的归档引用 `body_sha`（无则为 `null`）和 `markdown_sha256`。
+对 JSON 解码后的 Markdown 原文直接按 UTF-8 计算 SHA-256，输出小写十六进制，不去空格、不转换换行。
+摘要用于核对返回文本，不代表原始 HTTP 响应或内容真实性。MCP `read_url` 和 `crawl_fetch` 沿用同一契约；
+`crawl_fetch` 脱敏或另存时，校验的是脱敏后的全文，不是预览。
+
 ## MCP 接入
 
 仓库内置两套官方 `mcp` v2 服务端与零拷贝按需裁剪代理（[`wsc/surfaces/mcp_proxy.mjs`](./wsc/surfaces/mcp_proxy.mjs)，保留根垫片 `wsc/mcp_proxy.mjs`）：

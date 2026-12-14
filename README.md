@@ -148,6 +148,14 @@ wsc doctor
 wsc audit
 ```
 
+**Single-page evidence.** `wsc read <url> --json` and `wsc fetch <url> --json` keep the existing
+page fields. Successful reads with nonblank Markdown also return `evidence`: `schema_version` 1,
+`url`, `status`, `engine`, the existing archive reference `body_sha` (or `null`), and
+`markdown_sha256` (lowercase SHA-256 of the exact decoded Markdown string encoded as UTF-8,
+before trimming or newline conversion). This binds the returned text, not the raw HTTP response
+or its truth. MCP `read_url` and `crawl_fetch` use the same contract. For a redacted or spilled
+`crawl_fetch`, check the full returned Markdown after redaction, not a preview.
+
 ## MCP Integration
 
 WebSearchCrawl ships two official `mcp` v2 servers plus a zero-copy subsetting proxy ([`wsc/surfaces/mcp_proxy.mjs`](./wsc/surfaces/mcp_proxy.mjs), with root shim `wsc/mcp_proxy.mjs`):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,6 +39,21 @@ class Page:
         }
         if self.body_sha:
             out["body_sha"] = self.body_sha
+        return out
+
+    def to_read_dict(self) -> dict[str, Any]:
+        """Single-page JSON only: bind the exact returned Markdown to its fetch metadata."""
+        out = self.to_dict()
+        if self.ok() and (self.markdown or "").strip():
+            out["evidence"] = {
+                "schema_version": 1,
+                "url": self.url,
+                "status": self.status,
+                "engine": self.engine,
+                # An optional archive reference, not a hash of the raw HTTP response.
+                "body_sha": self.body_sha or None,
+                "markdown_sha256": hashlib.sha256(self.markdown.encode("utf-8")).hexdigest(),
+            }
         return out
 
 
