@@ -34,8 +34,8 @@
   "oss_engines": [
     {
       "module": "http_wreq",
-      "upstream": ["0x676e67/wreq-python@0.13.0", "deedy5/primp@2.0.1", "lexiforest/curl_cffi@0.17.0"],
-      "spdx": "Apache-2.0 AND MIT"
+      "upstream": ["0x676e67/wreq-python@0.13.0", "deedy5/primp@2.0.1", "lexiforest/curl_cffi@0.17.0", "scrapy/w3lib@2.6.0", "scrapy/frostwork@0.2.2"],
+      "spdx": "Apache-2.0 AND MIT AND BSD-3-Clause"
     },
     {
       "module": "distill_rust",

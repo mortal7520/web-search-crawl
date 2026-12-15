@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
 import concurrent.futures
 import contextlib
 import ctypes
@@ -128,27 +127,65 @@ def native_sqlite_dir(preferred: Path | None = None) -> Path:
     return base
 
 
-_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?([a-zA-Z0-9._-]+)", re.I)
+_CHARSET_RE = re.compile(r"""(?:^|;)\s*charset\s*=\s*["']?([a-zA-Z0-9._-]+)""", re.I)
 
 
-def decode_http_bytes(raw: bytes, content_type: str = "") -> str:
-    """Decode HTTP/WARC bytes honoring declared `Content-Type` charset, BOMs, and UTF-8 fallback."""
+def decode_http_bytes(raw: bytes, content_type: str = "", *, meta: dict[str, Any] | None = None) -> str:
+    """Decode HTTP and WARC bytes. Never commit to a lossy decode before trying the declarations."""
+    from w3lib.encoding import html_body_declared_encoding, read_bom, resolve_encoding
+
     if not raw:
         return ""
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig", errors="replace")
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+    bom, prefix = read_bom(raw[:4])
+    mime = (content_type or "").partition(";")[0].strip().lower()
+    header = _CHARSET_RE.search(content_type or "")
+    declared = resolve_encoding(header[1]) if header else None
+    html = mime in {"", "text/html", "application/xhtml+xml"}
+    label = html_body_declared_encoding(raw[:4096]) if html and not bom else None
+    tag = resolve_encoding(label) if label else None
+    candidates = [(bom, "bom")] if bom else [(declared, "http"), (tag, "meta")]
+    data = raw[len(prefix):] if prefix else raw
+    encoding, source = bom or declared or tag or "utf-8", "fallback"
+    text = None
+    issue = ""
+    for codec, origin in candidates:
+        if not codec or (text is not None and codec == encoding):
+            continue
+        try:
+            decoded = data.decode(codec)
+        except (LookupError, UnicodeDecodeError):
+            continue
+        if text is None:
+            text, encoding, source = decoded, codec, origin
+        elif text != decoded:
+            issue = "conflicting_declarations"
+    # Web GBK labels also cover GB18030 extensions. Prefer a valid explicit declaration.
+    if text is None and not bom and "gbk" in (declared, tag):
         with contextlib.suppress(UnicodeDecodeError):
-            return raw.decode("utf-16")
-    if m := _CHARSET_RE.search(content_type or ""):
-        enc = m.group(1).strip().strip("\"'")
-        with contextlib.suppress(LookupError, UnicodeDecodeError):
-            codecs.lookup(enc)
-            return raw.decode(enc, errors="replace")
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8", errors="replace")
+            text, encoding, source = data.decode("gb18030"), "gb18030", "gbk_compat"
+    if not issue and encoding in {"gbk", "gb18030"} and text is not None and not data.isascii():
+        # Some UTF-8 prose is also legal GBK. A single wrong label need not cause a decode error.
+        with contextlib.suppress(UnicodeDecodeError):
+            if data.decode("utf-8") != text:
+                issue = "ambiguous_encoding"
+    if text is None and not bom:
+        with contextlib.suppress(UnicodeDecodeError):
+            text, encoding = data.decode("utf-8"), "utf-8"
+    if text is None:
+        # Keep the declared encoding even when a discarded comment contains a bad byte.
+        if encoding == "gbk":
+            encoding = "gb18030"
+        try:
+            text = data.decode(encoding, errors="replace")
+        except (LookupError, UnicodeError):
+            encoding = "utf-8"
+            text = data.decode(encoding, errors="replace")
+        issue = "invalid_bytes"
+    if meta is not None:
+        meta.update(encoding=encoding, encoding_source=source)
+        if issue:
+            meta["decode_issue"] = issue
+    return text
 
 
 def find_bin(*names: str, extra: tuple[Path, ...] = ()) -> str | None:

@@ -11,6 +11,7 @@ from typing import Any
 
 from wsc.gpu import get_sidecar
 from wsc.kernel.config import APP_ROOT, STATE_DIR, find_node, native_sqlite_dir, run_cmd, safe_is_file
+from wsc.kernel.models import Page
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _HREF_RE = re.compile(r'<a\b[^>]*\bhref\s*=\s*["\']([^"\'#][^"\']*)["\']', re.I)
@@ -62,6 +63,32 @@ def parse_content_signals(headers: dict[str, str] | None) -> dict[str, Any]:
         "allow_cache": not no_store and "no-store" not in hdrs.get("cache-control", "").lower(),
         "vary_rsc": "rsc" in vary_tokens,
     }
+
+
+_PRIVATE_GLYPH = re.compile("[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]")
+
+
+def assess_text_quality(page: Page) -> Page:
+    """Retain partial evidence but keep corrupted or font-dependent prose out of success paths."""
+    if page.error or not 200 <= page.status < 300:
+        return page
+    text = page.markdown or page.text
+    # A few decorative icons or a quoted replacement character are normal.
+    threshold = max(3, (len(text) + 49) // 50)  # at least 2% of the extracted text
+    replacements = text.count("\ufffd")
+    issue = page.meta.get("decode_issue")
+    # Bad bytes in a discarded script or comment need not damage the article.
+    if issue == "invalid_bytes" and text.strip() and not replacements and "\ufffd" not in page.title:
+        issue = None
+    if issue or replacements >= threshold:
+        page.meta.update(text_quality="low", replacement_count=replacements)
+        page.error = "low_quality: " + (issue or "replacement_characters")
+    elif _PRIVATE_GLYPH.search(text):
+        count = sum(1 for _ in _PRIVATE_GLYPH.finditer(text))
+        if count >= threshold:
+            page.meta.update(text_quality="incomplete", private_use_count=count)
+            page.error = "incomplete: private_use_glyphs"
+    return page
 
 
 def is_waf_challenge_shell(status: int, html: str, markdown: str) -> bool:

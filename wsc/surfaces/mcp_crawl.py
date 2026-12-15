@@ -101,7 +101,11 @@ def _spill_large_result(prefix: str, payload: dict[str, Any], *, max_chars: int 
         out_str = scrub_credentials(_j(compact))
     if len(out_str) > max_chars:
         minimal = {"spilled": True, "output_file": str(out_file), "total_chars": len(raw)}
-        out_str = json.dumps(minimal, ensure_ascii=False)
+        if payload.get("ok") is False:
+            minimal["ok"] = False
+            if len(_j(minimal)) > max_chars:
+                minimal.pop("total_chars")
+        out_str = _j(minimal)
     return out_str
 
 
@@ -125,7 +129,7 @@ def crawl_fetch(
         warc_path, err = _check_mcp_local_path(warc)
         if err:
             return _j({"ok": False, "error": err})
-    data = fetch(
+    page = fetch(
         url,
         engine=engine,
         timeout=timeout,
@@ -134,7 +138,9 @@ def crawl_fetch(
         respect_robots=respect_robots,
         record_warc=warc_path,
         use_gpu_clean=gpu_clean,
-    ).to_dict()
+    )
+    data = page.to_dict()
+    data["ok"] = page.ok()
     return _spill_large_result("crawl_fetch", data, max_chars=max_chars)
 
 
