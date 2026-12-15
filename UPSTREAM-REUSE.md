@@ -6,6 +6,8 @@ WebSearchCrawl v4.2 organizes all crawling, caching, parsing, search, vector mem
 
 | Module Slot | Project | Upstream URL | Verified Version | SPDX License | Role in v4.2 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `http_wreq` | **w3lib** | https://github.com/scrapy/w3lib | `2.6.0` | BSD-3-Clause | Recognize HTML encoding declarations, BOMs and standard charset labels before strict decoding for HTTP and WARC. |
+| `http_wreq` | **frostwork** | https://github.com/scrapy/frostwork | `0.2.2` | Apache-2.0 | HTML encoding prescan used by w3lib. |
 | `http_wreq` | **curl_cffi** | https://github.com/lexiforest/curl_cffi | `0.17.0` | MIT | Pooled HTTP/2 Chrome TLS transport with per-hop `CurlOpt.RESOLVE` DNS pinning (`wsc/fetch/http.py`). |
 | `http_wreq` | **wreq** | https://github.com/0x676e67/wreq-python | `0.13.0` | Apache-2.0 | Rust HTTP/2+3 TLS client with `redirect.Policy.none()` and `DnsOptions.add_resolve` IP pinning (`wsc/fetch/http.py`). |
 | `cache_watch` | **hishel** | https://github.com/karpetrosyan/hishel | `2.1.0` | BSD-3-Clause | Official Sans-IO RFC 9111 HTTP cache (`handle_request_with_rfc` + `SqliteStorage`) honoring `Cache-Control`, `Vary`, `ETag`/`304`, and `Content-Signal: ai-input=no` (`wsc/kernel/cache.py`). |

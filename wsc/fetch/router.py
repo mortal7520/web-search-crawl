@@ -10,7 +10,7 @@ from wsc.fetch.browser_ego import fetch_ego
 from wsc.fetch.browsers_crawl import fetch_crawl4ai
 from wsc.fetch.browsers_fast import fetch_cf, fetch_obscura, fetch_pinchtab
 from wsc.fetch.browsers_stealth import fetch_camoufox, fetch_cloakbrowser, fetch_scrapling
-from wsc.fetch.distill import is_waf_challenge_shell
+from wsc.fetch.distill import assess_text_quality, is_waf_challenge_shell
 from wsc.fetch.http import fetch_http, fetch_robots_raw, fetch_wreq
 from wsc.kernel.archive import store_markdown_blob, write_response
 from wsc.kernel.cache import check_robots_txt, get_preferred_engine, record_domain_affinity
@@ -21,6 +21,8 @@ from wsc.kernel.tailnet import tailnet_fetch_remote
 
 
 def _attach_archive_sha(page: Page, *, archive: bool) -> Page:
+    if "encoding_source" not in page.meta:
+        assess_text_quality(page)
     if archive and page.ok() and page.markdown and not os.environ.get("PYTEST_CURRENT_TEST"):
         ref = store_markdown_blob(page.markdown)
         if ref:
@@ -210,6 +212,8 @@ def fetch(
         use_gpu_clean=use_gpu_clean,
         prefer_html=prefer_html,
     )
+    if p.meta.get("text_quality"):
+        return p  # Unreadable prose is not a reason to try another access path.
     waf_blocked = is_waf_challenge_shell(p.status, p.html, p.markdown)
     if p.ok() and not waf_blocked and len(p.markdown) >= 120:
         return _attach_archive_sha(p, archive=archive)

@@ -7,6 +7,129 @@ import json
 from pathlib import Path
 
 
+def test_http_declared_charsets_and_bom():
+    from wsc.kernel.config import decode_http_bytes
+
+    for encoding in ("gbk", "gb18030", "utf-8"):
+        phrase = "一份自制样本" + ("\U00020000" if encoding == "gb18030" else "")
+        text = f"<p>{phrase}</p>"
+        for header, tag in (
+            (f'text/html; CHARSET="{encoding}"', ""),
+            ("text/html", f"<meta charset='{encoding}'>"),
+            ("text/html", f"<META content='text/html; charset={encoding}' HTTP-EQUIV='Content-Type'>"),
+        ):
+            doc = tag + text
+            assert decode_http_bytes(doc.encode(encoding), header) == doc
+
+    doc = '<meta charset="GBK">正文'
+    assert decode_http_bytes(doc.encode("utf-8-sig"), "text/html; charset=gbk") == doc
+    assert decode_http_bytes(doc.encode("utf-16"), "text/html; charset=utf8") == doc
+    for label in ("gb2312", "GBK", "x-gbk"):
+        doc = f"<meta charset={label}><p>雨后\U00020000</p>"
+        assert decode_http_bytes(doc.encode("gb18030"), "text/html") == doc
+    for label in ("x-unknown", "replacement", "iso-2022-cn", "base64"):
+        doc = f"<meta charset={label}><p>原文</p>"
+        assert decode_http_bytes(doc.encode(), "text/html; charset=utf-8") == doc
+    # Do not treat fragments in JSON, comments or script strings as declarations.
+    for doc, kind in (
+        ('{"html":"<meta charset=gbk>天气很好"}', "application/json"),
+        ("<!-- <meta charset=gbk> -->天气很好", "text/html"),
+        ("<script>'<meta charset=gbk>'</script>天气很好", "text/html"),
+    ):
+        assert decode_http_bytes(doc.encode(), kind) == doc
+
+
+def test_conflicting_charset_and_binary_noise(monkeypatch):
+    from wsc.fetch import http
+
+    def get(ctype, raw):
+        monkeypatch.setattr(http, "cached_http_get", lambda *args, **kwargs: (200, {"content-type": ctype}, raw, {"cache_hit": True}))
+        return http.fetch_http('https://example.org/path')
+
+    def html(label, text, charset):
+        return f"<html><head><meta charset='{label}'></head><body><p>{text}</p></body></html>".encode(charset)
+
+    text = "落雨的石桥和青瓦。"
+    p = get("text/html; charset=UTF-8", html("gb18030", text + "\U00020000", "gb18030"))
+    assert p.ok() and text in p.markdown
+    p = get("text/html; charset=GBK", html("utf-8", text, "utf-8"))
+    assert p.ok() and text in p.markdown
+    p = get("text/html; charset=utf-8", b"<p>" + b"\xff"*18 + b"</p>")
+    assert not p.ok() and p.error.startswith("low_quality")
+    p = get("text/html", b"<html><head><!--\xff--></head><body><p>readable</p></body></html>")
+    assert p.ok() and "readable" in p.markdown and p.meta["decode_issue"] == "invalid_bytes"
+    for header, tag in (("text/html; charset=GBK", b""), ("text/html", b"<meta charset=GB18030>")):
+        raw = b"<html><head>" + tag + b"<!--\xff--></head><body><p>" + text.encode("gbk") + b"</p></body></html>"
+        p = get(header, raw)
+        assert p.ok() and text in p.markdown and p.meta["decode_issue"] == "invalid_bytes"
+        p = get(header, raw.replace(b"<!--\xff-->", b"").replace(b"</p>", b"\xff</p>"))
+        assert not p.ok() and "invalid_bytes" in p.error and text in p.markdown
+    # Both strict decoders accept these bytes with different output.
+    p = get("text/html; charset=gbk", html("UTF-8", "天气很好", "utf-8"))
+    assert not p.ok() and p.error.startswith("low_quality")
+    p = get("text/html; charset=gbk", "<p>天气很好</p>".encode())
+    assert not p.ok() and p.meta["decode_issue"] == "ambiguous_encoding"
+    p = get("text/plain; charset=iso-8859-1", b"caf\xe9")
+    assert p.ok() and p.markdown == "café"
+
+
+def test_http_text_quality_and_mcp_spill(monkeypatch, tmp_path):
+    """A transport success with unreadable text must stay a failure through MCP."""
+    import pytest
+    from wsc.fetch import http, router
+    from wsc.kernel import config
+    from wsc.surfaces.mcp_crawl import crawl_fetch
+
+    url = "https://example.org/fiction"
+    monkeypatch.setattr(config, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(router, "validate_public_url", lambda u, **kwargs: (u, []))
+    monkeypatch.setattr(router, "check_robots_txt", lambda *args: {"allowed": True})
+    monkeypatch.setattr(router, "get_preferred_engine", lambda u: "")
+    monkeypatch.setattr(router, "fetch_obscura", lambda *args, **kwargs: pytest.fail("text quality must not escalate access"))
+    for sample, code in [
+        ("\ufffd" * 900, "low_quality"),
+        (("测试行" + "\ue002\uf042") * 180, "incomplete"),
+        (("测试行" + "\U000f0002\U00100001") * 180, "incomplete"),
+    ]:
+        raw = sample.encode("utf-8")
+        monkeypatch.setattr(http, "cached_http_get", lambda *a, **k: (200, {"content-type": "text/plain"}, raw, {"cache_hit": True}))
+        p = http.fetch_http(url)
+        assert not p.ok() and p.status == 200 and p.error.startswith(code)
+        assert p.markdown == sample
+        monkeypatch.setattr(router, "fetch_http", lambda *args, **kwargs: p)
+        result = json.loads(crawl_fetch(url, engine="auto", respect_robots=True, max_chars=550))
+        assert result["spilled"] and not result["ok"] and result["error"].startswith(code)
+        small = crawl_fetch(url, engine="http", max_chars=280)
+        assert len(small) <= 280 and json.loads(small)["ok"] is False
+        assert not p.body_sha
+    clean = ("一条普通记录" * 40 + "\ue002").encode()
+    monkeypatch.setattr(http, "cached_http_get", lambda *a, **k: (200, {"content-type": "text/plain"}, clean, {}))
+    assert http.fetch_http(url).ok()
+
+
+def test_http_gb18030_real_cache_and_title(monkeypatch, tmp_path):
+    from wsc.fetch import http
+    from wsc.kernel.cache import cached_http_get
+
+    url = "https://example.org/fixture"
+    phrase = "清晨的市集\U00020000"
+    body = f'<html><head><meta charset=GB18030><title>{phrase}</title></head><body><p>{phrase * 30}</p></body></html>'
+    hits = []
+
+    def origin(headers):
+        hits.append(1)
+        return 200, {"content-type": "text/html", "cache-control": "public, max-age=600"}, body.encode("gb18030")
+
+    def cache(u, headers, **kwargs):
+        return cached_http_get(u, headers=headers, send_raw=origin, db_path=tmp_path / "enc.db")
+
+    monkeypatch.setattr(http, "cached_http_get", cache)
+    first, second = http.fetch_http(url), http.fetch_http(url)
+    assert len(hits) == 1 and second.meta["cache_hit"]
+    for p in (first, second):
+        assert p.ok() and phrase in p.title and phrase in p.markdown and "\ufffd" not in p.markdown
+
+
 def test_distill_preserves_json_plaintext_katex_and_blocks_https_downgrade():
     from wsc.fetch.distill import (
         distill_response,

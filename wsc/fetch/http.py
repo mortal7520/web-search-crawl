@@ -14,7 +14,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from wsc.fetch.distill import distill_response, find_alternate_markdown_url, parse_content_signals, parse_rsc_flight
+from wsc.fetch.distill import assess_text_quality, distill_response, find_alternate_markdown_url, parse_content_signals, parse_rsc_flight
 from wsc.kernel.archive import write_response
 from wsc.kernel.cache import cached_http_get
 from wsc.kernel.config import decode_http_bytes, run_async
@@ -250,7 +250,7 @@ def fetch_wreq(
 
         status, final_url, resp_hdrs, raw = run_async(_go())
         ctype = resp_hdrs.get("content-type", "").lower()
-        body = decode_http_bytes(raw, ctype)
+        body = decode_http_bytes(raw, ctype, meta=p.meta)
         p.url, p.status = final_url, status
         p.meta.update({"content_type": ctype, "final_url": final_url, "content_signals": parse_content_signals(resp_hdrs)})
         title, md, links, is_edge = distill_response(body, content_type=ctype, base_url=final_url)
@@ -266,7 +266,7 @@ def fetch_wreq(
     except Exception as exc:
         p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
     p.elapsed_ms = (time.perf_counter() - t0) * 1000
-    return p
+    return assess_text_quality(p)
 
 
 def _apply_dns_pin(sess: Any, host: str, port: int, ip: str) -> None:
@@ -406,7 +406,7 @@ def fetch_http(
         cur = str(resp_hdrs.get("x-wsc-final-url") or final_holder[0] or url)
         ctype = resp_hdrs.get("content-type", "").lower()
         sig = parse_content_signals(resp_hdrs)
-        body = decode_http_bytes(raw, ctype)
+        body = decode_http_bytes(raw, ctype, meta=p.meta)
         p.url = cur
         p.status = status
         p.engine = "http:hishel_cache" if cache_info.get("cache_hit") else "http:curl_cffi_h2"
@@ -490,7 +490,7 @@ def fetch_http(
                 return fb
         p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
     p.elapsed_ms = (time.perf_counter() - t0) * 1000
-    return p
+    return assess_text_quality(p)
 
 
 def fetch_rsc_flight(
