@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -14,6 +15,19 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 mcp = MCPServer("web-search-crawl")
+
+
+def source_id() -> str:
+    """Hash the code loaded at worker startup, independent of checkout and CRLF."""
+    root = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py"), key=lambda p: p.as_posix()):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
+
+
+_STARTED_WITH = source_id()
 
 _SENSITIVE_FILENAMES = frozenset({
     ".env",
@@ -262,14 +276,19 @@ def crawl_discover_apis(url: str, replay: bool = False) -> str:
 
 
 @mcp.tool()
-def crawl_doctor() -> str:
-    """Inspect OSS modules, UsedBy contracts, binaries, RTX 5070 Ti Vulkan GPU, models, CuaDriver, and Tailnet peers."""
+def crawl_doctor(runtime_only: bool = False) -> str:
+    """Inspect local dependencies, or check worker freshness without audits or network probes."""
+    runtime = {"source_id": _STARTED_WITH, "current": _STARTED_WITH == source_id(),
+               "supervised": os.environ.get("WSC_MCP_SUPERVISED") == "1"}
+    if runtime_only:
+        return _j(runtime)
     from wsc.desktop.cua_vision import find_cua_driver
     from wsc.governance.audit import load_or_run_audit
     from wsc.gpu import probe_vulkan
     from wsc.kernel.tailnet import probe_tailnet_peers
 
     return _j({
+        "runtime": runtime,
         "audit": load_or_run_audit(),
         "gpu": probe_vulkan(),
         "cua_driver": find_cua_driver(),

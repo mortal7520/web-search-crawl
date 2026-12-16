@@ -151,7 +151,7 @@ def fetch(
     if eng == "scrapling":
         return _attach_archive_sha(_maybe_record_warc(fetch_scrapling(clean_url, timeout=timeout, stealth=stealth, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng in {"crawl4ai", "c4ai"}:
-        return _attach_archive_sha(_maybe_record_warc(fetch_crawl4ai(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
+        return _attach_archive_sha(_maybe_record_warc(fetch_crawl4ai(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private, use_cache=cache_ok), record_warc), archive=archive)
     if eng in {"ego", "ego-lite"}:
         return _attach_archive_sha(_maybe_record_warc(fetch_ego(clean_url, timeout=timeout, headers=headers, proxy=proxy, private=private), record_warc), archive=archive)
     if eng == "pinchtab":
@@ -224,7 +224,7 @@ def fetch(
             ("obscura", lambda: fetch_obscura(clean_url, timeout=timeout, stealth=stealth, proxy=proxy, private=private)),
             ("cf", lambda: fetch_cf(clean_url, timeout=timeout, proxy=proxy, private=private)),
             ("scrapling", lambda: fetch_scrapling(clean_url, timeout=timeout, stealth=stealth, proxy=proxy, private=private)),
-            ("crawl4ai", lambda: fetch_crawl4ai(clean_url, timeout=timeout, proxy=proxy, private=private)),
+            ("crawl4ai", lambda: fetch_crawl4ai(clean_url, timeout=timeout, proxy=proxy, private=private, use_cache=cache_ok)),
             ("cloakbrowser", lambda: fetch_cloakbrowser(clean_url, timeout=timeout, proxy=proxy, private=private)),
         ):
             if name == tried_pref:

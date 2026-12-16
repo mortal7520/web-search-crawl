@@ -123,8 +123,10 @@ function ensureChild(replayHandshake = false) {
   const c = spawn(childCmd[0], childCmd.slice(1), {
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
+    env: { ...process.env, WSC_MCP_SUPERVISED: "1" },
   });
   c.stdout.on("data", (chunk) => {
+    if (reapedChildren.has(c)) return;
     bumpIdle();
     outBuf = Buffer.concat([outBuf, chunk]);
     let nl;
@@ -186,7 +188,7 @@ function ensureChild(replayHandshake = false) {
         failQueuedRequests("MCP child exited during replay initialize");
       }
     }
-    if (reapedChildren.has(c) && !stdinEnded) return;
+    if (reapedChildren.has(c)) return;
     process.exit(code ?? 0);
   });
   child = c;
@@ -215,7 +217,9 @@ function bumpIdle() {
         const victim = child;
         reapedChildren.add(victim);
         child = null;
-        killTree(victim);
+        // EOF lets a finished stdio worker release its own resources.
+        // Do not terminate other processes launched by a completed tool.
+        victim.stdin.end();
       } else if (child && inFlightIds.size > 0) {
         bumpIdle();
       }
