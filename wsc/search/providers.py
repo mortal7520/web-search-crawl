@@ -57,11 +57,20 @@ _URL_SCHEME_STOP = frozenset({
 _SEARCH_OP_RE = re.compile(r"\b(?:site|inurl|intitle|filetype|ext|cache):[^\s]+", re.I)
 
 
+def target_sites(query: str) -> tuple[str, ...]:
+    """Positive host filters, including subdomains but never lookalike suffixes."""
+    return tuple(re.findall(r"(?:^|\s)site:([\w.-]+)(?=/|\s|$)", (query or "").lower()))
+
+
+def matches_site(host: str, sites: tuple[str, ...]) -> bool:
+    return any(host == site or host.endswith("." + site) for site in sites)
+
+
 def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform: str = "web") -> list[dict[str, Any]]:
     is_cjk = is_cjk_query(query)
     semantic_query = _SEARCH_OP_RE.sub(" ", query or "")
     # An explicit site request takes precedence over the generic noise filter.
-    sites = re.findall(r"(?i)(?:^|\s)site:([\w.-]+)(?=/|\s|$)", (query or "").lower())
+    sites = target_sites(query)
     q_tokens = {t for t in _ASCII_TOK_RE.findall(semantic_query.lower()) if t not in _URL_SCHEME_STOP}
     out: list[dict[str, Any]] = []
     for r in rows:
@@ -76,7 +85,7 @@ def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform:
         host = (sp.hostname or "").lower()
         if host.endswith("bing.com") and "/ck/a" in url:
             continue
-        targeted = any(host == site or host.endswith("." + site) for site in sites)
+        targeted = matches_site(host, sites)
         host_mentioned = targeted or any(tok in host.split(".") for tok in q_tokens)
         if not is_cjk and platform == "web" and not host_mentioned and (host in _CN_NOISE_DOMAINS or any(host.endswith("." + d) for d in _CN_NOISE_DOMAINS)):
             continue
@@ -331,7 +340,11 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         lexer = shlex.shlex(query, posix=True)
         lexer.whitespace_split = True
         lexer.quotes, lexer.commenters, lexer.escape = '"', "", ""
-        terms = [word for word in lexer if word]
+        try:
+            terms = [word for word in lexer if word]
+        except ValueError:
+            # Unpaired inch marks and unfinished quotes are still searchable.
+            terms = query.split()
         if not terms:
             return []
         cmd = [exe, "search", "repos", "--limit", str(limit), "--json", "fullName,url,description,stargazersCount"]

@@ -121,6 +121,8 @@ def test_github_terms_and_bounded_readme_recall(monkeypatch):
     assert len(calls) == 1 and calls[0][0][-5:] == ["--", "C#", "white ink", "in:readme", "--help"]
     providers.search_github("hello world", 4, source="firstparty:github")
     assert len(calls) == 2
+    providers.search_github('6" acrylic', 4)
+    assert calls[-1][0][-3:] == ["--", '6"', "acrylic"]
 
 
 def test_github_no_expansion_after_error_or_cancel(monkeypatch):
@@ -156,6 +158,19 @@ def test_explicit_site_and_case_sensitive_lookup():
     assert _cache_key("AbC123", "web", 5, ()) != _cache_key("abc123", "web", 5, ())
 
 
+def test_site_filter_before_ranking_with_mixed_hosts(monkeypatch):
+    import importlib
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    hosts = ("other.example.org", "blog.csdn.net.example.org", "blog.csdn.net", "en.blog.csdn.net")
+    rows = [{"url": f"https://{host}/item", "title": host} for host in hosts]
+    monkeypatch.setattr(dr, "search_ddgs", lambda q, n: rows)
+    monkeypatch.setattr(dr, "rerank", lambda q, items, top_k: (items[:top_k], "test"))
+    for term in ("oral history", "口述史"):
+        result = dr.federated_search("site:blog.csdn.net " + term, limit=2, engines=("ddgs",), cache_ttl=0)
+        assert [r["url"] for r in result["results"]] == [r["url"] for r in rows[2:]]
+
+
 def test_distinct_titles_under_shared_boilerplate():
     from wsc.search.fusion import fuse_and_deduplicate
 
@@ -182,3 +197,15 @@ def test_research_uses_only_readable_sources_and_stops_on_repeat(monkeypatch):
     assert [r["query"] for r in result["rounds"]] == ["アクリルスタンド", "アクリルスタンド 入稿"]
     assert [c["url"] for c in result["citations"]] == [pages[2].url]
     assert [f["error"] for f in result["failed_fetches"]] == ["blocked", "low"]
+
+
+def test_followup_keeps_title_context_and_limits_long_unsegmented_text():
+    from wsc.search.deep_research import _derive_followup_query
+
+    def refine(q, title, body="body"):
+        return _derive_followup_query(q, [dict(title=title, status=200, markdown=body)])
+
+    assert refine("pattern", "The making of cast paper") == "pattern The making of cast paper"
+    title = "口述史从老作坊的清晨谈起一名老师傅讲述铸纸工艺如何从传统手艺变成现代展览艺术"
+    assert refine("口述史", title, "我跟父亲学的是铸纸工艺。") == "口述史 铸纸工艺"
+    assert refine("字形", "字形") == "字形"
