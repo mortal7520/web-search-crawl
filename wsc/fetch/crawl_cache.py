@@ -13,7 +13,10 @@ from wsc.kernel.config import APP_ROOT, file_lock
 def cache_root() -> Path:
     # Crawl4AI captures defaults at import time. Check before the first import,
     # including map/extract, which import the package but never need its SQL cache.
-    base = Path(os.environ.get("CRAWL4_AI_BASE_DIRECTORY") or ".").resolve()
+    configured = os.environ.get("CRAWL4_AI_BASE_DIRECTORY")
+    if not configured or not configured.strip():
+        raise RuntimeError("Crawl4AI cache directory is unset")
+    base = Path(configured).resolve()
     directory = (base / ".crawl4ai").resolve()
     if not base.is_relative_to(APP_ROOT.resolve()) or directory.parent != base or base == Path.home().resolve():
         raise RuntimeError("Crawl4AI cache must be under WSC_APP_ROOT, outside the home cache")

@@ -66,6 +66,13 @@ def exercise(root: Path, phase: str) -> None:
     base = "https://93.184.216.34/"
     response = AsyncCrawlResponse(html="<p>" + "offline article body " * 40 + "</p>",
                                  response_headers={}, status_code=200)
+    # Capture actual sqlite opens, including aiosqlite's worker threads.
+    opened = []
+    def audit(event, args):
+        if event == "sqlite3.connect":
+            opened.append(Path(args[0]).resolve())
+
+    sys.addaudithook(audit)
     with patch("crawl4ai.migrations.run_migration", new_callable=AsyncMock) as migrate, \
             patch.object(Strategy, "__aenter__", new_callable=AsyncMock), \
             patch.object(Strategy, "__aexit__", new_callable=AsyncMock, return_value=False), \
@@ -83,6 +90,20 @@ def exercise(root: Path, phase: str) -> None:
         assert site["ok"]
         assert asyncio.run(cache_mode(True)) == mode
         migrate.assert_not_called()
+        assert legacy not in opened
+        assert (target in opened) == (phase == "fresh")
+        cwd = Path.cwd()
+        try:
+            os.chdir(app)
+            for empty in (None, "", " "):
+                if empty is None:
+                    os.environ.pop("CRAWL4_AI_BASE_DIRECTORY")
+                else:
+                    os.environ["CRAWL4_AI_BASE_DIRECTORY"] = empty
+                rejected = browser.fetch_crawl4ai(base)
+                assert not rejected.ok() and "cache directory is unset" in rejected.error
+        finally:
+            os.chdir(cwd)
         os.environ["CRAWL4_AI_BASE_DIRECTORY"] = str(home)
         rejected = browser.fetch_crawl4ai(base)
         assert not rejected.ok() and "cache" in rejected.error
@@ -94,7 +115,7 @@ def exercise(root: Path, phase: str) -> None:
     else:
         with sqlite3.connect(target) as conn:
             assert conn.execute("SELECT COUNT(*) FROM crawled_data").fetchone()[0] == 3
-    print(phase, "three fetch paths, five protected pointers, no migration")
+    print(phase, "three fetch paths, five protected pointers, no migration, zero legacy opens, missing root blocked")
 
 
 if __name__ == "__main__":
