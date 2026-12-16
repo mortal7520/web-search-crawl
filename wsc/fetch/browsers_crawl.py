@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import time
 import urllib.parse
 import weakref
+from collections import defaultdict, deque
 from typing import Any
 
-from wsc.fetch.distill import html_to_md
+from wsc.fetch.batch import Batch, page_row, summarize
+from wsc.fetch.distill import html_to_md, parse_content_signals
 from wsc.fetch.http import discover_llms_txt, fetch_http
 from wsc.kernel.config import find_chrome, run_async
 from wsc.kernel.models import Page
@@ -67,6 +70,19 @@ def _attach_ssrf_hook(crawler: Any, *, private: bool) -> None:
     crawler.crawler_strategy.set_hook("before_goto", _before_goto)
 
 
+def _extract_page(p: Page, result: Any) -> None:
+    p.html = str(getattr(result, "html", "") or "")
+    md = getattr(result, "markdown", None)
+    # An empty structured result must never turn into the object's repr.
+    for candidate in (getattr(md, "fit_markdown", None), getattr(md, "raw_markdown", None), md):
+        if isinstance(candidate, str) and candidate.strip():
+            p.markdown = candidate.strip()
+            break
+    p.title, fallback, p.links = html_to_md(p.html, p.url)
+    p.markdown = p.markdown or fallback
+    p.text = p.markdown
+
+
 def fetch_crawl4ai(
     url: str,
     *,
@@ -107,14 +123,7 @@ def fetch_crawl4ai(
         if not success:
             p.error = str(getattr(res, "error_message", "crawl4ai failed"))[:240]
         else:
-            p.html = str(getattr(res, "html", "") or "")
-            md_obj = getattr(res, "markdown", "")
-            p.markdown = str(getattr(md_obj, "fit_markdown", "") or getattr(md_obj, "raw_markdown", "") or md_obj or "").strip()
-            p.text = p.markdown
-            p.title, fallback_md, p.links = html_to_md(p.html, final_url)
-            if not p.markdown:
-                p.markdown = fallback_md
-                p.text = fallback_md
+            _extract_page(p, res)
             tables = getattr(res, "tables", None)
             if tables:
                 p.meta["tables_count"] = len(tables)
@@ -215,47 +224,30 @@ def map_site(
         return {"ok": False, "engine": "crawl4ai:AsyncUrlSeeder", "domain": domain, "error": scrub_credentials(str(exc)), "urls": []}
 
 
-def _format_results(raw_results: list[Any], *, engine: str, private: bool) -> dict[str, Any]:
-    pages: list[dict[str, Any]] = []
-    succeeded = 0
-    failed = 0
-    for r in raw_results:
-        u = str(getattr(r, "redirected_url", None) or getattr(r, "url", None) or "")
-        try:
-            validate_public_url(u, allow_private=private, resolve_dns=True)
-        except NetGuardError:
-            failed += 1
-            continue
-        html = str(getattr(r, "html", "") or "")
-        md_obj = getattr(r, "markdown", "")
-        md = str(getattr(md_obj, "fit_markdown", "") or getattr(md_obj, "raw_markdown", "") or md_obj or "").strip()
-        title, fallback_md, links = html_to_md(html, u)
-        if not md:
-            md = fallback_md
-        success = bool(getattr(r, "success", True))
-        raw_st = getattr(r, "status_code", None)
-        st = int(raw_st) if raw_st is not None else (200 if success else 0)
-        err = "" if success else str(getattr(r, "error_message", "crawl4ai failed"))[:200]
-        if not err and st >= 400:
-            err = f"HTTP {st}"
-        if not err and st == 0:
-            err = "transport_error"
-        pg = Page(url=u, status=st, engine=engine, title=title, markdown=md, text=md, links=links, error=err)
-        if tables := getattr(r, "tables", None):
-            pg.meta["tables"] = tables[:10]
-        if pg.ok():
-            succeeded += 1
+def _result_row(result: Any, *, engine: str, private: bool, batch: Batch | None = None) -> dict[str, Any]:
+    p = Page(url="", engine=engine)
+    try:
+        final = str(getattr(result, "redirected_url", None) or getattr(result, "url", None) or "")
+        p.url = batch.check_url(final) if batch else validate_public_url(final, allow_private=private)[0]
+        final_status = getattr(result, "redirected_status_code", None)
+        p.status = int(final_status if final_status is not None else getattr(result, "status_code", None) or 0)
+        error = getattr(result, "error_message", None) or getattr(getattr(result, "dispatch_result", None), "error_message", None)
+        if getattr(result, "success", None) is not True or error:
+            p.error = str(error or "crawl4ai failed")
         else:
-            failed += 1
-        pages.append(pg.to_dict())
-    return {
-        "ok": succeeded > 0 and failed == 0,
-        "engine": engine,
-        "count": len(pages),
-        "succeeded": succeeded,
-        "failed": failed,
-        "pages": pages,
-    }
+            _extract_page(p, result)
+            if tables := getattr(result, "tables", None):
+                p.meta["tables"] = tables[:10]
+            if headers := getattr(result, "response_headers", None):
+                p.meta["content_signals"] = parse_content_signals(headers)
+    except Exception as exc:
+        p.error = f"{type(exc).__name__}: {exc}"
+    return page_row(p)
+
+
+def _format_results(raw_results: list[Any], *, engine: str, private: bool) -> dict[str, Any]:
+    """Deep crawls discover URLs dynamically and have no fixed input slots."""
+    return summarize(engine, [_result_row(r, engine=engine, private=private) for r in raw_results])
 
 
 def crawl_batch_pages(
@@ -269,19 +261,27 @@ def crawl_batch_pages(
     private: bool = False,
 ) -> dict[str, Any]:
     """RAM-bounded parallel batch crawl using Crawl4AI `MemoryAdaptiveDispatcher` (pure L2, no store import)."""
-    if not is_module_enabled("browser_crawl4ai"):
-        return {"ok": False, "error": "detached: browser_crawl4ai disabled", "pages": []}
-    clean_urls: list[str] = []
-    for u in urls:
-        try:
-            cu, _ = validate_public_url(u, allow_private=private)
-            clean_urls.append(cu)
-        except NetGuardError:
-            continue
-    if not clean_urls:
-        return {"ok": False, "error": "no valid public URLs", "pages": []}
+    batch = Batch(
+        urls, "crawl4ai:arun_many", private=private, proxy=proxy,
+        disabled="" if is_module_enabled("browser_crawl4ai") else "detached: browser_crawl4ai disabled",
+    )
+    if not batch.requests:
+        return batch.report()
+    # arun_many streams in completion order. Consume each source occurrence once,
+    # never matching by redirected_url or borrowing a neighbour's result.
+    pending: dict[str, deque[int]] = defaultdict(deque)
+    for index, url in batch.requests.items():
+        pending[url].append(index)
 
-    async def _run_many() -> list[Any]:
+    async def _accept(result: Any) -> None:
+        source = getattr(result, "url", None)
+        if not isinstance(source, str) or not pending.get(source):
+            batch.unexpected += 1
+            return
+        index = pending[source].popleft()
+        batch.rows[index] = await asyncio.to_thread(_result_row, result, engine=batch.engine, private=private, batch=batch)
+
+    async def _run_many() -> None:
         from crawl4ai import AsyncWebCrawler, BM25ContentFilter, CacheMode, CrawlerRunConfig, MemoryAdaptiveDispatcher
         from crawl4ai.content_filter_strategy import PruningContentFilter
         from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
@@ -298,18 +298,22 @@ def crawl_batch_pages(
             memory_threshold_percent=float(memory_threshold),
             max_session_permit=max(1, min(int(max_concurrency), 12)),
         )
-        out: list[Any] = []
         async with AsyncWebCrawler(config=bcfg) as crawler:
             _attach_ssrf_hook(crawler, private=private)
-            stream = await crawler.arun_many(urls=clean_urls, config=rcfg, dispatcher=dispatcher)
+            stream = await crawler.arun_many(urls=list(batch.requests.values()), config=rcfg, dispatcher=dispatcher)
             if hasattr(stream, "__aiter__"):
                 async for item in stream:
-                    out.append(item)
+                    await _accept(item)
             elif isinstance(stream, list):
-                out.extend(stream)
-        return out
+                for item in stream:
+                    await _accept(item)
 
-    return _format_results(run_async(_run_many()), engine="crawl4ai:arun_many", private=private)
+    try:
+        run_async(_run_many())
+    except Exception as exc:
+        batch.error = f"{type(exc).__name__}: {exc}"
+
+    return batch.report()
 
 
 def crawl_site_pages(
