@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import subprocess
 import sys
 import tempfile
 import time
@@ -327,11 +328,30 @@ def run_stdio_isolated(server: MCPServer) -> None:
 
 
 def main() -> None:
-    transport = os.environ.get("WSC_MCP_TRANSPORT", "stdio").strip().lower()
-    if transport == "streamable-http":
+    from wsc.kernel.config import find_node
+
+    if os.environ.get("WSC_MCP_TRANSPORT", "stdio").strip().lower() == "streamable-http":
         mcp.run(transport="streamable-http")
-    else:
-        run_stdio_isolated(mcp)
+        return
+
+    # The shared host opens a direct stdio session without a profile proxy.
+    managed = os.environ.get("WSC_MCP_SUPERVISED") == "1"
+    if not managed:
+        node = find_node()
+        if node:
+            proxy = Path(__file__).with_name("mcp_proxy.mjs")
+            entry = proxy.resolve().parents[2] / "crawl" / "mcp_server.py"
+            profile = os.environ.get("WSC_MCP_PROFILE", "full")
+            idle = os.environ.get("WSC_MCP_PROXY_IDLE_MS", "120000")
+            if not idle.isdecimal() or not 0 < int(idle) <= 2_147_483_647:
+                raise SystemExit("Invalid WSC_MCP_PROXY_IDLE_MS")
+            command = [str(node), str(proxy), "--profile", profile, "--idle-ms", idle,
+                       "--", sys.executable, "-B", str(entry)]
+            raise SystemExit(subprocess.call(command))
+        if os.environ.get("WSC_MCP_PROFILE", "full") != "full":
+            raise SystemExit("MCP profile requires Node.js")
+        print("No Node.js available. Restart crawl-kit after updates.", file=sys.stderr)
+    run_stdio_isolated(mcp)
 
 
 if __name__ == "__main__":
