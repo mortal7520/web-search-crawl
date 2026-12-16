@@ -148,6 +148,12 @@ wsc doctor
 wsc audit
 ```
 
+### 核对批量结果
+
+`wsc batch` 和 `crawl_batch` 按输入顺序逐条返回。用从零开始的 `input_index` 对应原输入。被拒项的地址可能留空。Crawl4AI 按原始地址匹配回包，重复地址按完成顺序各占一个位置。多个地址跳转到同一个 `url` 也分开计算。未返回的项记为失败，多余回包、流中断和空批次都会让整批的 `ok` 为假。
+
+公开地址在发起页面请求前检查 robots，提取前复核最终地址。逐条检查 `ok`、`error` 和 `meta.text_quality`。标为 `low` 或 `incomplete` 的残缺正文不得引用。单页取证继续用 `crawl_fetch` 并传入 `respect_robots=true`。
+
 ## MCP 接入
 
 仓库内置两套官方 `mcp` v2 服务端与零拷贝按需裁剪代理（[`wsc/surfaces/mcp_proxy.mjs`](./wsc/surfaces/mcp_proxy.mjs)，保留根垫片 `wsc/mcp_proxy.mjs`）：

@@ -148,6 +148,12 @@ wsc doctor
 wsc audit
 ```
 
+### Reading batch results
+
+`wsc batch` and `crawl_batch` return one row per input in order. Match by zero-based `input_index`. Rejected inputs can have blank URLs. Each Crawl4AI response consumes one slot for its original URL in completion order, even when several requests redirect to the same `url`. A missing response fails its slot. Extra responses, an interrupted stream or an empty batch prevent overall success.
+
+Public batches check robots before dispatch and validate the final URL before extraction. Check each row’s `ok`, `error` and `meta.text_quality`. Never cite partial text marked `low` or `incomplete`. For individual evidence, keep using `crawl_fetch` with `respect_robots=true`.
+
 ## MCP Integration
 
 WebSearchCrawl ships two official `mcp` v2 servers plus a zero-copy subsetting proxy ([`wsc/surfaces/mcp_proxy.mjs`](./wsc/surfaces/mcp_proxy.mjs), with root shim `wsc/mcp_proxy.mjs`):
