@@ -41,7 +41,7 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    raw = f"{q.lower()}|{plat}|{int(limit)}|{','.join(engines)}"
+    raw = f"{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -169,22 +169,21 @@ def federated_search(
     return res
 
 
+def _usable(page: dict[str, Any]) -> bool:
+    return (not page.get("error") and 200 <= int(page.get("status") or 0) < 400
+            and bool((page.get("markdown") or "").strip())
+            and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
+
+
 def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> str:
-    """Derive a concrete Round-2 verification/contrast query without requiring an external LLM."""
-    base_toks = set(re.findall(r"[a-zA-Z0-9_-]{3,}|[\u4e00-\u9fff]{2,}", query.lower()))
-    extra: list[str] = []
+    """Refine with one term from a readable source, in its original language."""
     for pg in fetched_pages:
-        title = str(pg.get("title") or "")
-        for tok in re.findall(r"[A-Za-z0-9_-]{4,}|[\u4e00-\u9fff]{2,4}", title):
-            if tok.lower() not in base_toks and tok not in extra:
-                extra.append(tok)
-                if len(extra) >= 2:
-                    break
-        if len(extra) >= 2:
-            break
-    if extra:
-        return f"{query} {' '.join(extra)} architecture pitfalls"
-    return f"{query} official documentation pitfalls"
+        if not _usable(pg):
+            continue
+        for term in re.findall(r"\b[^\W_]{2,32}\b", pg.get("title") or ""):
+            if term.casefold() not in query.casefold() and not term.isnumeric() and term.upper() not in {"AND", "OR", "NOT"}:
+                return f"{query} {term}"
+    return query
 
 
 def deep_research(
@@ -247,6 +246,8 @@ def deep_research(
         })
         if ridx < n_rounds:
             cur_query = _derive_followup_query(q, fetched)
+            if any(r["query"] == cur_query for r in round_logs):
+                break
 
     any_round_ok = any(r["ok"] for r in round_logs)
     if int(schema_version) <= 1:
@@ -261,12 +262,9 @@ def deep_research(
             out_v1["error"] = last_search_err or "all search rounds failed"
         return out_v1
 
-    good_pages = [
-        p for p in all_pages
-        if not p.get("error") and 200 <= int(p.get("status") or 0) < 400 and len((p.get("markdown") or "").strip()) > 0
-    ]
+    good_pages = [p for p in all_pages if _usable(p)]
     failed_fetches = [
-        {"url": p.get("url"), "engine": p.get("engine"), "status": p.get("status"), "error": p.get("error") or "empty_content"}
+        {"url": p.get("url"), "engine": p.get("engine"), "status": p.get("status"), "error": p.get("error") or (p.get("meta") or {}).get("text_quality") or "empty_content"}
         for p in all_pages
         if p not in good_pages
     ]
