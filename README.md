@@ -1,29 +1,53 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-light.svg">
-    <img alt="WebSearchCrawl v4.2" src="./docs/assets/hero-dark.svg" width="100%">
-  </picture>
-</p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/masthead-dark.svg"><img src="assets/masthead-light.svg" alt="WebSearchCrawl"></picture>
 
-<p align="center">
-  <a href="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/mortal7520/web-search-crawl/releases/tag/v4.2.0"><img alt="Release v4.2.0" src="https://img.shields.io/badge/release-v4.2.0-0284c7?style=flat"></a>
-  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-059669?style=flat"></a>
-  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat">
-  <img alt="Go 1.22+" src="https://img.shields.io/badge/go-1.22%2B-00add8?style=flat">
-  <a href="./tach.toml"><img alt="tach enforced" src="https://img.shields.io/badge/boundaries-tach_enforced-18181b?style=flat"></a>
-</p>
+<p align="center"><strong>Find what you’re looking for, even when you don’t yet know what to call it.</strong><br>Give AI agents the tools to search the web, read documents, and build a library of original sources.</p>
 
-<p align="center">
-  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
-</p>
+<p align="center"><a href="#installation">Start</a> · <a href="#mcp-integration">MCP</a> · <a href="https://github.com/mortal7520/web-search-crawl/releases/latest">Releases</a> · <a href="LICENSE">MIT</a> · <a href="README.zh-CN.md">中文</a></p>
+
+## Why WebSearchCrawl
+
+Sometimes the best search terms are buried in the very document you’re trying to find.
+
+I want to describe what I’m after in my own words and trust an AI to follow even the faintest lead. A hundred pages may repeat the same story. What I’m looking for might be a single paragraph in a neglected source that changes how I read all the others.
+
+## From a first lead to a research library
+
+| Stage | How WebSearchCrawl helps |
+| --- | --- |
+| **Search** | Search across engines and content platforms, or focus on a particular source. |
+| **Select** | Combine rankings and remove duplicate links. Optionally, rank the results again by how closely they match your question. |
+| **Read** | Read web pages in batches and extract text from PDFs and Office files to examine the full context. |
+| **Explore** | Follow new leads across search rounds. Review excerpts, citations, and a record of pages that failed to load. |
+| **Recall** | Save each passage with its source. Search your local library by keyword or meaning, even if you’ve forgotten the exact wording. |
+
+## Get started
+
+Use Python 3.11+. Platform access, document conversion and semantic search depend on the backends you configure.
+
+[Start](#installation) · [Full documentation](#architecture)
+
+<details><summary>Try it · Read a public page</summary>
+
+After installing the Python CLI, read a page directly and inspect the text and URL together.
+
+```sh
+wsc-py read https://example.org/ --engine http --no-cache --respect-robots --json
+```
+
+Selected fields from a run at [36e82e7](https://github.com/mortal7520/web-search-crawl/tree/36e82e76c009f8aa29d85b0f76aec7e6c7b7ace6)
+
+```json
+{
+  "url": "https://example.org/",
+  "status": 200,
+  "title": "Example Domain",
+  "engine": "http:curl_cffi_h2"
+}
+```
+
+</details>
 
 ---
-
-**WebSearchCrawl v4.2** is a clean, strictly layered 6-layer modular orchestration shell for AI agents (`L0 Kernel -> L1 GPU -> L2 Fetch -> L3 Search -> L4 Store/Desktop/Governance -> L5 Surfaces`, enforced by official Rust [`tach`](./tach.toml)). Instead of maintaining custom scrapers, caches, or vector stores, it wires maintained open-source engines behind one cross-platform native Go CLI (`wsc`), one declarative module registry ([`modules.toml`](./modules.toml) with auto-derived `UsedBy` blast radius, 4-state contracts, and `[tombstones]`), and two `fd=1`-isolated official MCP v2 servers (`crawl-kit` with 12 tools and `agent-reach` with 7 tools covering 59 platforms).
-
-Legacy v3 remains untouched at git tag [`v3-legacy-archive`](https://github.com/mortal7520/web-search-crawl/releases/tag/v3-legacy-archive).
 
 ## Architecture
 

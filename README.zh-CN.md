@@ -1,29 +1,53 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-light.svg">
-    <img alt="WebSearchCrawl v4.2" src="./docs/assets/hero-dark.svg" width="100%">
-  </picture>
-</p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/masthead-dark.svg"><img src="assets/masthead-light.svg" alt="WebSearchCrawl"></picture>
 
-<p align="center">
-  <a href="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mortal7520/web-search-crawl/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/mortal7520/web-search-crawl/releases/tag/v4.2.0"><img alt="Release v4.2.0" src="https://img.shields.io/badge/release-v4.2.0-0284c7?style=flat"></a>
-  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-059669?style=flat"></a>
-  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat">
-  <img alt="Go 1.22+" src="https://img.shields.io/badge/go-1.22%2B-00add8?style=flat">
-  <a href="./tach.toml"><img alt="tach enforced" src="https://img.shields.io/badge/boundaries-tach_enforced-18181b?style=flat"></a>
-</p>
+<p align="center"><strong>循着一点线索，找到真正想找的东西。</strong><br>让 AI 跨平台搜集资料，深入阅读网页与文档，建立可反复查阅的本地资料库。</p>
 
-<p align="center">
-  <a href="./README.md">English</a> | <strong>简体中文</strong>
-</p>
+<p align="center"><a href="#快速安装">快速开始</a> · <a href="#mcp-接入">接入 MCP</a> · <a href="https://github.com/mortal7520/web-search-crawl/releases/latest">版本</a> · <a href="LICENSE">MIT</a> · <a href="README.md">English</a></p>
+
+## 为什么做 WebSearchCrawl
+
+有时，直到读到原文，才知道当初该用什么词去找它。
+
+我希望能用自己的话描述所求，哪怕线索有限，AI 也能循迹广搜，准确找到我需要的内容。搜得越广，越考验淘金的眼光。一百篇文章或许都在转述同一个说法，而一段少有人留意的原始记录，却足以改变我们对它的理解。
+
+## 从一条线索到一座资料库
+
+| 环节 | 能力 |
+| --- | --- |
+| **广搜** | 在多个搜索引擎和内容平台之间交叉检索，也可深入指定来源。 |
+| **筛选** | 合并重复网址，综合不同来源的排名。启用重排模型后，还能按结果与问题的相关性重新排序。 |
+| **精读** | 批量读取网页，提取 PDF 与 Office 文档正文，让摘要里的只言片语回到原有的上下文中。 |
+| **追索** | 沿着新线索逐轮检索，查阅原文节选、引用出处和未能读取的页面记录。 |
+| **回查** | 在本地保存正文与原始网址。即使只记得大意，也能通过语义检索找回段落，回到原文。 |
+
+## 开始使用
+
+使用 Python 3.11+，可通过命令行或 MCP 接入。平台访问、文档转换和语义检索取决于已配置的服务与依赖。
+
+[快速开始](#快速安装) · [完整文档](#系统架构)
+
+<details><summary>展开演示 · 读取一个公开网页</summary>
+
+安装 Python 命令行工具后，读取网页。返回的 markdown 字段里是正文，以下摘出来源、标题与请求状态。
+
+```sh
+wsc-py read https://example.org/ --engine http --no-cache --respect-robots --json
+```
+
+实测输出节选，版本 [36e82e7](https://github.com/mortal7520/web-search-crawl/tree/36e82e76c009f8aa29d85b0f76aec7e6c7b7ace6)
+
+```json
+{
+  "url": "https://example.org/",
+  "status": 200,
+  "title": "Example Domain",
+  "engine": "http:curl_cffi_h2"
+}
+```
+
+</details>
 
 ---
-
-**WebSearchCrawl v4.2** 是一个专为 AI Agent 打造的**清晰六层单向 DAG 可插拔编排底座**（`L0 Kernel -> L1 GPU -> L2 Fetch -> L3 Search -> L4 Store/Desktop/Governance -> L5 Surfaces`，由官方 Rust [`tach`](./tach.toml) 强校验零逆向依赖）。它不再重复造轮子，而是深度串联成熟开源项目，对外提供跨平台 Go 命令行（`wsc`）、声明式模块注册表（[`modules.toml`](./modules.toml)，含自动推导 `UsedBy` 爆炸半径、四态契约与 `[tombstones]`）以及两套 `fd=1` 隔离的官方 MCP v2 服务（`crawl-kit` 12 工具与 `agent-reach` 7 工具覆盖 59 平台）。
-
-旧版 v3 完整归档在标签 [`v3-legacy-archive`](https://github.com/mortal7520/web-search-crawl/releases/tag/v3-legacy-archive)。
 
 ## 系统架构
 
