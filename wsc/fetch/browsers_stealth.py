@@ -8,8 +8,9 @@ import os
 import time
 from typing import Any
 
-from wsc.fetch.distill import html_to_md
-from wsc.kernel.config import APP_ROOT, find_chrome, run_async
+from wsc.fetch.batch import Batch, page_row
+from wsc.fetch.distill import html_to_md, parse_content_signals
+from wsc.kernel.config import APP_ROOT, decode_http_bytes, find_chrome, run_async
 from wsc.kernel.models import Page
 from wsc.kernel.net_guard import NetGuardError, async_is_safe_subresource_url, is_safe_subresource_url, scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
@@ -94,19 +95,15 @@ def fetch_batch_stealth(
     private: bool = False,
 ) -> dict[str, Any]:
     """Scrapling 0.5 pooled `AsyncStealthySession` with pre-nav `page_setup` SSRF guard and optional `ProxyRotator`."""
-    if not is_module_enabled("browser_scrapling"):
-        return {"ok": False, "error": "detached: browser_scrapling disabled", "pages": []}
-    clean_urls: list[str] = []
-    for u in urls:
-        try:
-            cu, _ = validate_public_url(u, allow_private=private)
-            clean_urls.append(cu)
-        except NetGuardError:
-            continue
-    if not clean_urls:
-        return {"ok": False, "error": "no valid public URLs", "pages": []}
+    batch = Batch(
+        urls, "scrapling:AsyncStealthySession", private=private, proxy=proxies[0] if proxies else None,
+        disabled="" if is_module_enabled("browser_scrapling") else "detached: browser_scrapling disabled",
+    )
+    if not batch.requests:
+        return batch.report()
+    pool_stats: dict[str, Any] = {}
 
-    async def _run() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    async def _run() -> None:
         from scrapling.fetchers import AsyncStealthySession
 
         session_kw: dict[str, Any] = {
@@ -118,20 +115,23 @@ def fetch_batch_stealth(
             "timeout": int(timeout * 1000),
         }
         if proxies:
-            with contextlib.suppress(Exception):
-                from scrapling.fetchers import ProxyRotator
+            from scrapling.fetchers import ProxyRotator
 
-                session_kw["proxy_rotator"] = ProxyRotator(list(proxies))
+            session_kw["proxy_rotator"] = ProxyRotator(list(proxies))
 
-        pages: list[dict[str, Any]] = []
-        pool_stats: dict[str, Any] = {}
         async with AsyncStealthySession(**session_kw) as session:
-            async def _one(u: str) -> dict[str, Any]:
+            async def _one(index: int, u: str) -> None:
                 t0 = time.perf_counter()
-                p = Page(url=u, engine="scrapling:AsyncStealthySession")
+                p = Page(url=u, engine=batch.engine)
                 try:
+                    guard_ready = private
+
                     async def _guard_setup_async(page: Any) -> Any:
-                        if not private:
+                        nonlocal guard_ready
+                        if private:
+                            return page
+                        guard_ready = False
+                        try:
                             if not hasattr(page, "route"):
                                 raise NetGuardError("scrapling async page.route unavailable (fail-closed)", state="network_policy_rejected")
 
@@ -150,29 +150,41 @@ def fetch_batch_stealth(
                                         await ws.close(code=1008, reason="blockedbyclient")
 
                                 await page.route_web_socket("**/*", _ws_handler)
-                        return page
+                            guard_ready = True
+                            return page
+                        except Exception:
+                            # Scrapling logs setup exceptions and proceeds to goto.
+                            await page.close()
+                            raise
 
                     resp = await session.fetch(u, page_setup=_guard_setup_async)
-                    final_url, _ = validate_public_url(str(getattr(resp, "url", u) or u), allow_private=private)
-                    body = str(getattr(resp, "html_content", "") or getattr(resp, "body", b"").decode("utf-8", "replace"))
-                    p.url, p.status, p.html = final_url, int(getattr(resp, "status", 200) or 200), body
-                    p.title, p.markdown, p.links = html_to_md(body, final_url)
+                    if not guard_ready:
+                        raise NetGuardError("scrapling page guard not verified")
+                    p.url = await asyncio.to_thread(batch.check_url, str(getattr(resp, "url", "") or ""))
+                    p.status = int(getattr(resp, "status", None) or 0)
+                    headers = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+                    if headers:
+                        p.meta["content_signals"] = parse_content_signals(headers)
+                    p.html = getattr(resp, "html_content", "") or decode_http_bytes(
+                        getattr(resp, "body", b""), headers.get("content-type", ""), meta=p.meta,
+                    )
+                    p.title, p.markdown, p.links = html_to_md(p.html, p.url)
                     p.text = p.markdown
-                    if p.status >= 400:
-                        p.error = f"HTTP {p.status}"
                 except Exception as exc:
-                    p.error = scrub_credentials(f"{type(exc).__name__}: {exc}")
+                    p.error = f"{type(exc).__name__}: {exc}"
                 p.elapsed_ms = (time.perf_counter() - t0) * 1000
-                return p.to_dict()
+                batch.rows[index] = page_row(p)
 
-            pages = list(await asyncio.gather(*(_one(u) for u in clean_urls)))
+            await asyncio.gather(*(_one(i, u) for i, u in batch.requests.items()))
             if hasattr(session, "get_pool_stats"):
                 with contextlib.suppress(Exception):
-                    pool_stats = dict(session.get_pool_stats())
-        return pages, pool_stats
+                    pool_stats.update(session.get_pool_stats())
 
-    pages, pool_stats = run_async(_run())
-    return {"ok": True, "engine": "scrapling:AsyncStealthySession", "count": len(pages), "pool_stats": pool_stats, "pages": pages}
+    try:
+        run_async(_run())
+    except Exception as exc:
+        batch.error = f"{type(exc).__name__}: {exc}"
+    return {**batch.report(), "pool_stats": pool_stats}
 
 
 def fetch_cloakbrowser(

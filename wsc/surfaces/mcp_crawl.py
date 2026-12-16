@@ -247,7 +247,7 @@ def crawl_map(domain: str, query: str = "", source: str = "sitemap+cc", max_urls
 
 @mcp.tool()
 def crawl_batch(urls: list[str], engine: str = "crawl4ai", query: str = "", max_concurrency: int = 4, ingest_memory: bool = False) -> str:
-    """RAM-bounded parallel batch crawl via Crawl4AI MemoryAdaptiveDispatcher or Scrapling AsyncStealthySession."""
+    """Crawl4AI or Scrapling batch with robots checks. Inspect each ordered page's input_index, ok, error and meta.text_quality."""
     from wsc.store.pipeline import crawl_batch as _crawl_batch
 
     return _j(_crawl_batch(urls, engine=engine, query=query, max_concurrency=max_concurrency, ingest_memory=ingest_memory))

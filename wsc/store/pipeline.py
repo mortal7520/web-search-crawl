@@ -10,11 +10,18 @@ from wsc.store.memory import MemoryStore
 
 def ingest_pages(pages: list[dict[str, Any]]) -> dict[str, Any]:
     """Ingest successful pages into `MemoryStore`, checking per-page outcomes and only rebuilding indexes on real writes."""
-    mem = MemoryStore()
+    mem = None
     count = 0
     errors: list[dict[str, str]] = []
     for pg in pages:
+        meta = pg.get("meta") or {}
+        if pg.get("ok") is False or meta.get("text_quality") in {"low", "incomplete"}:
+            continue
+        if (meta.get("content_signals") or {}).get("allow_cache") is False:
+            continue
         if not pg.get("error") and 200 <= int(pg.get("status") or 0) < 400 and (pg.get("markdown") or "").strip():
+            if mem is None:
+                mem = MemoryStore()
             url = str(pg["url"])
             res = mem.ingest(url=url, title=str(pg.get("title") or ""), markdown=str(pg["markdown"]), build_fts=False)
             if res.get("ok") and int(res.get("chunks") or 0) > 0:
@@ -22,7 +29,7 @@ def ingest_pages(pages: list[dict[str, Any]]) -> dict[str, Any]:
             elif not res.get("ok"):
                 errors.append({"url": url, "error": str(res.get("error") or "ingest_failed")})
     index_res: dict[str, Any] = {"ok": True, "errors": []}
-    if count > 0:
+    if count > 0 and mem is not None:
         index_res = mem.rebuild_indexes()
     return {
         "ingested_pages": count,
@@ -73,7 +80,12 @@ def crawl_batch(
             private=private,
         )
     if ingest_memory and res.get("pages"):
-        attach_ingestion(res)
+        try:
+            attach_ingestion(res)
+        except Exception as exc:
+            res.update(ok=False, error=f"ingestion_failed: {type(exc).__name__}")
+        if res.get("ingest_errors") or "index_errors" in res:
+            res["ok"] = False
     return res
 
 
