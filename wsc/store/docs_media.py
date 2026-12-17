@@ -90,7 +90,8 @@ def _ocr_pdf_gpu(path: Path, *, max_pages: int = 8) -> dict[str, Any] | None:
 
 
 def convert_document(path: str | Path, *, deep: bool = False, ocr: bool = False,
-                     find: str | None = None, page: int | None = None, column: str = "full") -> dict[str, Any]:
+                     find: str | None = None, page: int | None = None, column: str = "full",
+                     scan: bool = False) -> dict[str, Any]:
     """Convert PDF/Image/Office/Markdown via `pdf_oxide` (Rust) -> RTX GPU OCR -> isolated `IBM Docling` -> `markitdown`."""
     if not is_module_enabled("doc_rust"):
         return {"ok": False, "error": "detached: doc_rust disabled", "markdown": ""}
@@ -99,6 +100,11 @@ def convert_document(path: str | Path, *, deep: bool = False, ocr: bool = False,
         return {"ok": False, "error": f"file not found: {p}", "markdown": ""}
 
     suffix = p.suffix.lower()
+    if scan:
+        from wsc.store.scan import scan_file
+        if deep or ocr or suffix not in {".pdf", ".png", ".jpg", ".jpeg"}:
+            return {"ok": False, "error": "invalid_scan_scope", "markdown": ""}
+        return {"markdown": "", **scan_file(p, find, page, column)}
     if find is not None or page is not None or column != "full":
         if suffix != ".pdf" or deep or ocr:
             return {"ok": False, "error": "find_requires_local_pdf_text_layer", "markdown": ""}

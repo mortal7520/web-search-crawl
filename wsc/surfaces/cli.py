@@ -91,6 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     pd = sub.add_parser("doc", help="Convert PDF/Image/Office/Media via pdf_oxide / RTX GPU OCR / isolated Docling / markitdown / yt-dlp")
     pd.add_argument("target")
+    pd.add_argument("--scan", action="store_true", help="Locate --find with local Windows OCR in a PDF or PNG/JPEG (up to 8 pages or --page)")
     pd.add_argument("--find", help="Find a case-sensitive phrase in a local PDF text layer (first 50 pages by default)")
     pd.add_argument("--page", type=int, help="Limit --find to this PDF page (1-based)")
     pd.add_argument("--column", choices=("full", "left", "right"), default="full", help="Search full width or a page half")
@@ -280,10 +281,10 @@ def main(argv: list[str] | None = None) -> int:
 
         t = str(args.target)
         if t.startswith(("http://", "https://")):
-            lookup = args.find is not None or args.page is not None or args.column != "full"
+            lookup = args.scan or args.find is not None or args.page is not None or args.column != "full"
             res = {"ok": False, "error": "find_requires_local_pdf_text_layer"} if lookup else fetch_media_meta(t)
         else:
-            res = convert_document(t, deep=args.deep, ocr=args.ocr, find=args.find, page=args.page, column=args.column)
+            res = convert_document(t, deep=args.deep, ocr=args.ocr, find=args.find, page=args.page, column=args.column, scan=args.scan)
         _dump(res)
         return 0 if res.get("ok") else 1
 
