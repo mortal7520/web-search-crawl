@@ -226,6 +226,25 @@ def test_followup_uses_live_availability_without_repeating_blocked_routes(monkey
     assert "限定范围外" in render_brief(second)
 
 
+def test_ddgs_failure_states_do_not_disclose_query_or_response(monkeypatch):
+    import ddgs
+    from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
+    from wsc.search.providers import search_ddgs
+
+    for error, expected in [(TimeoutException("private"), "timeout"),
+                            (RatelimitException("private"), "restricted"),
+                            (DDGSException(RatelimitException("private")), "restricted"),
+                            (DDGSException(TimeoutError("private")), "timeout"),
+                            (DDGSException("No results found."), "empty"),
+                            (DDGSException("private"), "failed")]:
+        def fail(*args, **kwargs):
+            raise error
+        monkeypatch.setattr(ddgs, "DDGS", fail)
+        rows = search_ddgs("private", 4)
+        assert not rows and rows.state == expected
+        assert "private" not in repr(vars(rows))
+
+
 @pytest.mark.parametrize("engine", ["ddgs", "openserp"])
 def test_site_filter_precedes_display_cut_without_extra_reads(monkeypatch, engine):
     calls = []

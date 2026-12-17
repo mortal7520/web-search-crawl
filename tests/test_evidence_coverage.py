@@ -45,6 +45,19 @@ def test_explicit_gaps_from_real_excerpts_only(pool):
     assert "[4] 补到  checkpoint、starvation" in brief and "尚未读取" in brief
 
 
+def test_one_read_is_too_early_to_displace_a_leading_result_on_snippet_alone(pool):
+    hits, pages = pool
+    pages[U[1]].markdown = "SQLite WAL checkpoint starvation timeout: the original measurements."
+    # A later snippet advertises more query words but is not stronger evidence.
+    result = dr.deep_research(Q, rounds=1, max_fetch=2)
+    assert [p["url"] for p in result["fetched"]] == U[:2]
+    assert not result["failed_fetches"]
+    # A link in the actual material is stronger evidence than provider order.
+    pages[U[0]].links = [hits[4]["url"]]
+    linked = dr.deep_research(Q, rounds=1, max_fetch=2)
+    assert [p["url"] for p in linked["fetched"]] == [U[0], U[4]]
+
+
 @pytest.mark.parametrize("case", ["blocked", "mirror", "offsite", "bad_text", "fragment"])
 def test_misleading_snippet_does_not_verify_a_missing_term(pool, case):
     _, pages = pool

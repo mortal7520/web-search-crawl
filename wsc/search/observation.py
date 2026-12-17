@@ -421,7 +421,10 @@ class Observation:
             record = next((u for u in pending if u in self.records), None)
             if record:
                 take(record, "numbered_record_candidate")
-        if reserved and not chosen and cap and (lead := self._lead(pending)):
+        # A missing term after a single page is too weak to displace the next
+        # ranked result. Strong links above still apply, and the lead remains
+        # visible in coverage even if the budget ends here.
+        if reserved and not chosen and cap and len(self.originals) > 1 and (lead := self._lead(pending)):
             url, terms_to_check = lead
             take(url, "uncovered_terms")
             self.probes[url] = terms_to_check

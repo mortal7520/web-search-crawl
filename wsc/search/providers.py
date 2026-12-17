@@ -11,7 +11,6 @@ import time
 import urllib.parse
 import urllib.request
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 import idna
@@ -240,9 +239,23 @@ def available_tier0_providers() -> list[tuple[str, Any]]:
 def search_ddgs(query: str, limit: int) -> list[dict[str, Any]]:
     try:
         from ddgs import DDGS
-
+        from ddgs import exceptions
+    except ImportError:
+        return ProviderRows(state="unavailable")
+    try:
         raw = list(DDGS().text(query, max_results=max(1, min(limit, 20))))
         return clean_rows(raw, query=query, source="ddgs")
+    except exceptions.DDGSException as exc:
+        # The aggregator can wrap its last provider exception. Only inspect
+        # types and its explicit empty sentinel, never retain response text.
+        cause = exc.args[0] if len(exc.args) == 1 and isinstance(exc.args[0], Exception) else exc
+        if isinstance(exc, exceptions.TimeoutException) or isinstance(cause, exceptions.TimeoutException):
+            return ProviderRows(state="timeout")
+        if isinstance(exc, exceptions.RatelimitException) or isinstance(cause, exceptions.RatelimitException):
+            return ProviderRows(state="restricted")
+        if exc.args == ("No results found.",):
+            return ProviderRows(state="empty")
+        return ProviderRows.failure(cause)
     except Exception as exc:
         return ProviderRows.failure(exc)
 
