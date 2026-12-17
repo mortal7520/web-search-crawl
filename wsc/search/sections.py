@@ -86,6 +86,29 @@ def _blocks(text, wanted, names):
 _VERSION = re.compile(r"(?<![\w.-])v(\d+(?:\.\d+)*)(?!\w|[.-]\w)", re.I)
 
 
+def siblings(text: str, offset: int):
+    """Prose under a different heading with the same level and parent."""
+    if len(text) > 800_000 or not re.search(r"(?m)^ {0,3}(?:#|---|===)", text):
+        return
+    rows = list(_blocks(text, set(), set()))
+    home = next((path for a, b, path in rows if a <= offset < b), None)
+    if not home:
+        return
+    parser = MarkdownIt("commonmark")
+    level, heading, _ = home[-1]
+    for a, b, path in rows:
+        other = path[-1][1]
+        if (path[-1][0] != level or path[:-1] != home[:-1] or other is heading
+                or other["title"].casefold() == heading["title"].casefold()
+                or abs(a - offset) > 16000):
+            continue
+        # A clipped paragraph could leave the exception out of the quote.
+        if (a and text[a-1] != "\n") or (b < len(text) and text[b] not in "\r\n"):
+            continue
+        if visible := _visible(parser, text[a:b]):
+            yield heading, other, a, b, visible
+
+
 def _names(text, *, question=False):
     # Match the full suffix, including prerelease labels. A bare count in a
     # question stays optional; an explicit version needs a literal witness.

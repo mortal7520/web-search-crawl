@@ -10,6 +10,7 @@ from markdown_it import MarkdownIt
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.brief import _terms
+from wsc.search.sections import siblings, topic_terms
 
 # Only explicit language qualifies. In particular "does not block" can be an
 # advantage. Negation alone does not tell us whether a claim is challenged.
@@ -224,6 +225,35 @@ def side_by_side(observations: list[dict], subjects: tuple[str, ...]) -> list[di
         for best in _best_per_subject(candidates):
             rows[best["subject"]][role] = best
     return list(rows.values())
+
+
+def other_scenario(text: str, point: dict, subjects: tuple[str, ...]) -> dict | None:
+    """Connect a boundary to another setting. Never infer that it is contradicted."""
+    candidates = []
+    for heading, other, a, b, visible in siblings(text, point["start"]):
+        names = [n for n in subjects if re.search(
+            rf"(?<![a-z0-9_]){re.escape(n)}(?![a-z0-9_])", re.sub(r"https?://\S+", "", visible), re.I)]
+        if names != [point["subject"]] or not (_CAPABILITY.search(visible) or re.search(
+                r"\b(?:is|are) supported (?:by|through|with|via)\b", visible, re.I)):
+            continue
+        if scrub_credentials(text[a:b]) == text[a:b]:
+            candidates.append((heading, other, a, b, visible))
+    if not candidates:
+        return None
+    terms = (topic_terms(candidates[0][0]["title"]) & set(_terms(point["excerpt"]))) - _STOP
+    terms -= {t for name in subjects for t in _terms(name)}
+    if not terms:
+        return None
+    # The two headings and BOTH paragraphs must share a topic beyond the
+    # product name. Use the same morphology as the condition extractor.
+    samples = [(0, 0, value) for _, h, _, _, v in candidates for value in (h["title"], v)]
+    matches = _matches(terms, samples)
+    for i, (old, new, a, b, _) in sorted(enumerate(candidates), key=lambda x: abs(x[1][2]-point["start"])):
+        if common := matches[i*2] & matches[i*2+1]:
+            return {"url": point["url"], "subject": point["subject"], "condition_start": point["start"],
+                    "heading": old, "other_heading": new, "shared": sorted(common),
+                    "start": a, "end": b, "excerpt": text[a:b]}
+    return None
 
 
 def limitation_query(query: str, observations: list[dict], subjects: tuple[str, ...] = ()) -> str:

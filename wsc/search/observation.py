@@ -14,7 +14,7 @@ from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
-from wsc.search.qualifications import compare_statements, comparison_subjects, side_by_side, statements
+from wsc.search.qualifications import compare_statements, comparison_subjects, other_scenario, side_by_side, statements
 from wsc.search.sections import topic_terms
 
 
@@ -424,6 +424,11 @@ class Observation:
                 evidence["manuals"] = list(manuals.values())
                 if any("qualification" not in item for item in manuals.values()):
                     gaps.append("missing_manual_conditions")
+            for item in evidence.get("manuals", rows):
+                if point := item.get("qualification"):
+                    body = self.originals[candidate_key(point["url"])]["markdown"]
+                    if other := other_scenario(body, point, self.subjects):
+                        evidence.setdefault("other_scenarios", []).append(other)
             if not all("qualification" in row for row in rows):
                 gaps.append("missing_option_conditions")
             if any("qualification" in row and not row["qualification"]["topic_matches"] for row in rows):

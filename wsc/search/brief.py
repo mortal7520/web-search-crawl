@@ -237,6 +237,12 @@ def render_brief(result: dict[str, Any]) -> str:
                                  f"{_clean(part['excerpt'])}")
             if not row.get("qualification"):
                 lines.append("  未定位到该项的限制或前提。")
+    if evidence.get("other_scenarios"):
+        lines += ["", "同一来源的另一种场景（是否适用仍需核对）"]
+        for row in evidence["other_scenarios"]:
+            lines.append(f"[{by_url[row['url']]}] {_clean(row['subject'])}  "
+                         f"{_clean(row['heading']['title'])} → {_clean(row['other_heading']['title'])}")
+            lines.append(f"    字符 {row['start']}–{row['end']}  {_clean(row['excerpt'])}")
     if check and "qualification" in check:
         lines += ["", "适用条件核对（原文线索，需核实是否同一版本和场景）"]
         for key, label in (("capability", "能力描述"), ("qualification", "限制或前提")):

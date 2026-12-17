@@ -52,6 +52,8 @@ def _points(evidence):
                 if key not in seen:
                     seen.add(key)
                     yield point["url"], role, item.get("subject", ""), point
+    for p in evidence.get("other_scenarios", ()):
+        yield p["url"], "additional", p["subject"], p
     for p in evidence["passages"]:
         yield p["url"], "passage", "", p
         if p.get("additional"):
