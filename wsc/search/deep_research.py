@@ -488,7 +488,7 @@ def deep_research(
         fetch_budget = min(len(sources) if max_fetch is None else fetch_budget, max(0, limit))
 
     document, terms = "", ()
-    if sites and not target and platform == "web" and int(schema_version) == 2 and not find:
+    if sites and not target and platform in {"web", "supplied"} and int(schema_version) == 2 and not find:
         reduced = _document_query(q)
         if reduced != q:
             document = next(w for w in reduced.split() if not w.lower().startswith("site:"))
@@ -621,7 +621,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
                                                    if isinstance(u, str) and _in_scope(u, scope)
                                                    and (not host or directory.manual(u, host))]}
                 task.offer(hit, cur_query, rank, ridx)
-                if req.document and plan.document_path(url):
+                if req.document and not req.sources and plan.document_path(url):
                     task.discovery[url]["document_hint"] = True
                 if host and sres.get("stop_reason") == "reference_index":
                     task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})

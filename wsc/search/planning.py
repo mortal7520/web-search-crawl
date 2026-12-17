@@ -161,10 +161,10 @@ class ResearchPlan:
             else:
                 status = "candidate"
         elif self.request.document:
-            if checks[0]["state"] == "missing":
+            if "document_label" not in observed:
                 gaps.append("document_label_missing")
                 status = "unresolved"
-            elif any(c["state"] == "missing" for c in checks):
+            elif any(c["kind"] == "literal" and c["state"] == "missing" for c in checks):
                 gaps.append("document_terms_missing")
                 status = "candidate"
             else:

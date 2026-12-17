@@ -214,3 +214,16 @@ def test_sufficient_observation_stops_without_spending_second_round(monkeypatch)
     assert queries == [QUESTION] and d["citations"][0]["url"] == DOCUMENT
     assert d["evidence"]["halt"] == "document_terms_located"
     assert d["evidence"]["unread"] == [NOTE]
+
+
+@pytest.mark.parametrize("cap", [1, 2])
+def test_document_checks_do_not_reorder_or_expand_a_closed_pool(monkeypatch, cap):
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: pytest.fail("closed pool"))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, title="ICE-LOG",
+                        markdown="The albedo and salinity results.", meta={"final_url": u}))
+    d = dr.deep_research(QUESTION, sources=[NOTE, DOCUMENT], max_fetch=cap)
+    e = d["evidence"]
+    assert e["halt"] == "closed_pool" and [p["url"] for p in d["fetched"]] == [NOTE, DOCUMENT][:cap]
+    assert e["assessment"]["status"] == ("unresolved" if cap == 1 else "document_terms_located")
+    assert [c["state"] for c in e["assessment"]["checks"] if c["kind"] == "source"] == [
+        "observed", "missing" if cap == 1 else "observed"]
