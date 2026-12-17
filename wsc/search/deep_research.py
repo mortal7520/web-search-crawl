@@ -60,7 +60,7 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    version = "v9" if plat == "github" else "v6"
+    version = "v11" if plat == "github" else "v6"
     if "directory" in engines:
         version = "v10"
     raw = f"{version}|reports1|{q}|{plat}|{int(limit)}|{','.join(engines)}"
@@ -70,7 +70,10 @@ def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
 def _source_report(rows, accepted):
     rejected = len(rows) - len(accepted)
     state = "usable" if accepted else "off_scope" if rejected else getattr(rows, "state", "unknown")
-    return dict(state=state, accepted=len(accepted), off_scope=rejected, filtered=getattr(rows, "filtered", 0))
+    report = dict(state=state, accepted=len(accepted), off_scope=rejected, filtered=getattr(rows, "filtered", 0))
+    if getattr(rows, "lookups", None):
+        report["lookups"] = rows.lookups
+    return report
 
 
 def _retain_candidates(result, grouped, fused):

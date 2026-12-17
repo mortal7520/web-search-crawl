@@ -83,6 +83,7 @@ class ProviderRows(list):
 
     def __init__(self, rows=(), *, state="", filtered=0):
         super().__init__(rows)
+        self.lookups = []
         self.filtered = filtered
         self.state = state or ("usable" if self else "filtered" if filtered else "empty")
 
@@ -397,10 +398,10 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
             return []
         deadline = time.monotonic() + 15.0
 
-        def search(*extra: str, words=None) -> list[dict[str, Any]]:
+        def search(*extra: str, words: list[str] | None = None) -> ProviderRows:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
-                return []
+                return ProviderRows(state="timeout" if remaining <= 0 else "skipped")
             count = max(limit, 10) if extra and limit > 0 else limit
             cmd = [exe, "search", "repos", "--limit", str(count), "--json",
                    "fullName,url,description,stargazersCount,isFork", *extra, "--", *(words or terms)]
@@ -423,31 +424,31 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         primary = search()
     except Exception as exc:
         return ProviderRows.failure(exc)
-    if (source != "gh_cli" or limit <= 0 or getattr(primary, "state", "") in {"failed", "restricted", "timeout"} or any(
+    if (source != "gh_cli" or limit <= 0 or primary.state in {"skipped", "failed", "restricted", "timeout"} or any(
             t in {"AND", "OR", "NOT"} or not re.fullmatch(r"\w[\w.\-]*", t) for t in terms) or '"' in query):
         return primary
 
     # A project-shaped token or repeated family of names is a lead, never proof of authorship.
     name = repository_hint(terms, primary)
+    lookups = [dict(scope="query", state=primary.state, hits=len(primary))]
     exact = [r for r in primary if name and repository_matches(r["url"], name)]
     if len(terms) > 1 and (not primary or (name and not any(not r.get("is_fork") for r in exact))):
         # Keep the full use case and a separate identity lead if the user
         # supplies non-Latin context around one unambiguous project token.
         # No extra call, no dropped version/flag, no relaxed name matching.
-        identity = (name and terms.count(name) == 1 and (not primary or limit >= 2)
+        identity = (primary and limit >= 2 and name and terms.count(name) == 1
                     and all(t == name or (t.isalpha() and not any(c.isascii() for c in t)) for t in terms))
+        scope = "name" if identity else "name,description,readme"
         try:
-            if identity:
-                expanded = search("--match", "name", words=[name])
-                expanded = [r for r in expanded if not r.get("is_fork") and repository_matches(r["url"], name)]
-            else:
-                expanded = search("--match", "name,description,readme")
-        except Exception:
-            expanded = ProviderRows(state="failed")
+            expanded = search("--match", scope, words=[name] if identity else terms)
+        except Exception as exc:
+            expanded = ProviderRows.failure(exc)
+        lookups.append(dict(scope=scope, state=expanded.state, hits=len(expanded)))
         if not primary:
-            primary = expanded[:limit] if expanded else expanded
+            primary = ProviderRows(expanded[:limit]) if expanded else expanded
             name = name or repository_hint(terms, expanded)
-        exact.extend(r for r in expanded if name and repository_matches(r["url"], name))
+        exact.extend(r for r in expanded if name and repository_matches(r["url"], name)
+                     and (not identity or not r.get("is_fork")))
     if name:
         for row in primary:
             row["repository_hint"] = name
@@ -468,7 +469,9 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
     merged = {}
     for row in [*front, *primary, *exact]:
         merged.setdefault(row["url"], row)
-    return list(merged.values())[:limit] if merged else primary
+    result = ProviderRows(list(merged.values())[:limit]) if merged else primary
+    result.lookups = lookups
+    return result
 
 
 def repository_matches(url: str, name: str) -> bool:

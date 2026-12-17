@@ -256,3 +256,25 @@ def test_do_not_expand_after_primary_failure(monkeypatch):
     monkeypatch.setattr(providers, "run_cmd", failed)
     assert providers.search_github("InkMill 离线运行", 5).state == "failed"
     assert len(calls) == 1
+
+@pytest.mark.parametrize("second,status", [(["use/InkMill-extension"], "usable"),
+                                          (["fork/InkMill"], "usable"), (TimeoutError(), "timeout")])
+def test_empty_first_search_keeps_use_context_and_status(gh, second, status):
+    calls, replies = gh
+    replies[:] = [[], second]
+    r = dr.federated_search("InkMill 本地推理", platform="github", limit=3, cache_ttl=0)
+    report = r["source_reports"]["github"]
+    assert calls[1][0][-5:] == ["--match", "name,description,readme", "--", "InkMill", "本地推理"]
+    assert report["state"] == status
+    assert [a["state"] for a in report["lookups"]] == ["empty", status]
+    if status == "usable":
+        assert r["results"][0]["title"] == second[0]
+
+
+def test_optional_lookup_failure_is_visible_alongside_usable_results(gh):
+    _, replies = gh
+    replies[:] = [[WRAPPER], TimeoutError()]
+    result = dr.federated_search("InkMill 本地推理", platform="github", limit=3, cache_ttl=0)
+    report = result["source_reports"]["github"]
+    assert result["results"][0]["title"] == WRAPPER and report["state"] == "usable"
+    assert report["lookups"][-1] == {"scope": "name", "state": "timeout", "hits": 0}
