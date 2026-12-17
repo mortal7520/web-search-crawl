@@ -104,3 +104,10 @@ def test_specific_failures_before_a_title_lookup_survive(local):
     first = dr.deep_research(Q, rounds=1)
     assert not first["ok"] and first["error"] == "offline"
     assert local == [Q]
+
+
+def test_zero_candidates_cannot_confirm_a_requested_work(local, monkeypatch):
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **k: dict(ok=True, results=[]))
+    result = dr.deep_research(Q, rounds=1)
+    assert not result["ok"] and result["error"] == "no_readable_sources"
+    assert not result["fetched"] and not result["citations"] and not local

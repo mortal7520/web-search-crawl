@@ -695,7 +695,7 @@ def deep_research(
         out_v2.update(ok=False, error="no_readable_sources")
     elif not out_v2["ok"]:
         out_v2["error"] = last_search_err or "all search rounds failed"
-    elif locator and all_pages and not citations:
+    elif locator and not citations:
         out_v2.update(ok=False, error="no_readable_sources")
     elif target and not task.matches:
         out_v2.update(ok=False, error="target_not_found")
