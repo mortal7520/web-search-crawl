@@ -164,6 +164,8 @@ class EvidenceGraph:
                            rank=route.get("rank"), providers=list(route.get("sources", ())),
                            reason=route.get("reason", "rank" if route else "reserved"),
                            remaining_total=remaining)
+                if "after_failure" in route:
+                    row["after_failure"] = route["after_failure"]
                 if page.get("verified_metadata"):
                     row["state"] = "metadata"
                 elif not _usable(page):
@@ -523,6 +525,11 @@ class EvidenceGraph:
                     other, source = option
                     take(other, "different_preview")
                     self.discovery[other].update(repeated_rank=self.discovery[first]["rank"], repeated_in=source)
+                elif (not chosen and first not in self.targets and first not in self.records
+                      and (swap := self.frontier.alternate(first, pending, self.hints))):
+                    other, cause = swap
+                    take(other, "read_feedback")
+                    self.discovery[other]["after_failure"] = cause
                 else:
                     take(first, "additional_provider" if first != url else "")
                 break

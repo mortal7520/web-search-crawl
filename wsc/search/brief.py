@@ -628,7 +628,8 @@ def _references(citations, by_url):
 
 def _search_limits(result, evidence, citations):
     lines = []
-    if "no_candidates" in evidence["gaps"]:
+    empty = "no_candidates" in evidence["gaps"]
+    if empty or any(c["state"] != "located" for c in result.get("research", {}).get("criteria", ())):
         reasons = {"restricted": "访问受限", "failed": "调用失败", "filtered": "候选被过滤",
                    "invalid_response": "返回格式无法识别", "unavailable": "当前不可用",
                    "empty": "返回空列表", "off_scope": "均在限定范围外", "timeout": "超时",
@@ -637,6 +638,8 @@ def _search_limits(result, evidence, citations):
         for turn in result["rounds"]:
             groups = {}
             for name, report in turn.get("source_reports", {}).items():
+                if not empty and report["state"] == "usable":
+                    continue
                 groups.setdefault(reasons.get(report["state"], "未返回候选，原因未知"), []).append(_clean(name))
             if groups:
                 prefix = "缓存记录" if turn.get("cached") else "检索"

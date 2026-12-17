@@ -42,10 +42,11 @@ class BanditRouter:
         )
         return conn
 
-    def _decay(self, val: float, dt: float) -> float:
+    @staticmethod
+    def decay(val: float, dt: float, *, half_life: float = _HALF_LIFE_SEC) -> float:
         if dt <= 0:
             return val
-        return val * (0.5 ** (dt / _HALF_LIFE_SEC))
+        return val * (0.5 ** (dt / half_life))
 
     def record(self, arm: str, *, bucket: str, rows: list[dict[str, Any]], elapsed_sec: float) -> float:
         """Compute quality reward in [0, 1] from unique domains, snippet richness, and latency."""
@@ -67,8 +68,8 @@ class BanditRouter:
                         row = conn.execute("SELECT pulls, reward_sum, updated_at FROM bandit_arms WHERE bucket = ? AND arm = ?", (bucket, arm)).fetchone()
                         if row:
                             dt = max(0.0, now - float(row[2]))
-                            pulls = self._decay(float(row[0]), dt) + 1.0
-                            rsum = self._decay(float(row[1]), dt) + reward
+                            pulls = self.decay(float(row[0]), dt) + 1.0
+                            rsum = self.decay(float(row[1]), dt) + reward
                         else:
                             pulls, rsum = 1.0, reward
                         conn.execute(
@@ -98,7 +99,7 @@ class BanditRouter:
                             (bucket,),
                         ).fetchall():
                             dt = max(0.0, now - float(upd))
-                            stats[str(arm)] = (self._decay(float(pulls), dt), self._decay(float(rsum), dt))
+                            stats[str(arm)] = (self.decay(float(pulls), dt), self.decay(float(rsum), dt))
         except Exception:
             return list(arms)
 

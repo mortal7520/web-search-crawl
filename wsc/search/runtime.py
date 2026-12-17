@@ -246,6 +246,9 @@ def _read_batch(run: ResearchRun, step: Decision, fresh: list[str], pooled: bool
                             task.observe(page, section=point)
                     elif _usable(page):
                         task.observe(page, version, manual=req.manual)
+                    if plan.allows_suggestions(step) and not (work or task.catalogue or task.writer_comparison):
+                        task.frontier.feedback(requested, len(task.readings) + len(fetched) + 1,
+                                               page.get("status") or 0, _usable(page))
                 fetched.append(page)
             task.reconsider()
             # Do not start another wave after exhausting the original
