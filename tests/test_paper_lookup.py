@@ -103,3 +103,17 @@ def test_unverified_abstract_stops_before_pdf(route):
 def test_incompatible_scope_no_network(route, scope):
     assert not json.loads(research(V, find="Dot-Product", **scope))["ok"]
     assert not route[1]
+
+
+def test_pdf_failure_counts_once_without_promoting_abstract(route):
+    state, seen = route
+    state["found"] = False
+    assert json.loads(research(V, find="Dot-Product", max_fetch=1))["error"] == "insufficient_read_budget"
+    assert not seen
+    d = json.loads(research(V, find="Dot-Product", max_fetch=2))
+    assessment = d["evidence"]["assessment"]
+    turn, = d["rounds"]
+    assert seen == [ABS, PDF] and assessment["reads"] == turn["fetched"] == 2
+    assert assessment["failed_reads"] == turn["failed"] == len(d["failed_fetches"]) == 1
+    assert assessment["status"] == turn["progress"] == "unresolved"
+    assert not d["ok"] and turn["cited"] == 1 and "read_failures" in d["evidence"]["gaps"]

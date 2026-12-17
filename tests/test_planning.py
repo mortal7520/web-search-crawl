@@ -6,7 +6,7 @@ import pytest
 
 from wsc.kernel.models import Page
 from wsc.search.observation import Observation
-from wsc.search.planning import Decision, ResearchPlan
+from wsc.search.planning import Decision, ResearchPlan, ResearchRequest
 from wsc.surfaces.cli import main
 from wsc.surfaces.mcp_search import research
 
@@ -16,7 +16,7 @@ URLS = [f"https://sample.example/{i}" for i in range(7)]
 
 def test_plan_replay_has_no_side_effects():
     o = Observation("sample")
-    plan = ResearchPlan(o, (), limit=7, rounds=3, budget=4, timeout=5)
+    plan = ResearchPlan(ResearchRequest("sample", "web", "", (), 7, 3, 4, 5), o)
     initial = plan.decide()
     assert initial.action == "discover" and initial.read_limit == 4
     logs = [dict(action="discover", query="sample", ok=True, fetched=4)]
@@ -81,7 +81,7 @@ def test_closed_scope_and_zero_budget(routes):
 
 
 def test_unknown_decision_cannot_open_a_route(routes):
-    plan = ResearchPlan(Observation("sample"), (), limit=1, rounds=1, budget=1, timeout=5)
+    plan = ResearchPlan(ResearchRequest("sample", "web", "", (), 1, 1, 1, 5), Observation("sample"))
     with pytest.raises(ValueError):
         dr._discover(plan, Decision("unknown", "not sent", 1, ()), fresh=False)
     assert routes == ([], [])
@@ -126,3 +126,23 @@ def test_partial_closed_scope_never_becomes_complete(routes):
     state = d["evidence"]["assessment"]
     assert state["platform"] == "supplied" and state["source_count"] == 3
     assert state["status"] == "passages" and "source_pool_partial" in d["evidence"]["gaps"]
+
+
+@pytest.mark.parametrize("cap", [0, 1, 2])
+def test_same_closed_request_on_all_entrances(routes, capsys, cap):
+    queries, reads = routes
+    urls = URLS[4:6]
+    options = dict(sources=urls, max_fetch=cap)
+    library = dr.deep_research("sample", **options)
+    mcp = json.loads(research("sample", **options))
+    code = main(["research", "sample", "--max-fetch", str(cap), "--source", urls[0], "--source", urls[1]])
+    cli = json.loads(capsys.readouterr().out)
+    assert code == (0 if cap else 1)
+    assert not queries and sorted(reads) == sorted(urls[:cap] * 3)
+    assessment = library["evidence"]["assessment"]
+    assert assessment["required"] == "supplied_sources" and assessment["reads"] == cap
+    for result in (library, cli, mcp):
+        assert result["evidence"]["assessment"] == assessment
+        assert result["evidence"]["unread"] == urls[cap:]
+        assert result["rounds"][0]["read_limit"] == cap
+        assert [row["url"] for row in result["citations"]] == urls[:cap]

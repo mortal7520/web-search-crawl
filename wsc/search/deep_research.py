@@ -10,7 +10,7 @@ import re
 import threading
 import time
 import urllib.parse
-from typing import Any
+from typing import Any, Callable
 
 from wsc.fetch.router import fetch
 from wsc.kernel.cache import get_search_cache, set_search_cache
@@ -23,8 +23,9 @@ from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, _usable, arxiv_version, verify_version
+from wsc.search.papers import lookup_title, paper_title, same_title
 from wsc.search.provenance import declarations
-from wsc.search.planning import Decision, ResearchPlan, _derive_followup_query, _document_query
+from wsc.search.planning import Decision, ResearchPlan, ResearchRequest, _derive_followup_query, _document_query
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
@@ -353,10 +354,10 @@ def _linked_projects(hits: list[dict], name: str, references: tuple[str, ...]) -
 def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
     """Execute exactly one authorised discovery route. Unknown actions fail closed."""
     scope, host = step.sites, step.host
-    q, limit = plan.task.question, plan.limit
+    q, limit = plan.task.question, plan.request.limit
     if step.action == "supplied":
         return {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
-                "results": [{"url": u, "source": "supplied"} for u in plan.sources]}
+                "results": [{"url": u, "source": "supplied"} for u in plan.request.sources]}
     elif step.action == "standard":
         return {"ok": True, "sources": ["rfc_editor"], "stop_reason": "identifier",
                 "results": [{"url": plan.standard_url, "source": "rfc_editor", "kind": "locator"}]}
@@ -402,7 +403,7 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         opts = {}
         if fresh:
             opts["cache_ttl"] = 0
-        if (step.action != "discover" or not plan.budget or plan.task.target or plan.legacy or step.query != q):
+        if (step.action != "discover" or not plan.request.budget or plan.task.target or plan.request.legacy or step.query != q):
             opts["engines"] = _BASE_ENGINES
         return federated_search(step.query, platform=plan.task.platform, limit=limit, **opts)
     raise ValueError("unknown discovery action")
@@ -421,14 +422,34 @@ def deep_research(
     sources: list[str] | None = None,
     track: str | None = None,
     recall: str | None = None,
+    find: str | None = None,
+    column: str = "full",
+    paper_reader: Callable | None = None,
 ) -> dict[str, Any]:
-    """Multi-round iterative deep_loop research (`schema_version=1|2`): search -> concurrent fetch -> follow-up round -> cited dossier."""
+    """Validate one request before any directory, search or document I/O."""
     q = (query or "").strip()
     if not q:
         return {"ok": False, "error": "empty query", "schema_version": schema_version}
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
     fetch_budget = max(0, int(max_fetch)) if max_fetch is not None else 4
+    if find is None:
+        match = re.fullmatch(r'([^“"]{1,240}?)\s*中?\s*(?:“([^”]+)”|"([^"]+)")\s*在哪一?页[?？]?', q)
+        if match and (arxiv_version(match[1].strip()) or paper_title(match[1].strip())):
+            q, find = match[1].strip(), match[2] or match[3]
+    title = None
+    if find is not None or column != "full":
+        title = paper_title(q)
+        if (not (arxiv_version(q) or title) or not find or not find.strip() or len(find) > 256
+                or column not in {"left", "right", "full"} or platform != "web" or target
+                or schema_version != 2 or limit < 2 or any(x is not None for x in (sources, track, recall))):
+            return {"ok": False, "error": "invalid_paper_lookup_scope"}
+        if title and (limit < 3 or not is_module_enabled("search_oss")):
+            return {"ok": False, "error": "paper_directory_requires_search_and_limit_3"}
+        if not is_module_enabled("search_oss") or paper_reader is None:
+            return {"ok": False, "error": "paper_reader_unavailable"}
+        if fetch_budget < 2 + int(bool(title)):
+            return {"ok": False, "error": "insufficient_read_budget"}
     target = target.strip()
     if platform not in {"web", "github"} or (int(schema_version) <= 1 and (target or platform != "web")):
         return {"ok": False, "error": "unsupported_research_scope", "schema_version": schema_version}
@@ -440,8 +461,6 @@ def deep_research(
         return {"ok": False, "error": "conflicting_version", "schema_version": schema_version}
     version = (arxiv_version(q) if not target and platform == "web" and int(schema_version) > 1
                and limit > 0 and is_module_enabled("search_oss") else "")
-    all_search_hits: list[dict[str, Any]] = []
-    last_search_err = ""
     sites = target_sites(q)
     title_query = q if (int(schema_version) > 1 and platform == "web" and not target and not sites
                         and re.fullmatch(r"[^\W_][\w '’·]{1,95}", q)
@@ -468,6 +487,53 @@ def deep_research(
         platform, n_rounds, title_query = "supplied", 1, ""
         fetch_budget = min(len(sources) if max_fetch is None else fetch_budget, max(0, limit))
 
+    req = ResearchRequest(question=query.strip(), platform=platform, target=target, sites=tuple(sites),
+                          limit=limit, rounds=n_rounds, budget=fetch_budget, timeout=timeout,
+                          version=version, sources=tuple(sources or ()), schema_version=int(schema_version),
+                          track=track, recall=recall, find=find, column=column, paper_title=title,
+                          title_query=title_query)
+    return _execute(req, paper_reader)
+
+
+def _read_passage(plan: ResearchPlan, proof, reader, fetched: list[dict]) -> dict:
+    """Only a verified abstract can authorize the reserved document read."""
+    req, task, version = plan.request, plan.task, plan.version
+    if proof:
+        abstract = next(iter(task.originals.values()))
+        if not same_title((abstract.get("title") or "").removeprefix(f"[{version}]"), req.paper_title[0]):
+            task.matches.clear()
+            return {"ok": False, "error": "paper_title_mismatch"}
+    pdf = reader(version, req.find, req.column)
+    if not pdf.get("url") or pdf.get("error") == "paper_module_disabled":
+        return pdf
+    url = pdf["url"]
+    read = dict(url=url, input_url=url, status=pdf["status"], engine="http",
+                title=version, markdown=pdf.get("excerpt", ""))
+    fetched.append(read)
+    if pdf["ok"]:
+        key = candidate_key(url)
+        task.originals[key] = read
+        task.seen.add(key)
+        task.discovery[url] = {"sources": ["arxiv_pdf"]}
+    else:
+        read["error"] = pdf["error"]
+    return pdf
+
+
+def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
+    q, target, platform, sites = req.question, req.target, req.platform, req.sites
+    limit, fetch_budget, timeout = req.limit, req.budget, req.timeout
+    track, recall, schema_version = req.track, req.recall, req.schema_version
+    sources = list(req.sources) if req.sources else None
+    title_query, version = req.title_query, req.version
+    all_search_hits: list[dict[str, Any]] = []
+    last_search_err = ""
+    proof = pdf = None
+    if req.paper_title:
+        proof = lookup_title(*req.paper_title)
+        version = proof.get("version", "")
+    if req.find:
+        q = version or req.paper_title[0]
     if track is not None or recall is not None:
         from wsc.search import history
 
@@ -484,7 +550,7 @@ def deep_research(
 
     catalogue = {}
     work = locator = ""
-    eligible = (platform == "web" and not target and not version and not sites and int(schema_version) == 2
+    eligible = (not req.find and platform == "web" and not target and not version and not sites and int(schema_version) == 2
                 and limit > 0 and fetch_budget and is_module_enabled("search_oss"))
     standard = standards.requested_section(q) if eligible else None
     registry = None
@@ -495,7 +561,7 @@ def deep_research(
             standard, registry = entry
         else:
             registry = {"url": standards.REGISTRY, "error": "unverified_reference"}
-    if (not standard and fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
+    if (not req.find and not standard and fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
             and not target and not sites and not version and (title_query or "《" in q)
             and is_module_enabled("search_oss")):
         from wsc.search.catalogue import lookup
@@ -505,10 +571,10 @@ def deep_research(
             work = work_request(q).get("title", "")
             locator = work_locator(work)
     task = Observation(q, target=target, platform=platform, catalogue=catalogue)
-    plan = ResearchPlan(task, sites, limit, n_rounds, fetch_budget, timeout, version=version,
-                        standard_url=standard.url if standard else "", sources=tuple(sources or ()),
+    plan = ResearchPlan(req, task, version=version,
+                        standard_url=standard.url if standard else "",
                         locator=locator, work=work, registry=bool(registry),
-                        legacy=int(schema_version) <= 1, allow_directory=is_module_enabled("search_oss"))
+                        allow_directory=is_module_enabled("search_oss"))
     while True:
         step = plan.decide()
         if step.stop:
@@ -519,7 +585,11 @@ def deep_research(
         reuse = step.action == "remaining"
         if host or step.action == "conditions":
             task.probe = cur_query
-        sres = _discover(plan, step, fresh=bool(track))
+        if step.action == "paper_directory":
+            sres = {"ok": False, "error": proof["error"], "sources": ["datacite"],
+                    "stop_reason": "unresolved_title"}
+        else:
+            sres = _discover(plan, step, fresh=bool(track))
         s_ok = bool(sres.get("ok"))
         s_err = str(sres.get("error") or "")
         if not s_ok and s_err:
@@ -552,12 +622,12 @@ def deep_research(
             batches = [task.plan(fresh, cap)]
         else:
             batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
-        deadline = time.monotonic() + plan.timeout
+        deadline = time.monotonic() + req.timeout
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             for to_fetch in batches:
                 if not to_fetch:
                     break
-                allowance = plan.timeout if not fetched else max(0.0, deadline - time.monotonic())
+                allowance = req.timeout if not fetched else max(0.0, deadline - time.monotonic())
                 def read_scope(url):
                     return next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
 
@@ -590,10 +660,19 @@ def deep_research(
         if version and not task.originals:
             s_ok = False
             last_search_err = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
+        if req.find:
+            pdf = _read_passage(plan, proof, paper_reader, fetched) if s_ok and task.matches else None
+            if proof:
+                fetched.insert(0, dict(url=proof["registry"], input_url=proof["registry"], engine="http",
+                                       status=proof["status"], markdown="", verified_metadata="error" not in proof,
+                                       error=proof.get("error", "")))
+            if s_ok and not (pdf and pdf["ok"]):
+                s_ok = False
+                last_search_err = s_err = pdf["error"] if pdf else "unverified_version"
         task.finish_round({
             "round": ridx,
             "action": step.action,
-            "read_limit": step.read_limit + int(ridx == 1 and bool(registry)),
+            "read_limit": req.budget if ridx == 1 else step.read_limit,
             "query": cur_query,
             "ok": s_ok,
             "error": s_err,
@@ -640,8 +719,24 @@ def deep_research(
                 evidence["gaps"].append("unverified_catalogue_records")
         elif catalogue.get("more") or len(catalogue["records"]) > 1:
             evidence["gaps"].append("ambiguous_catalogue_records")
+    if proof:
+        evidence["paper_lookup"] = proof
+        if "error" in proof or last_search_err == "paper_title_mismatch":
+            evidence["gaps"].append(last_search_err)
+            evidence["stop"] = last_search_err
+    if pdf and pdf.get("error") != "paper_title_mismatch":
+        evidence["pdf"] = pdf
+        if pdf["ok"]:
+            evidence["stop"] = "pdf_passage_found"
+        else:
+            evidence["gaps"].append("pdf_passage_unverified")
+            evidence["stop"] = "pdf_passage_unverified"
+        if pdf.get("truncated") or pdf.get("empty_pages"):
+            evidence["gaps"].append("pdf_partial")
     if evidence:
         evidence["assessment"] = plan.assess(evidence)
+        if req.find:
+            task.rounds[-1]["progress"] = evidence["assessment"]["status"]
     tracking = {}
     if track:
         try:
@@ -681,7 +776,7 @@ def deep_research(
     out_v2: dict[str, Any] = {
         "ok": any_round_ok or bool(catalogue.get("counts", {}).get("match", catalogue.get("records"))),
         "schema_version": 2,
-        "query": q,
+        "query": req.question,
         "rounds": task.rounds,
         "evidence": evidence,
         "citations": citations,
@@ -689,6 +784,8 @@ def deep_research(
         "fetched": task.readings,
         "search_hits": all_search_hits[: limit * 2],
     }
+    if proof and "error" in proof:
+        out_v2["paper_lookup"] = proof  # v2 callers predating round accounting
     if standard and not citations:
         out_v2.update(ok=False, error="section_unverified")
     elif sources is not None and not citations:

@@ -28,20 +28,40 @@ class Decision:
 
 
 @dataclass(frozen=True)
-class ResearchPlan:
-    task: Observation
+class ResearchRequest:
+    """Immutable user scope. Never replace the user's question with a discovered identifier."""
+    question: str
+    platform: str
+    target: str
     sites: tuple[str, ...]
     limit: int
     rounds: int
     budget: int
     timeout: float
     version: str = ""
-    standard_url: str = ""
     sources: tuple[str, ...] = ()
+    schema_version: int = 2
+    track: str | None = None
+    recall: str | None = None
+    find: str | None = None
+    column: str = "full"
+    paper_title: tuple[str, str | None] | None = None
+    title_query: str = ""
+
+    @property
+    def legacy(self):
+        return self.schema_version <= 1
+
+
+@dataclass(frozen=True)
+class ResearchPlan:
+    request: ResearchRequest
+    task: Observation
+    version: str = ""
+    standard_url: str = ""
     locator: str = ""
     work: str = ""
     registry: bool = False
-    legacy: bool = False
     allow_directory: bool = True
 
     def assess(self, evidence: dict) -> dict:
@@ -50,10 +70,12 @@ class ResearchPlan:
         gaps = evidence["gaps"]
         if task.failures:
             gaps.append("read_failures")
-        if self.sources and task.remaining():
+        if self.request.sources and task.remaining():
             gaps.append("source_pool_partial")
         status = task.progress()
-        if self.standard_url or self.version or task.target:
+        if self.request.find:
+            status = "passage_located" if evidence.get("pdf", {}).get("ok") else "unresolved"
+        elif self.standard_url or self.version or task.target:
             if not evidence["direct"]:
                 status = "unresolved"
             elif self.standard_url and "section_partial" not in gaps:
@@ -68,10 +90,15 @@ class ResearchPlan:
             status = "candidate"
         elif status == "unresolved" and task.originals:
             gaps.append("no_matching_passage")
-        return {"status": status, "platform": task.platform, "target": task.target,
-                "sites": list(self.sites), "source_count": len(self.sources),
-                "version": self.version, "round_limit": self.rounds,
-                "first_read_limit": self.budget, "timeout_per_round": self.timeout}
+        req = self.request
+        required = ("pdf_passage" if req.find else "section" if self.standard_url else
+                    "version" if self.version else "target" if req.target else
+                    "supplied_sources" if req.sources else "relevant_passages")
+        return {"status": status, "required": required, "platform": req.platform, "target": req.target,
+                "reads": len(task.readings), "failed_reads": len(task.failures),
+                "sites": list(self.request.sites), "source_count": len(self.request.sources),
+                "version": self.version, "round_limit": self.request.rounds,
+                "first_read_limit": self.request.budget, "timeout_per_round": self.request.timeout}
 
     def decide(self) -> Decision:
         """Read the previous outcome, then issue exactly one action or a terminal reason."""
@@ -81,16 +108,21 @@ class ResearchPlan:
         count = len(logs)
 
         def halt(reason):
-            return Decision("stop", q, 0, self.sites, stop=reason)
+            return Decision("stop", q, 0, self.request.sites, stop=reason)
 
+        if self.request.paper_title and not self.version:
+            if count:
+                return halt("unresolved_title")
+            return Decision("paper_directory", self.request.paper_title[0], 0, ())
         if count == 0:
             query = f"{target} {q}" if target and target.casefold() not in q.casefold() else q
-            if task.focus and not self.legacy and self.budget and not self.version:
+            if task.focus and not self.request.legacy and self.request.budget and not self.version:
                 query = task.focus
             query = task.catalogue.get("phrase") or query
             action = ("supplied" if platform == "supplied" else "standard" if self.standard_url else
                       "version" if self.version else "discover")
-            return Decision(action, query, self.budget - int(self.registry), self.sites)
+            reserved = int(self.registry) + int(bool(self.request.paper_title)) + int(bool(self.request.find))
+            return Decision(action, query, self.request.budget - reserved, self.request.sites)
 
         if self.standard_url or self.version:
             return halt("identifier_checked")
@@ -98,14 +130,14 @@ class ResearchPlan:
             return halt("closed_pool")
         if target and task.matches:
             return halt("target_matched")
-        if not self.budget or self.limit <= 0:
+        if not self.request.budget or self.request.limit <= 0:
             return halt("no_read_budget")
-        if count >= self.rounds:
+        if count >= self.request.rounds:
             return halt("round_limit")
 
-        cap = max(1, self.budget // 2)
+        cap = max(1, self.request.budget // 2)
         if count == 1 and task.catalogue.get("records"):
-            cap = min(self.budget, cap + self.budget - logs[0]["fetched"])
+            cap = min(self.request.budget, cap + self.request.budget - logs[0]["fetched"])
         if target:
             cap = 1
 
@@ -113,8 +145,8 @@ class ResearchPlan:
             if any(log["query"] == query for log in logs):
                 if not task.remaining():
                     return halt("no_new_candidates")
-                return Decision("remaining", query, cap, self.sites)
-            return Decision(action, query, cap, self.sites, **kwargs)
+                return Decision("remaining", query, cap, self.request.sites)
+            return Decision(action, query, cap, self.request.sites, **kwargs)
 
         if target:
             query = logs[-1]["query"]
@@ -122,7 +154,7 @@ class ResearchPlan:
                 query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
             return search("target", query)
         if count == 1 and self.locator and candidate_key(self.locator) not in task.seen:
-            return Decision("locator", q, cap, self.sites)
+            return Decision("locator", q, cap, self.request.sites)
         if platform == "github" and (logs[-1]["action"] == "upstream" or (hits and hits[0].get("repository_hint"))):
             name = hits[0].get("repository_hint") if hits else None
             if (count == 1 and name in q.split() and re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]{2,99}", name)
@@ -142,7 +174,7 @@ class ResearchPlan:
             return search("alias", f'"{task.aliases[0]["title"]}"')
         if count == 1 and task.publishers and self.allow_directory and logs[-1]["ok"] and (missing := task.missing_manuals()):
             host = missing[0]
-            if directory.paired_indexes(missing) and self.limit >= 2 and self.budget >= 4:
+            if directory.paired_indexes(missing) and self.request.limit >= 2 and self.request.budget >= 4:
                 return Decision("paired_indexes", q, cap, tuple(missing), host)
             refs, heading = task.manual_leads(host)
             action = "reference_index" if refs or heading else "manual"
@@ -159,7 +191,7 @@ class ResearchPlan:
         # One weak landing may still be a useful title lead. After several
         # different landings yield no passages, exhaust the original pool first.
         if task.progress() == "unresolved" and len(task.originals) > 1 and task.remaining():
-            return Decision("remaining", q, cap, self.sites)
+            return Decision("remaining", q, cap, self.request.sites)
         attempts = logs[-1]["fetched"]
         fetched = task.readings[-attempts:] if attempts else []
         return search("title_context", _derive_followup_query(q, fetched))

@@ -117,7 +117,7 @@ class Observation:
         """Record every attempt, including rejected reads, once and in request order."""
         failed = 0
         for page in pages:
-            if _usable(page):
+            if _usable(page) or page.get("verified_metadata"):
                 continue
             failed += 1
             self.failures.append({

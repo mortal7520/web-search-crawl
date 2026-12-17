@@ -81,6 +81,8 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--column", choices=("full", "left", "right"), default="full")
     pr.add_argument("--limit", type=int, default=6)
     pr.add_argument("--rounds", type=int, default=2)
+    pr.add_argument("--max-fetch", type=int, help="First-round source read limit, including paper lookups. "
+                    "Later rounds have separate allowances. Zero disables source reads.")
     pr.add_argument("--schema-version", type=int, default=2)
     pr.add_argument("--target", default="", help="Named target to look up separately if a plain query misses it")
     pr.add_argument("--platform", choices=("web", "github"), default="web")
@@ -269,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
             print("--brief requires schema version 2")
             return 2
         res = research_result(args.query, find=args.find, column=args.column,
-                            limit=args.limit, rounds=args.rounds, schema_version=args.schema_version,
+                            limit=args.limit, rounds=args.rounds, max_fetch=args.max_fetch, schema_version=args.schema_version,
                             target=args.target, platform=args.platform, sources=args.sources,
                             track=args.track, recall=args.recall)
         if args.brief:

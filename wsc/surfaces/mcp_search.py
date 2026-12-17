@@ -43,14 +43,14 @@ def read_url(url: str, engine: str = "auto", use_cache: bool = True) -> str:
 def research(query: str, limit: int = 6, rounds: int = 2, schema_version: int = 2,
              target: str = "", platform: str = "web", brief: bool = False, sources: list[str] | None = None,
              track: str | None = None, recall: str | None = None,
-             find: str | None = None, column: str = "full") -> str:
-    """Research a question. Set brief=true in v2 for readable excerpts and sources. Optional target title or repository and platform web or github. For comparison pass sources (1–8 public URLs, subject to limit) instead of target. Web v2 only, no redirects or search. Opt in with track='new' or a prior tracking.ref. Use recall=ref with the same query and scope for offline history. For a pinned arXiv ID use find to locate a literal PDF phrase and column full, left or right (web v2, limit >=2, no tracking or sources)."""
+             find: str | None = None, column: str = "full", max_fetch: int | None = None) -> str:
+    """Research a question. max_fetch limits first-round source reads, including paper lookups. Later rounds have separate allowances. Zero disables source reads. Set brief=true in v2 for readable excerpts and sources. Optional target title or repository and platform web or github. For comparison pass sources (1–8 public URLs, subject to limit) instead of target. Web v2 only, no redirects or search. Opt in with track='new' or a prior tracking.ref. Use recall=ref with the same query and scope for offline history. For a pinned arXiv ID use find to locate a literal PDF phrase and column full, left or right (web v2, limit >=2, no tracking or sources)."""
     from wsc.search.brief import render_brief
     from wsc.surfaces.research import research_result
 
     if brief and schema_version <= 1:
         return _j({"ok": False, "error": "brief_requires_v2"})
-    result = research_result(query, find=find, column=column, limit=limit, rounds=rounds, schema_version=schema_version,
+    result = research_result(query, find=find, column=column, limit=limit, max_fetch=max_fetch, rounds=rounds, schema_version=schema_version,
                            target=target, platform=platform, sources=sources, track=track, recall=recall)
     return render_brief(result) if brief else _j(result)
 

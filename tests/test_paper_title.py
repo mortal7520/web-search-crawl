@@ -82,6 +82,12 @@ def test_never_guess(office, case):
     d = json.loads(research(Q))
     assert not d["ok"] and len(calls) == (2 if case == "mismatch" else 1)
     assert "#page=" not in render_brief(d)
+    assert d["evidence"]["assessment"]["status"] == "unresolved"
+    assert d["evidence"]["assessment"]["reads"] == len(calls)
+    if case != "mismatch":
+        assert d["evidence"]["halt"] == "unresolved_title"
+        assert d["rounds"][0]["failed"] == len(d["failed_fetches"]) == 1
+        assert d["paper_lookup"]["error"] == d["error"]
 
 
 @pytest.mark.parametrize("opts", [dict(limit=2), dict(target="work"), dict(track="new"), dict(platform="github"),
@@ -89,3 +95,18 @@ def test_never_guess(office, case):
 def test_constraints_before_any_requests(office, opts):
     assert not json.loads(research(Q, **opts))["ok"]
     assert not office[2]
+
+
+def test_directory_abstract_and_pdf_share_one_read_allowance(office):
+    _, _, calls = office
+    for cap in (0, 1, 2):
+        d = json.loads(research(Q, max_fetch=cap))
+        assert d["error"] == "insufficient_read_budget" and not calls
+    d = json.loads(research(Q, max_fetch=3))
+    turn, = d["rounds"]
+    assessment = d["evidence"]["assessment"]
+    assert d["query"] == Q and assessment["required"] == "pdf_passage"
+    assert turn["read_limit"] == turn["fetched"] == assessment["reads"] == len(calls) == 3
+    assert turn["cited"] == len(d["citations"]) == 2 and not turn["unread"]
+    assert assessment["status"] == turn["progress"] == "passage_located"
+    assert not assessment["failed_reads"]

@@ -190,9 +190,9 @@ def render_brief(result: dict[str, Any]) -> str:
     tracking = result.get("tracking") or {}
     if tracking.get("recalled"):
         return "\n".join([_clean(result["query"]), *_history_lines(tracking)])
+    if "paper_lookup" in result:
+        return "题名未能唯一定位到论文，未读取 PDF。 " + _clean(result["error"])
     if "evidence" not in result:
-        if "paper_lookup" in result:
-            return "题名未能唯一定位到论文，未读取 PDF。 " + _clean(result["error"])
         return _clean(result.get("error") or "需要使用研究接口 v2")
     evidence = result["evidence"]
     citations = result["citations"]
