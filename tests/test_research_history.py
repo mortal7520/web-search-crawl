@@ -146,3 +146,30 @@ def test_user_body_evidence_survives_truncation_and_offline_recall(pool):
     recalled = dr.deep_research(q, sources=[ONE], recall=data["tracking"]["ref"])
     assert "A special phase shift measured." in render_brief(recalled)
     assert len(calls) == 1
+
+
+def test_evidence_boundary_survives_new_sources_failure_and_recall(pool):
+    pages, calls = pool
+    q = "calibration，正文必须包含“quartz”和“drift”"
+    pages[ONE] = "calibration using quartz"
+    pages[TWO] = "calibration using quartz with drift correction"
+    first = dr.deep_research(q, sources=[ONE], track="new")["tracking"]
+    assert first["outcome"]["supported_by"] == []
+    found = dr.deep_research(q, sources=[ONE, TWO], track=first["ref"])
+    second = found["tracking"]
+    assert second["previous_outcome"] == first["outcome"]
+    assert second["outcome"]["supported_by"] == [TWO]
+    assert "本次已找到  " + TWO in render_brief(found)
+    del pages[TWO]
+    missing = dr.deep_research(q, sources=[ONE, TWO], track=second["ref"])
+    assert "本次未能再次核实上次的依据" in render_brief(missing)
+    count = len(calls)
+    saved = dr.deep_research(q, sources=[ONE, TWO], recall=second["ref"])
+    assert "当时支持判断的来源  " + TWO in render_brief(saved)
+    assert len(calls) == count
+
+
+def test_old_receipt_does_not_imply_a_previous_negative():
+    legacy = history.recalled("old", dict(time="then", previous="", gaps=[], pages={}))
+    text = render_brief(dict(query="test", tracking=legacy))
+    assert "离线回看" in text and "当时没有" not in text

@@ -116,16 +116,24 @@ def record(binding, previous, originals, evidence):
     pages = _pages(originals, evidence)
     snapshot = {**binding, "time": datetime.now(timezone.utc).isoformat(),
                 "pages": pages, "gaps": evidence["gaps"][:]}
+    # Store only the evidence boundary, never the search text or an unredacted URL.
+    if state := evidence.get("assessment"):
+        snapshot["outcome"] = {
+            "required": state["required"], "status": state["status"], "halt": evidence["halt"],
+            "supported_by": [pages[_digest(u)]["url"] for u in state["supported_by"]],
+        }
     raw = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
     ref = _digest(raw)
     if store_markdown_blob(raw, archive_dir=_ROOT) != ref[:16] or _read(ref) != snapshot:
         raise ValueError("receipt_write_failed")
     return {"ref": ref, "previous": binding["previous"], "time": snapshot["time"],
+            "outcome": snapshot.get("outcome"), "previous_outcome": previous.get("outcome"),
             "previous_time": previous.get("time"), "changes": list(_changes(previous, pages, originals)),
             "previous_gaps": previous.get("gaps", []), "gaps": snapshot["gaps"]}
 
 
 def recalled(ref, snapshot):
     return {"ref": ref, "previous": snapshot["previous"], "time": snapshot["time"],
+            "outcome": snapshot.get("outcome"),
             "gaps": snapshot["gaps"], "recalled": True,
             "changes": [{"state": "saved", "after": row} for row in snapshot["pages"].values()]}

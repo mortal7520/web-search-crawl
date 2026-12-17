@@ -524,6 +524,37 @@ def test_title_probe_keeps_site_and_all_text_requirements(monkeypatch):
     assert all("-draft" in query for query in calls)
 
 
+def test_incompatible_checks_cannot_grant_a_stop_or_a_supporting_reference(monkeypatch):
+    task = Observation("field guide")
+    task.originals = {url: {"url": url} for url in URLS[:2]}
+    task.rounds = [dict(query="field guide", fetched=2, hits=2, ok=True)]
+    req = ResearchRequest("field guide", "web", "", (), 3, 1, 2, 10,
+                          terms=("Alpha", "Beta"), required_text=("Alpha", "Beta"))
+    plan = ResearchPlan(req, task)
+    checks = [dict(kind="literal", state="observed", urls=[url], term=term)
+              for term, url in zip(req.terms, URLS[:2], strict=True)]
+    monkeypatch.setattr(ResearchPlan, "_checks", lambda self: checks)
+    plan.checkpoint()
+    assert task.rounds[-1]["pending_checks"] == ["common_source"]
+    assert plan.decide().stop == "round_limit"
+    assert not plan.assess({"gaps": []})["supported_by"]
+    checks[1]["urls"] = checks[0]["urls"]
+    plan.checkpoint()
+    assert plan.decide().stop == "text_located"
+    assert task.rounds[-1]["supported_by"] == plan.assess({"gaps": []})["supported_by"] == [URLS[0]]
+
+
+def test_query_hints_are_not_certified_by_literal_checks(routes):
+    from wsc.search.brief import render_brief
+    q = "只在 sample.example 查 sample 1990 年之前的初版，正文必须包含“evidence”，最多读 1 页"
+    data = dr.deep_research(q, sources=URLS[4:6])
+    assessment = data["evidence"]["assessment"]
+    assert assessment["query_context"] == "sample 1990 年之前的初版"
+    assert assessment["supported_by"] == [URLS[4]]
+    assert "检索提示（未逐项核实）  sample 1990 年之前的初版" in render_brief(data)
+    assert data["rounds"][0]["pending_checks"] and data["evidence"]["halt"] == "closed_pool"
+
+
 @pytest.mark.parametrize("surface", ["library", "cli", "mcp"])
 @pytest.mark.parametrize("case", ["first", "late", "denied", "different_pages"])
 def test_read_budget_follows_current_evidence(monkeypatch, capsys, surface, case):

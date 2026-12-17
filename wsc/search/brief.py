@@ -158,6 +158,27 @@ def _history_lines(record: dict) -> list[str]:
     lines = [f"{mode}  {record['time']}", f"记录编号  {record['ref']}"]
     if record.get("previous"):
         lines.append(f"上次编号  {record['previous']}")
+    if current := record.get("outcome"):
+        sources = current["supported_by"]
+        previous = record.get("previous_outcome")
+        if record.get("recalled"):
+            lines.append("当时核验结果  " + _status_label(current))
+            if sources:
+                lines.append("当时支持判断的来源  " + "、".join(map(_clean, sources)))
+            else:
+                lines.append("当时没有足以支持判断的出处。")
+            if reason := _HALTS.get(current["halt"]):
+                lines.append("当时停止原因  " + reason)
+        elif previous and previous["required"] == current["required"]:
+            old = previous["supported_by"]
+            if sources and not old:
+                lines.append("上次没有支持这一判断的出处，本次已找到  " + "、".join(map(_clean, sources)))
+            elif old and not sources:
+                lines.append("本次未能再次核实上次的依据，不能据此推翻原判断。")
+            elif old and set(old) != set(sources):
+                lines.append("本次支持判断的出处有变化，请对照两次原文。")
+                lines.append("上次  " + "、".join(map(_clean, old)))
+                lines.append("本次  " + "、".join(map(_clean, sources)))
     labels = {"baseline": "首次记录", "added": "新增来源", "saved": "当时的来源",
               "same": "正文与节选相同", "selection_changed": "正文相同，选取的证据有变化",
               "not_observed": "这次未读到，不能据此推翻旧证据",
@@ -241,25 +262,31 @@ _HALTS = {
 }
 
 
+def _status_label(assessment):
+    labels = {"unresolved": "尚未核到所求内容。", "candidate": "找到候选，仍需核实是否为所求对象。",
+              "passages": "找到可回查的原文片段，尚未确认全部条件。",
+              "text_located": "同一页提取文本中出现了全部指定文字，含义仍需核对。",
+              "document_terms_located": "同一页的地址和标题符合文档标识，已在该页定位所列文字。",
+              "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
+              "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
+    if assessment.get("required") == "signature":
+        labels["text_located"] = "已在指定名称的同一个签名中定位全部文字。"
+    elif assessment.get("required") == "target_text":
+        labels["text_located"] = "名称或地址与所列文字在同一份材料中匹配，来源身份仍需核实。"
+    return labels[assessment["status"]]
+
+
 def _outcome(result, by_url):
     """Project the existing assessment, never infer task success from transport status."""
     evidence = result["evidence"]
     lines = [_clean(result["query"])]
     if assessment := evidence.get("assessment"):
-        labels = {"unresolved": "尚未核到所求内容。", "candidate": "找到候选，仍需核实是否为所求对象。",
-                  "passages": "找到可回查的原文片段，尚未确认全部条件。",
-                  "text_located": "同一页提取文本中出现了全部指定文字，含义仍需核对。",
-                  "document_terms_located": "同一页的地址和标题符合文档标识，已在该页定位所列文字。",
-                  "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
-                  "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
         refs = [by_url[u] for u in assessment.get("supported_by", ()) if u in by_url]
-        if assessment.get("required") == "signature":
-            labels["text_located"] = "已在指定名称的同一个签名中定位全部文字。"
-        elif assessment.get("required") == "target_text":
-            labels["text_located"] = "名称或地址与所列文字在同一份材料中匹配，来源身份仍需核实。"
-        lines.append(labels[assessment["status"]] + "".join(f" [{i}]" for i in refs))
+        lines.append(_status_label(assessment) + "".join(f" [{i}]" for i in refs))
         if assessment.get("target"):
             lines.append("指定目标  " + _clean(assessment["target"]))
+        if assessment.get("query_context") and assessment["required"] in {"body_text", "target_text", "target"}:
+            lines.append("检索提示（未逐项核实）  " + _clean(assessment["query_context"]))
         if assessment.get("sites"):
             lines.append("限定站点  " + "、".join(map(_clean, assessment["sites"])))
         if "total_read_limit" in assessment:

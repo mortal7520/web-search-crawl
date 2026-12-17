@@ -84,6 +84,30 @@ class ResearchPlan:
             return False
         return path.casefold() in {label, label + ".html", label + ".htm"}
 
+    def _text_support(self, checks: list[dict]) -> list[str]:
+        """Only the same landing can satisfy the identity and all required text checks."""
+        req = self.request
+        if not req.terms:
+            return []
+        expected = {("literal", term) for term in req.terms}
+        if req.document:
+            expected.add(("document_label", None))
+        if req.symbol:
+            expected.add(("signature", req.symbol))
+        if req.target:
+            expected.add(("address" if req.platform == "github" else "title", req.target))
+        common = None
+        for row in checks:
+            key = row["kind"], row.get("term")
+            if key not in expected or row["state"] != "observed":
+                continue
+            expected.remove(key)
+            urls = set(row["urls"])
+            common = urls if common is None else common & urls
+        if expected or not common:
+            return []
+        return [p["url"] for p in self.task.originals.values() if p["url"] in common]
+
     def batches(self, step: Decision, fresh: list[str], cap: int):
         """Select reads under one decision. Never reorder or shorten an explicit source list."""
         req, task = self.request, self.task
@@ -108,7 +132,7 @@ class ResearchPlan:
                 if not cap or not task.remaining():
                     break
                 checks = self._checks()
-                if checks and all(c["state"] == "observed" for c in checks):
+                if self._text_support(checks):
                     break
                 width = min(width * 2, 4)
 
@@ -125,6 +149,10 @@ class ResearchPlan:
         task.rounds[-1]["pending_checks"] = [
             c.get("term", c["kind"]) for c in task.checks if c["state"] != "observed"
         ]
+        if self.request.terms:
+            log["supported_by"] = self._text_support(task.checks)
+            if not log["supported_by"] and not log["pending_checks"]:
+                log["pending_checks"].append("common_source")
 
     def _checks(self) -> list[dict]:
         """Record exactly what was observed. A satisfied check does not verify the entire answer."""
@@ -222,6 +250,7 @@ class ResearchPlan:
         if self.request.sources and task.remaining():
             gaps.append("source_pool_partial")
         checks = task.checks
+        text_support = self._text_support(checks)
         status = task.progress()
         observed = {c["kind"] for c in checks if c["state"] == "observed"}
         if self.request.find:
@@ -242,7 +271,7 @@ class ResearchPlan:
                 disputed = any(c["kind"] == "document_label" and c["state"] == "candidate" for c in checks)
                 gaps.append("document_identity_uncertain" if disputed else "document_label_missing")
                 status = "candidate" if disputed else "unresolved"
-            elif {c["term"] for c in checks if c["kind"] == "literal" and c["state"] == "observed"} != set(self.request.terms):
+            elif not text_support:
                 status = "candidate" if task.originals else "unresolved"
                 gaps.append("signature_missing" if self.request.symbol else "target_terms_missing" if task.target
                             else "document_terms_missing")
@@ -262,11 +291,17 @@ class ResearchPlan:
         # Reference only the check that establishes this particular status.
         # An accessible source or a matching name is not proof of the requested passage.
         basis = {"passages": "passage", "version_located": "version", "section_located": "section",
-                 "passage_located": "pdf_passage", "address_located": "target",
-                 "document_terms_located": "literal", "text_located": "literal"}.get(status)
+                 "passage_located": "pdf_passage", "address_located": "target"}.get(status)
         support = dict.fromkeys(u for c in checks if c["kind"] == basis and c["state"] == "observed"
                                 for u in c["urls"])
-        return {"status": status, "checks": checks, "required": required, "supported_by": list(support),
+        context = ""
+        if required in {"body_text", "target_text", "target", "relevant_passages", "supplied_sources"}:
+            context = re.sub(r"(?i)(?:^|\s)site:[\w.-]+(?=\s|$)", "", task.question).strip()
+            if context == req.target:
+                context = ""
+        return {"status": status, "checks": checks, "required": required,
+                "supported_by": text_support if req.terms else list(support),
+                **({"query_context": context} if context else {}),
                 **({"total_read_limit": req.read_ceiling} if req.read_ceiling is not None else {}),
                 "platform": req.platform, "target": req.target or req.symbol,
                 "reads": len(task.readings), "failed_reads": len(task.failures),
@@ -304,7 +339,7 @@ class ResearchPlan:
             return halt("closed_pool")
         if target and not self.request.terms and task.matches and not logs[-1].get("pending_checks"):
             return halt("target_matched")
-        if self.request.terms and not logs[-1]["pending_checks"]:
+        if self.request.terms and logs[-1].get("supported_by"):
             return halt("document_terms_located" if self.request.document else "text_located")
         ceiling = self.request.read_ceiling
         remaining = None if ceiling is None else ceiling - len(task.readings)
