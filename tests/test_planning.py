@@ -291,3 +291,27 @@ def test_main_heading_ignores_examples_and_preserves_offsets():
     hit = main_heading(body)
     assert hit["title"] == "ICE-LOG"
     assert body[hit["start"]:hit["end"]] == "ICE-LOG\r\n=======\r\n"
+
+
+@pytest.mark.parametrize("opts", [{}, {"sources": URLS[4:]}, {"max_fetch": 0}])
+def test_stopped_run_needs_no_more_network(routes, opts, monkeypatch):
+    """Once planning stops, delivery can use only the receipts already collected."""
+    deliver = dr._deliver
+    seen = []
+
+    def finish(run, halt, binding, previous):
+        def forbidden(*args, **kwargs):
+            pytest.fail("delivery attempted another search or read")
+
+        monkeypatch.setattr(dr, "fetch", forbidden)
+        monkeypatch.setattr(dr, "federated_search", forbidden)
+        assert run.plan.decide().stop == halt
+        observed = run.plan.task
+        assert sum(row["fetched"] for row in observed.rounds) == len(observed.readings)
+        seen.append(halt)
+        return deliver(run, halt, binding, previous)
+
+    monkeypatch.setattr(dr, "_deliver", finish)
+    result = dr.deep_research("sample", rounds=3, limit=7, **opts)
+    assert seen == [result["evidence"]["halt"]]
+    assert result["evidence"]["assessment"]["reads"] == len(routes[1])

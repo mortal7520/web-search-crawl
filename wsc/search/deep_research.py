@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import urllib.parse
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from wsc.fetch.router import fetch
@@ -25,7 +26,8 @@ from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_titl
 from wsc.search.observation import Observation, _usable, arxiv_version, verify_version
 from wsc.search.papers import lookup_title, paper_title, same_title
 from wsc.search.provenance import declarations
-from wsc.search.planning import Decision, ResearchPlan, ResearchRequest, _derive_followup_query, _document_query
+from wsc.search.planning import Decision, ResearchPlan, ResearchRequest, _document_query
+from wsc.search.planning import _derive_followup_query as _derive_followup_query  # compatibility
 from wsc.search.providers import (
     ProviderRows,
     available_tier0_providers,
@@ -592,50 +594,73 @@ def _read_passage(plan: ResearchPlan, proof, reader, fetched: list[dict]) -> dic
     return pdf
 
 
+@dataclass
+class _Run:
+    """Execution receipts for one plan. The observation owns all reads and rounds."""
+    plan: ResearchPlan
+    standard: standards.Standard | None = None
+    registry: dict | None = None
+    index: dict | None = None
+    proof: dict | None = None
+    pdf: dict | None = None
+    hits: list[dict] = field(default_factory=list)
+    error: str = ""
+
+
 def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
+    binding = previous = None
+    track, recall = req.track, req.recall
+    if track is not None or recall is not None:
+        from wsc.search import history
+
+        if req.schema_version != 2:
+            return {"ok": False, "error": "tracking_requires_v2"}
+        if track == "" or recall == "":
+            return {"ok": False, "error": "invalid_receipt"}
+        try:
+            sources = list(req.sources) if req.sources else None
+            binding, previous = history.prepare(req.question, req.platform, req.target, sources, track, recall)
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc) if type(exc) is ValueError else "unavailable_receipt"}
+        if recall:
+            return {"ok": True, "query": req.question, "schema_version": 2, "tracking": history.recalled(recall, previous)}
+
+    run = _prepare(req)
+    while True:
+        step = run.plan.decide()
+        if step.stop:
+            return _deliver(run, step.stop, binding, previous)
+        _run_round(run, step, paper_reader)
+        run.plan.checkpoint()
+
+
+def _prepare(req: ResearchRequest) -> _Run:
+    """Resolve identifiers once, preserving first-round reservations and receipts."""
     q, target, platform, sites = req.question, req.target, req.platform, req.sites
     limit, fetch_budget, timeout = req.limit, req.budget, req.timeout
-    track, recall, schema_version = req.track, req.recall, req.schema_version
-    sources = list(req.sources) if req.sources else None
+    track, schema_version = req.track, req.schema_version
     title_query, version = req.title_query, req.version
-    all_search_hits: list[dict[str, Any]] = []
-    last_search_err = ""
-    proof = pdf = None
+    proof = None
     if req.paper_title:
         proof = lookup_title(*req.paper_title)
         version = proof.get("version", "")
     if req.find:
         q = version or req.paper_title[0]
-    if track is not None or recall is not None:
-        from wsc.search import history
-
-        if int(schema_version) != 2:
-            return {"ok": False, "error": "tracking_requires_v2"}
-        if track == "" or recall == "":
-            return {"ok": False, "error": "invalid_receipt"}
-        try:
-            binding, previous = history.prepare(q, platform, target, sources, track, recall)
-        except (ValueError, OSError) as exc:
-            return {"ok": False, "error": str(exc) if type(exc) is ValueError else "unavailable_receipt"}
-        if recall:
-            return {"ok": True, "query": q, "schema_version": 2, "tracking": history.recalled(recall, previous)}
-
     catalogue = {}
     work = locator = ""
-    eligible = (not req.find and platform == "web" and not target and not version and not sites and int(schema_version) == 2
+    eligible = (not req.find and platform == "web" and not target and not version and not sites and not req.legacy
                 and limit > 0 and fetch_budget and is_module_enabled("search_oss"))
-    standard = standards.requested_section(q) if eligible else None
-    registry = None
-    if eligible and not standard and min(limit, fetch_budget) >= 2 and (code := standards.status_hint(q)):
+    allow_standard = eligible and schema_version == 2
+    standard = standards.requested_section(q) if allow_standard else None
+    registry = index = None
+    if allow_standard and not standard and min(limit, fetch_budget) >= 2 and (code := standards.status_hint(q)):
         index = _read_candidate(standards.REGISTRY, timeout, (), "", "web", fresh=bool(track), exact=True)
         index["input_url"] = standards.REGISTRY
         if _usable(index) and (entry := standards.resolve_status(index, code)):
             standard, registry = entry
         else:
             registry = {"url": standards.REGISTRY, "error": "unverified_reference"}
-    if (not req.find and not standard and fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
-            and not target and not sites and not version and (title_query or "《" in q)
-            and is_module_enabled("search_oss")):
+    if eligible and not standard and (title_query or "《" in q):
         from wsc.search.catalogue import lookup
 
         catalogue = lookup(q, limit)
@@ -647,132 +672,149 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
                         standard_url=standard.url if standard else "",
                         locator=locator, work=work, registry=bool(registry),
                         allow_directory=is_module_enabled("search_oss"))
-    while True:
-        step = plan.decide()
-        if step.stop:
-            break
-        ridx, cur_query, cap = len(task.rounds) + 1, step.query, step.read_limit
-        scope, host = step.sites, step.host
-        pair = step.action == "paired_indexes"
-        reuse = step.action == "remaining"
-        if host or step.action == "conditions":
-            task.probe = cur_query
-        if step.action == "paper_directory":
-            sres = {"ok": False, "error": proof["error"], "sources": ["datacite"],
-                    "stop_reason": "unresolved_title"}
-        else:
-            sres = _discover(plan, step, fresh=bool(track))
-        s_ok = bool(sres.get("ok"))
-        s_err = str(sres.get("error") or "")
-        if not s_ok and s_err:
-            last_search_err = s_err
-        hits = list(sres.get("results") or []) if s_ok else []
-        if step.linked_name:
-            hits = _linked_projects(hits, step.linked_name, step.references)
-        if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
-            # A provider can ignore phrase matching. Keep the original pool
-            # available rather than spending a read on an unrelated page.
-            alias = task.aliases[0]["title"].casefold()
-            hits = [h for h in hits if alias in
-                    f"{h.get('title', '')} {h.get('snippet', '')} {urllib.parse.unquote(h.get('url') or '')}".casefold()]
-        all_search_hits.extend(hits)
-        fresh = []
-        for rank, hit in enumerate(hits, 1):
-            url = str(hit.get("url") or "")
-            if url and _in_scope(url, scope) and (not host or any(directory.manual(url, h) for h in scope)):
-                if hit.get("also_seen_at"):
-                    hit = {**hit, "also_seen_at": [u for u in hit["also_seen_at"]
-                                                   if isinstance(u, str) and _in_scope(u, scope)
-                                                   and (not host or directory.manual(u, host))]}
-                task.offer(hit, cur_query, rank, ridx)
-                if req.document and not req.sources and plan.document_path(url):
-                    task.discovery[url]["document_hint"] = True
-                if host and sres.get("stop_reason") == "reference_index":
-                    task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
-                fresh.append(url)
-        if s_ok and sres.get("_pool"):
-            for entry in sres["_pool"]:
-                if _in_scope(entry["url"], scope):
-                    task.retain(entry, cur_query, ridx, document=plan.document_path(entry["url"]))
-        task.reconsider()
-        hit_count = len(task.remaining()) if reuse else len(hits)
-        fetched = []
-        if sres.get("_pool"):
-            cap = min(cap, limit)
-        if step.action == "supplied" or pair:
-            batches = [task.plan(fresh, cap)]
-        else:
-            batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
-        deadline = time.monotonic() + req.timeout
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            for to_fetch in batches:
-                if not to_fetch:
-                    break
-                allowance = req.timeout if not fetched else max(0.0, deadline - time.monotonic())
-                def read_scope(url):
-                    return next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
+    return _Run(plan, standard=standard, registry=registry, index=index, proof=proof)
 
-                pages = ex.map(lambda url: _read_candidate(url, allowance, read_scope(url),
-                                                           version, platform, title_query,
-                                                           provenance=int(schema_version) > 1,
-                                                           work=work if url == locator else "",
-                                                           fresh=bool(track), exact=bool(standard or host and url in fresh)), to_fetch)
-                for requested, page in zip(to_fetch, pages, strict=True):
-                    if int(schema_version) > 1:
-                        page["input_url"] = requested
-                        if standard and _usable(page):
-                            point = standard.locate(page["markdown"])
-                            if "error" in point:
-                                page["error"] = point["error"]
-                            else:
-                                task.observe(page, section=point)
-                        elif _usable(page):
-                            task.observe(page, version)
-                    fetched.append(page)
-                task.reconsider()
-                # Do not start another wave after exhausting the original
-                # timeout. The unchosen sources remain visible as unread.
-                if deadline - time.monotonic() < 1:
-                    break
-        if sres.get("stop_reason") == "work_locator" and not task.aliases:
+
+def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None:
+    """Execute one decision and record the entire batch before reconsidering."""
+    plan = run.plan
+    req, task = plan.request, plan.task
+    track, limit, sites, platform = req.track, req.limit, req.sites, req.platform
+    schema_version, title_query = req.schema_version, req.title_query
+    standard, proof = run.standard, run.proof
+    version, work, locator = plan.version, plan.work, plan.locator
+    ridx, cur_query, cap = len(task.rounds) + 1, step.query, step.read_limit
+    scope, host = step.sites, step.host
+    pair = step.action == "paired_indexes"
+    reuse = step.action == "remaining"
+    if host or step.action == "conditions":
+        task.probe = cur_query
+    if step.action == "paper_directory":
+        sres = {"ok": False, "error": proof["error"], "sources": ["datacite"],
+                "stop_reason": "unresolved_title"}
+    else:
+        sres = _discover(plan, step, fresh=bool(track))
+    s_ok = bool(sres.get("ok"))
+    s_err = str(sres.get("error") or "")
+    if not s_ok and s_err:
+        run.error = s_err
+    hits = list(sres.get("results") or []) if s_ok else []
+    if step.linked_name:
+        hits = _linked_projects(hits, step.linked_name, step.references)
+    if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
+        # A provider can ignore phrase matching. Keep the original pool
+        # available rather than spending a read on an unrelated page.
+        alias = task.aliases[0]["title"].casefold()
+        hits = [h for h in hits if alias in
+                f"{h.get('title', '')} {h.get('snippet', '')} {urllib.parse.unquote(h.get('url') or '')}".casefold()]
+    run.hits.extend(hits)
+    fresh = []
+    for rank, hit in enumerate(hits, 1):
+        url = str(hit.get("url") or "")
+        if url and _in_scope(url, scope) and (not host or any(directory.manual(url, h) for h in scope)):
+            if hit.get("also_seen_at"):
+                hit = {**hit, "also_seen_at": [u for u in hit["also_seen_at"]
+                                               if isinstance(u, str) and _in_scope(u, scope)
+                                               and (not host or directory.manual(u, host))]}
+            task.offer(hit, cur_query, rank, ridx)
+            if req.document and not req.sources and plan.document_path(url):
+                task.discovery[url]["document_hint"] = True
+            if host and sres.get("stop_reason") == "reference_index":
+                task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
+            fresh.append(url)
+    if s_ok and sres.get("_pool"):
+        for entry in sres["_pool"]:
+            if _in_scope(entry["url"], scope):
+                task.retain(entry, cur_query, ridx, document=plan.document_path(entry["url"]))
+    task.reconsider()
+    hit_count = len(task.remaining()) if reuse else len(hits)
+    fetched = []
+    if sres.get("_pool"):
+        cap = min(cap, limit)
+    if step.action == "supplied" or pair:
+        batches = [task.plan(fresh, cap)]
+    else:
+        batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
+    deadline = time.monotonic() + req.timeout
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for to_fetch in batches:
+            if not to_fetch:
+                break
+            allowance = req.timeout if not fetched else max(0.0, deadline - time.monotonic())
+            def read_scope(url):
+                return next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
+
+            pages = ex.map(lambda url: _read_candidate(url, allowance, read_scope(url),
+                                                       version, platform, title_query,
+                                                       provenance=int(schema_version) > 1,
+                                                       work=work if url == locator else "",
+                                                       fresh=bool(track), exact=bool(standard or host and url in fresh)), to_fetch)
+            for requested, page in zip(to_fetch, pages, strict=True):
+                if int(schema_version) > 1:
+                    page["input_url"] = requested
+                    if standard and _usable(page):
+                        point = standard.locate(page["markdown"])
+                        if "error" in point:
+                            page["error"] = point["error"]
+                        else:
+                            task.observe(page, section=point)
+                    elif _usable(page):
+                        task.observe(page, version)
+                fetched.append(page)
+            task.reconsider()
+            # Do not start another wave after exhausting the original
+            # timeout. The unchosen sources remain visible as unread.
+            if deadline - time.monotonic() < 1:
+                break
+    if sres.get("stop_reason") == "work_locator" and not task.aliases:
+        s_ok = False
+        run.error = s_err = next((p.get("error") or "unreadable_work" for p in fetched
+                                        if p["input_url"] == locator),
+                                       "work_locator_unread")
+    if version and not task.originals:
+        s_ok = False
+        run.error = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
+    if req.find:
+        run.pdf = pdf = _read_passage(plan, proof, paper_reader, fetched) if s_ok and task.matches else None
+        if proof:
+            fetched.insert(0, dict(url=proof["registry"], input_url=proof["registry"], engine="http",
+                                   status=proof["status"], markdown="", verified_metadata="error" not in proof,
+                                   error=proof.get("error", "")))
+        if s_ok and not (pdf and pdf["ok"]):
             s_ok = False
-            last_search_err = s_err = next((p.get("error") or "unreadable_work" for p in fetched
-                                            if p["input_url"] == locator),
-                                           "work_locator_unread")
-        if version and not task.originals:
-            s_ok = False
-            last_search_err = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
-        if req.find:
-            pdf = _read_passage(plan, proof, paper_reader, fetched) if s_ok and task.matches else None
-            if proof:
-                fetched.insert(0, dict(url=proof["registry"], input_url=proof["registry"], engine="http",
-                                       status=proof["status"], markdown="", verified_metadata="error" not in proof,
-                                       error=proof.get("error", "")))
-            if s_ok and not (pdf and pdf["ok"]):
-                s_ok = False
-                last_search_err = s_err = pdf["error"] if pdf else "unverified_version"
-        task.finish_round({
-            "round": ridx,
-            "action": step.action,
-            "read_limit": req.budget if ridx == 1 else step.read_limit,
-            "query": cur_query,
-            "ok": s_ok,
-            "error": s_err,
-            "sources": sres.get("sources") or [],
-            **({"directory_status": sres["directory_status"]} if "directory_status" in sres else {}),
-            "hits": hit_count,
-            **({"candidates": sres["candidates"]} if "candidates" in sres else {}),
-            "reused": reuse,
-            "pending_sources": sres.get("pending_sources", []),
-            **({"source_reports": sres["source_reports"], "cached": bool(sres.get("cached"))}
-               if "source_reports" in sres else {}),
-            "stop_reason": sres.get("stop_reason", ""),
-        }, hits, [index, *fetched] if ridx == 1 and registry else fetched)
-        plan.checkpoint()
+            run.error = s_err = pdf["error"] if pdf else "unverified_version"
+    task.finish_round({
+        "round": ridx,
+        "action": step.action,
+        "read_limit": req.budget if ridx == 1 else step.read_limit,
+        "query": cur_query,
+        "ok": s_ok,
+        "error": s_err,
+        "sources": sres.get("sources") or [],
+        **({"directory_status": sres["directory_status"]} if "directory_status" in sres else {}),
+        "hits": hit_count,
+        **({"candidates": sres["candidates"]} if "candidates" in sres else {}),
+        "reused": reuse,
+        "pending_sources": sres.get("pending_sources", []),
+        **({"source_reports": sres["source_reports"], "cached": bool(sres.get("cached"))}
+           if "source_reports" in sres else {}),
+        "stop_reason": sres.get("stop_reason", ""),
+    }, hits, [run.index, *fetched] if ridx == 1 and run.index is not None else fetched)
+
+
+def _deliver(run: _Run, halt: str, binding, previous) -> dict:
+    """Assemble both output schemas from the stopped plan without fetching more pages."""
+    plan = run.plan
+    task, req = plan.task, plan.request
+    q, catalogue = task.question, task.catalogue
+    version, locator = plan.version, plan.locator
+    standard, registry, proof, pdf = run.standard, run.registry, run.proof, run.pdf
+    limit, fetch_budget, schema_version = req.limit, req.budget, req.schema_version
+    target, track, sources = req.target, req.track, req.sources or None
     any_round_ok = any(r["ok"] for r in task.rounds)
     evidence = task.summary(version, fetch_budget) if int(schema_version) > 1 else {}
     if evidence:
-        evidence["halt"] = step.stop
+        evidence["halt"] = halt
     if registry:
         evidence["registry"] = registry
         if "error" in registry:
@@ -789,6 +831,8 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
     if locator and task.aliases:
         evidence["gaps"].append("identity_unverified")
         if catalogue.get("error") == "title_not_resolved":
+            from wsc.search.catalogue import lookup
+
             catalogue = lookup(q, limit, title_leads=task.aliases)
     if catalogue:
         evidence["catalogue"] = catalogue
@@ -807,9 +851,9 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
             evidence["gaps"].append("ambiguous_catalogue_records")
     if proof:
         evidence["paper_lookup"] = proof
-        if "error" in proof or last_search_err == "paper_title_mismatch":
-            evidence["gaps"].append(last_search_err)
-            evidence["stop"] = last_search_err
+        if "error" in proof or run.error == "paper_title_mismatch":
+            evidence["gaps"].append(run.error)
+            evidence["stop"] = run.error
     if pdf and pdf.get("error") != "paper_title_mismatch":
         evidence["pdf"] = pdf
         if pdf["ok"]:
@@ -825,6 +869,8 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
             task.rounds[-1]["progress"] = evidence["assessment"]["status"]
     tracking = {}
     if track:
+        from wsc.search import history
+
         try:
             tracking = history.record(binding, previous, task.originals, evidence)
         except (ValueError, OSError):
@@ -838,11 +884,11 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
             "ok": any_round_ok,
             "schema_version": 1,
             "query": q,
-            "search": {"count": len(all_search_hits), "results": all_search_hits[:limit]},
+            "search": {"count": len(run.hits), "results": run.hits[:limit]},
             "fetched": task.readings,
         }
         if not any_round_ok:
-            out_v1["error"] = last_search_err or "all search rounds failed"
+            out_v1["error"] = run.error or "all search rounds failed"
         return out_v1
 
     citations = [
@@ -868,7 +914,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
         "citations": citations,
         "failed_fetches": task.failures,
         "fetched": task.readings,
-        "search_hits": all_search_hits[: limit * 2],
+        "search_hits": run.hits[: limit * 2],
     }
     if proof and "error" in proof:
         out_v2["paper_lookup"] = proof  # v2 callers predating round accounting
@@ -879,7 +925,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
     elif task.unmatched and not citations:
         out_v2.update(ok=False, error="topic_unverified")
     elif not out_v2["ok"]:
-        out_v2["error"] = last_search_err or "all search rounds failed"
+        out_v2["error"] = run.error or "all search rounds failed"
     elif locator and not citations:
         out_v2.update(ok=False, error="no_readable_sources")
     elif target and not task.matches:
