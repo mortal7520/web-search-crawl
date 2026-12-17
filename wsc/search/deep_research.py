@@ -496,7 +496,10 @@ def deep_research(
 
     linked_name = ""
     references: list[str] = []
+    publisher = ""
     for ridx in range(1, n_rounds + 1):
+        host = publisher if ridx == 2 else ""
+        scope = (host,) if host else sites
         reuse = any(r["query"] == cur_query for r in round_logs)
         if sources is not None:
             sres = {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
@@ -511,13 +514,23 @@ def deep_research(
             reuse = False
             sres = {"ok": True, "sources": ["wikipedia"], "stop_reason": "work_locator",
                     "results": [{"url": locator, "source": "wikipedia", "kind": "locator"}]}
+        elif host and (refs := directory.references(host, task.originals.values())):
+            # Substitute a single publisher index for the whole follow-up.
+            # No page-provided terms, URLs or fragments go to a search service.
+            try:
+                docs = directory.cited_documents(host, refs, limit)
+                sres = {"ok": True, "results": docs, "sources": [directory.SOURCE],
+                        "directory_status": "matched" if docs else "no_usable_match",
+                        "stop_reason": "reference_index"}
+            except Exception:
+                sres = {"ok": False, "error": "directory_unavailable", "stop_reason": "reference_index"}
         elif reuse:
             # Exhaust untried sources within this round's budget, without
             # repeating a search or counting the same hits a second time.
             sres = {"ok": True, "stop_reason": "reused"}
         else:
-            # One fixed index at most. A follow-up derived from page text
-            # cannot initiate another publisher lookup.
+            # Only the initial general search can use the title directory.
+            # A cited-document lookup above replaces a whole search round.
             opts = {}
             if track:
                 opts["cache_ttl"] = 0
@@ -541,11 +554,14 @@ def deep_research(
         fresh = []
         for rank, hit in enumerate(hits, 1):
             url = str(hit.get("url") or "")
-            if url and _in_scope(url, sites):
+            if url and _in_scope(url, scope) and (not host or directory.manual(url, host)):
                 if hit.get("also_seen_at"):
                     hit = {**hit, "also_seen_at": [u for u in hit["also_seen_at"]
-                                                   if isinstance(u, str) and _in_scope(u, sites)]}
+                                                   if isinstance(u, str) and _in_scope(u, scope)
+                                                   and (not host or directory.manual(u, host))]}
                 task.offer(hit, cur_query, rank, ridx)
+                if host and sres.get("stop_reason") == "reference_index":
+                    task.discovery[url]["reference"] = hit["reference"]
                 fresh.append(url)
         cap = fetch_budget if ridx == 1 else min(fetch_budget, max(1, fetch_budget // 2))
         if ridx == 2 and catalogue.get("records"):
@@ -568,7 +584,8 @@ def deep_research(
                 if not to_fetch:
                     break
                 allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
-                pages = ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform, title_query,
+                pages = ex.map(lambda url: _read_candidate(url, allowance, scope if host and directory.manual(url, host) else sites,
+                                                           version, platform, title_query,
                                                            provenance=int(schema_version) > 1,
                                                            work=work if url == locator else "",
                                                            fresh=bool(track)), to_fetch)
@@ -640,6 +657,9 @@ def deep_research(
                 cur_query = q
             elif ridx == 1 and task.aliases:
                 cur_query = f'"{task.aliases[0]["title"]}"'
+            elif (ridx == 1 and task.publishers and fetch_budget and limit > 0 and s_ok
+                  and is_module_enabled("search_oss") and (publisher := task.missing_manual())):
+                task.probe = cur_query = f"site:{publisher} {q}"
             elif ridx == 1 and not hits and s_ok and fetch_budget and limit > 0 and platform == "web":
                 cur_query = _document_query(q)
             elif (ridx == 1 and platform == "web" and fetch_budget and limit > 0

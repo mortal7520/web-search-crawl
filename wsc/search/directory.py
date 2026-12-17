@@ -10,6 +10,7 @@ from urllib.parse import urljoin
 
 from wsc.fetch.router import fetch
 from wsc.search.brief import _clean, _terms
+from wsc.search.catalog import PLATFORM_CATALOG
 from wsc.search.providers import clean_rows, target_sites
 
 SOURCE = "firstparty:directory"
@@ -19,6 +20,73 @@ _INDEXES = {
     "developer.mozilla.org": ("mdn", "/en-US/search-index.json", r"/en-US/docs/[\w./-]+"),
 }
 _COMMON = frozenset("and for the with from what how can does to is in of on or use".split())
+
+# A versioned navigation tree is useful for checking references, not an
+# unqualified answer to "latest". Keep it out of ordinary title searches.
+_REFERENCE_INDEXES = {
+    "duckdb.org": ("duckdb", "/docs/2.0/", r"/docs/2\.0/[\w/-]+"),
+}
+_MANUALS = {name: host for host, (name, *_) in {**_INDEXES, **_REFERENCE_INDEXES}.items()}
+_MANUALS.update({k.removesuffix("_docs"): v["domain"] for k, v in PLATFORM_CATALOG.items()
+                 if v["category"] == "docs"})
+
+
+def publishers(query: str, subjects: tuple[str, ...]) -> dict[str, str]:
+    """Route only plain paired requests to documentation hosts we know."""
+    if (len(subjects) != 2 or re.search(r"[^\w\s?？]|\d|(?:^|\s)(?:AND|OR|NOT)\b|版本|最新版", query)
+            or len(query) > 512):
+        return {}
+    hosts = {}
+    for name in subjects:
+        host = _MANUALS.get(name.casefold())
+        if not host and name == subjects[0]:
+            # A feature such as WAL can be the subject of a named product.
+            if m := re.match(rf"([A-Za-z]+)\s+{re.escape(name)}\s", query):
+                host = _MANUALS.get(m[1].casefold())
+        if not host or host in hosts.values():
+            return {}
+        hosts[name] = host
+    return hosts
+
+
+def manual(url: str, host: str) -> bool:
+    """A documentation location, never a claim about topic or version."""
+    if not url.startswith(f"https://{host}/"):
+        return False
+    path = url[len("https://") + len(host):].partition("#")[0]
+    if ".." in path or "//" in path or not re.fullmatch(r"/[\w./-]+", path, re.ASCII):
+        return False
+    if host == "sqlite.org":
+        return bool(re.fullmatch(r"/[\w-]+\.html", path))
+    if host == "duckdb.org":
+        return path.startswith("/docs/")
+    return True
+
+
+def references(host: str, pages) -> dict[str, dict]:
+    """Local alignment hints only. Never request a URL from extracted text."""
+    if host not in _INDEXES and host not in _REFERENCE_INDEXES:
+        return {}
+    _, path, allowed = _INDEXES.get(host) or _REFERENCE_INDEXES[host]
+    refs = {}
+    pattern = re.compile(rf"\]\((https://{re.escape(host)}/[\w./-]{{1,280}})(?=#|\))", re.ASCII)
+    for page in pages:
+        for match in pattern.finditer(page["markdown"][:96000]):
+            url = match[1]
+            if not manual(url, host):
+                continue
+            key = url
+            if host == "duckdb.org":
+                # A moving alias and the indexed edition are distinct leads.
+                key = re.sub(r"^/docs/(stable|current)/", path, url.removeprefix(f"https://{host}"))
+                key = f"https://{host}{key}"
+            route = key.removeprefix(f"https://{host}")
+            if route.endswith("/") or not re.fullmatch(allowed, route, re.ASCII):
+                continue
+            refs.setdefault(key, {"from": page["url"], "mentioned": url, "start": match.start(1)})
+            if len(refs) >= 32:
+                return refs
+    return refs
 
 
 def select_index(query: str) -> tuple[str, list[str]] | None:
@@ -60,11 +128,10 @@ def _entries(page, index: str):
             yield link.attributes.get("href"), link.text(separator=" ", strip=True)
 
 
-def search_directory(spec: tuple[str, list[str]], query: str, limit: int, cancel: Event) -> list[dict]:
-    host, terms = spec
-    _, path, allowed = _INDEXES[host]
+def _documents(host: str, cancel: Event) -> list[tuple[str, str, str]]:
+    _, path, allowed = (_INDEXES.get(host) or _REFERENCE_INDEXES[host])
     index = f"https://{host}{path}"
-    if cancel.is_set() or limit <= 0:
+    if cancel.is_set():
         return []
     page = fetch(index, engine="http", archive=False, respect_robots=True, exact_url=True,
                  prefer_html=True, timeout=8)
@@ -86,6 +153,28 @@ def search_directory(spec: tuple[str, list[str]], query: str, limit: int, cancel
             continue
         slug = ref.rsplit("/", 1)[-1].removesuffix(".html")
         entries.append((label, slug, url))
+    return entries
+
+
+def cited_documents(host: str, refs: dict, limit: int) -> list[dict]:
+    """Intersect locally with URLs obtained independently from a fixed index."""
+    index = f"https://{host}" + (_INDEXES.get(host) or _REFERENCE_INDEXES[host])[1]
+    found = {}
+    for title, slug, url in _documents(host, Event()):
+        if url in refs:
+            found.setdefault(url, dict(url=url, title=title, snippet=slug, source=SOURCE,
+                                       directory=index, entry=title, reference=refs[url]))
+    return [found[key] for key in refs if key in found][:limit]
+
+
+def search_directory(spec: tuple[str, list[str]], query: str, limit: int, cancel: Event) -> list[dict]:
+    host, terms = spec
+    if limit <= 0:
+        return []
+    index = f"https://{host}" + _INDEXES[host][1]
+    entries = _documents(host, cancel)
+    if not entries:
+        return []
 
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE VIRTUAL TABLE docs USING fts5(label,slug,url UNINDEXED, tokenize='porter unicode61')")

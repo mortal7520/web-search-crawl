@@ -215,6 +215,17 @@ def render_brief(result: dict[str, Any]) -> str:
             lines.append("下一条可查  " + "、".join(lead["terms"]) + "（搜索结果提示，尚未读取）")
             lines.append(_clean(lead["url"]))
     check = evidence.get("applicability")
+    if evidence.get("manuals"):
+        lines += ["", "文档站条件线索（请核对版本和适用场景）"]
+        for item in evidence["manuals"]:
+            label = _clean(item["subject"]) + " · " + item["host"]
+            if point := item.get("qualification"):
+                lines.append(f"{label}  [{by_url[point['url']]}] 字符 {point['start']}–{point['end']}  "
+                             f"{_clean(point['excerpt'])}")
+                if not point["topic_matches"]:
+                    lines.append("    仅名称重合，条件待核。")
+            else:
+                lines.append(f"{label}  未定位到条件原句。")
     if evidence.get("options"):
         lines += ["", "分项核对（按原文提到的名称归组，适用场景待核）"]
         for row in evidence["options"]:
@@ -328,6 +339,10 @@ def render_brief(result: dict[str, Any]) -> str:
             route = c.get("discovery") or {}
             if route.get("directory"):
                 lines.append(f"    官方目录「{_clean(route['entry'])}」  {_clean(route['directory'])}")
+            if ref := route.get("reference"):
+                lines.append(f"    [{by_url[ref['from']]}] 字符 {ref['start']} 提到 {_clean(ref['mentioned'])}")
+                if ref["mentioned"] != c["url"]:
+                    lines.append("    目录落点与提及地址不同，版本等价性未核实。")
     gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
             "section_identity_mismatch": "章节对象或版本未能匹配，未用它代替目标。",
             "qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
@@ -337,6 +352,7 @@ def render_brief(result: dict[str, Any]) -> str:
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
             "title_not_resolved": "本机没有可核的题名译法",
             "missing_option_conditions": "比较条件不齐，不能据此认定两者可以互换。",
+            "missing_manual_conditions": "有一方尚未定位到文档站的条件原句，其他来源不能代替。",
             "option_topic_unverified": "部分原句只匹配了名称，尚未核实与用途的关系。",
             "insufficient_comparable_sources": "可用正文不足两处，无法跨页比较",
             "unverified_catalogue_records": "另有同名记录缺少核对条件所需的证据",

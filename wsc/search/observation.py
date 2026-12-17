@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
+from wsc.search import directory
 from wsc.search.aliases import compare_titles, identifiers
 from wsc.search.brief import _terms, passage
 from wsc.search.comparison import compare_sources
@@ -55,6 +56,7 @@ class Observation:
         self.catalogue = catalogue or {}
         self.subjects = (comparison_subjects(query) if not target and platform in {"web", "supplied"}
                          and not catalogue else ())
+        self.publishers = directory.publishers(query, self.subjects) if platform == "web" else {}
         self.deferred: set[str] = set()
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
@@ -138,6 +140,21 @@ class Observation:
 
     def remaining(self) -> list[str]:
         return [u for u in self.discovery if candidate_key(u) not in self.seen and u not in self.deferred]
+
+    def manuals(self) -> dict[str, dict]:
+        """Keep publisher conditions separate from other, often translated, accounts."""
+        verified = {p["url"] for p in self.originals.values()
+                    if (p.get("meta") or {}).get("final_url") == p["url"]}
+        result = {}
+        for name, host in self.publishers.items():
+            rows = [p for p in self.statements if p["url"] in verified and directory.manual(p["url"], host)]
+            result[name] = {"host": host, **side_by_side(rows, (name,))[0]}
+        return result
+
+    def missing_manual(self) -> str:
+        missing = [r["host"] for r in self.manuals().values() if "qualification" not in r]
+        return next((h for h in missing if not any(directory.manual(p["url"], h)
+                                                   for p in self.originals.values())), missing[0] if missing else "")
 
     def _lead(self, pending) -> tuple[str, list[str]] | None:
         """Prefer additional query coverage, anchored in what we already read."""
@@ -403,6 +420,11 @@ class Observation:
             rows = side_by_side(self.statements, self.subjects)
             if self.statements:
                 evidence["options"] = rows
+            if self.publishers:
+                manuals = self.manuals()
+                evidence["manuals"] = list(manuals.values())
+                if any("qualification" not in item for item in manuals.values()):
+                    gaps.append("missing_manual_conditions")
             if not all("qualification" in row for row in rows):
                 gaps.append("missing_option_conditions")
             if any("qualification" in row and not row["qualification"]["topic_matches"] for row in rows):

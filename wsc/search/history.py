@@ -43,11 +43,15 @@ def prepare(query, platform, target, sources, track, recall):
 
 
 def _points(evidence):
-    for item in [*evidence.get("options", ()), evidence.get("applicability", {})]:
+    seen = set()
+    for item in [*evidence.get("options", ()), evidence.get("applicability", {}), *evidence.get("manuals", ())]:
         for role in ("qualification", "capability"):
             if role in item:
                 point = item[role]
-                yield point["url"], role, item.get("subject", ""), point
+                key = point["url"], role, item.get("subject", ""), point["start"], point["end"]
+                if key not in seen:
+                    seen.add(key)
+                    yield point["url"], role, item.get("subject", ""), point
     for p in evidence["passages"]:
         yield p["url"], "passage", "", p
         if p.get("additional"):
