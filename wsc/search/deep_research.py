@@ -18,7 +18,8 @@ from wsc.kernel.cache import get_search_cache, set_search_cache
 from wsc.kernel.registry import is_module_enabled
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
-from wsc.search.fusion import fuse_and_deduplicate, rerank
+from wsc.search.fusion import fuse_and_deduplicate, preserve_title, rerank
+from wsc.search.observation import Observation, arxiv_version, verify_version
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
@@ -34,6 +35,7 @@ from wsc.search.providers import (
 )
 
 _BANDIT = BanditRouter()
+_OVERLAP_GRACE_SEC = 0.2
 _CODE_INTENT_RE = re.compile(
     r"(?<![a-z0-9])(?:github|repo|sdk|cli|library|crate|package|rust|python|typescript|golang|npm|pypi|open[- ]?source|api|framework|lancedb|crawler)(?![a-z0-9])",
     re.I,
@@ -45,7 +47,7 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    raw = f"v3|{q}|{plat}|{int(limit)}|{','.join(engines)}"
+    raw = f"v4|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -75,6 +77,14 @@ def federated_search(
         return {"ok": False, "error": "empty query", "results": []}
 
     canon, meta = resolve_platform(platform)
+    if canon == "arxiv" and limit > 0 and (version := arxiv_version(q)):
+        page = _read_version(version, 12.0)
+        hits = [] if not _usable(page) else [{
+            "title": page["title"], "url": page["url"], "snippet": "",
+            "source": "arxiv", "verified_version": version,
+        }]
+        return {"ok": bool(hits), "query": q, "platform": canon, "count": len(hits),
+                "results": hits, "error": page.get("error", "")}
     ckey = _cache_key(q, canon, limit, engines)
     use_disk_cache = cache_ttl > 0 and not os.environ.get("PYTEST_CURRENT_TEST")
     if use_disk_cache and (cached := get_search_cache(ckey, max_age=cache_ttl)):
@@ -124,7 +134,31 @@ def federated_search(
     bucket = "zh" if is_cjk_query(q) else "en"
     ordered_names = _BANDIT.rank_arms(list(task_map.keys()), bucket=bucket)
 
-    # Use daemon threads + Queue instead of ThreadPoolExecutor so early-exit NEVER blocks Python process exit!
+    grouped, deduped, pending_sources, stop = _collect(task_map, ordered_names, sites, bucket, limit, cancel_ev)
+    ranked, rr = rerank(q, deduped, top_k=limit)
+    ranked = preserve_title(q, deduped, ranked)
+    res = {
+        "ok": True,
+        "query": q,
+        "platform": "web",
+        "sources": list(grouped),
+        "pending_sources": pending_sources,
+        "stop_reason": stop,
+        "reranker": rr,
+        "count": len(ranked),
+        "results": ranked,
+    }
+    if use_disk_cache and ranked:
+        set_search_cache(ckey, res, ttl=cache_ttl)
+    return res
+
+
+def _collect(
+    task_map: dict[str, Any], ordered_names: list[str], sites: tuple[str, ...],
+    bucket: str, limit: int, cancel_ev: threading.Event,
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[str], str]:
+    """Collect in arrival order, sharing one deadline across all sources."""
+    # A slow supplier must not hold the client open after cancellation.
     done_q: queue.Queue[tuple[str, list[dict[str, Any]], float]] = queue.Queue()
 
     def _worker(name: str, fn: Any) -> None:
@@ -140,64 +174,68 @@ def federated_search(
             rows = []
         done_q.put((name, rows, time.perf_counter() - t0))
 
-    threads: list[threading.Thread] = []
     for name in ordered_names:
-        t = threading.Thread(target=_worker, args=(name, task_map[name]), daemon=True)
-        t.start()
-        threads.append(t)
+        threading.Thread(target=_worker, args=(name, task_map[name]), daemon=True).start()
 
     grouped: dict[str, list[dict[str, Any]]] = {}
-    sources_used: list[str] = []
     completed_arms: set[str] = set()
-    early_satisfied = False
+    stop = "complete"
     total_hits = 0
+    fused = None
     deadline = time.monotonic() + 14.0
-    remaining = len(threads)
-    while remaining > 0:
+    grace = False
+    while len(completed_arms) < len(ordered_names):
         wait = deadline - time.monotonic()
-        if wait <= 0:
-            break
         try:
+            if wait <= 0:
+                raise queue.Empty
             name, rows, elapsed = done_q.get(timeout=wait)
         except queue.Empty:
+            stop = "overlap_cutoff" if grace else "timeout"
             break
-        remaining -= 1
         completed_arms.add(name)
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             _BANDIT.record(name, bucket=bucket, rows=rows, elapsed_sec=elapsed)
         if rows:
             grouped[name] = rows
-            sources_used.append(name)
             total_hits += len(rows)
-            if total_hits >= limit * 2 and len(sources_used) >= 2:
-                early_satisfied = True
+            fused = None
+            if len(completed_arms) == len(ordered_names):
                 break
+            if total_hits >= limit * 2 and len(grouped) >= 2:
+                # Only count rows that would actually survive retrieval.
+                fused = fuse_and_deduplicate(grouped)
+                if len(fused) >= limit * 2:
+                    stop = "enough_candidates"
+                    break
+                # A duplicate-heavy batch earns one bounded opportunity for
+                # already running sources. Never reset the clock per reply.
+                if not grace:
+                    cutoff = time.monotonic() + _OVERLAP_GRACE_SEC
+                    if cutoff < deadline:
+                        deadline, grace = cutoff, True
     cancel_ev.set()
-    if not early_satisfied and not os.environ.get("PYTEST_CURRENT_TEST"):
-        for arm in ordered_names:
-            if arm not in completed_arms:
-                _BANDIT.record(arm, bucket=bucket, rows=[], elapsed_sec=14.0)
-
-    deduped = fuse_and_deduplicate(grouped)
-    ranked, rr = rerank(q, deduped, top_k=limit)
-    res = {
-        "ok": True,
-        "query": q,
-        "platform": "web",
-        "sources": sources_used,
-        "reranker": rr,
-        "count": len(ranked),
-        "results": ranked,
-    }
-    if use_disk_cache and ranked:
-        set_search_cache(ckey, res, ttl=cache_ttl)
-    return res
+    pending_sources = [arm for arm in ordered_names if arm not in completed_arms]
+    if stop == "timeout" and not os.environ.get("PYTEST_CURRENT_TEST"):
+        for arm in pending_sources:
+            _BANDIT.record(arm, bucket=bucket, rows=[], elapsed_sec=14.0)
+    return grouped, fused if fused is not None else fuse_and_deduplicate(grouped), pending_sources, stop
 
 
 def _usable(page: dict[str, Any]) -> bool:
     return (not page.get("error") and 200 <= int(page.get("status") or 0) < 300
             and bool((page.get("markdown") or "").strip())
             and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
+
+
+def _read_version(version: str, timeout: float) -> dict[str, Any]:
+    url = f"https://arxiv.org/abs/{version}"
+    page = fetch(url, engine="http", respect_robots=True, timeout=timeout).to_dict()
+    if not _usable(page):
+        page["error"] = page.get("error") or "unreadable_version"
+    elif not verify_version(page, version, url):
+        page["error"] = "unverified_version"
+    return page
 
 
 def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> str:
@@ -226,6 +264,25 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
     return query
 
 
+def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str) -> dict[str, Any]:
+    """Perform one bounded read. A link, failed redirect or partial body cannot be evidence."""
+    page = (_read_version(version, timeout) if version
+            else fetch(url, timeout=timeout, respect_robots=True).to_dict())
+    page["markdown"] = (page.get("markdown") or "")[:6000]
+    if not page.get("error") and 300 <= int(page.get("status") or 0) < 400:
+        page["error"] = "unresolved_redirect"
+    if _usable(page):
+        final = (page.get("meta") or {}).get("final_url")
+        if not _in_scope(page["url"], sites) or (final and not _in_scope(final, sites)):
+            page["error"] = "off_site"
+        elif sites and not final and page.get("engine") in {"obscura", "cf-browser-run", "pinchtab", "tailnet:remote_worker"}:
+            # These transports can echo the requested URL after a redirect.
+            page["error"] = "unverified_final_url"
+        else:
+            page["url"] = final or page["url"]
+    return page
+
+
 def deep_research(
     query: str,
     *,
@@ -242,7 +299,8 @@ def deep_research(
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
     fetch_budget = max(0, int(max_fetch))
-    seen_urls: set[str] = set()
+    task = Observation(q)
+    version = arxiv_version(q) if int(schema_version) > 1 and limit > 0 and is_module_enabled("search_oss") else ""
     round_logs: list[dict[str, Any]] = []
     all_pages: list[dict[str, Any]] = []
     all_search_hits: list[dict[str, Any]] = []
@@ -252,62 +310,71 @@ def deep_research(
 
     for ridx in range(1, n_rounds + 1):
         reuse = any(r["query"] == cur_query for r in round_logs)
-        if reuse:
+        if version:
+            # An identifier is a locator until its landing is verified.
+            locator = {"url": f"https://arxiv.org/abs/{version}", "source": "arxiv", "kind": "locator"}
+            sres = {"ok": True, "sources": ["arxiv"], "results": [locator], "stop_reason": "identifier"}
+        elif reuse:
             # Exhaust untried sources within this round's budget, without
             # repeating a search or counting the same hits a second time.
-            hits = all_search_hits
-            s_ok, s_err, sources = True, "", []
+            sres = {"ok": True, "stop_reason": "reused"}
         else:
             sres = federated_search(cur_query, platform="web", limit=limit)
-            s_ok = bool(sres.get("ok"))
-            s_err = str(sres.get("error") or "")
-            sources = sres.get("sources") or []
-            if not s_ok and s_err:
-                last_search_err = s_err
-            hits = list(sres.get("results") or []) if s_ok else []
-            all_search_hits.extend(hits)
-        per_round_cap = 0 if fetch_budget == 0 else (fetch_budget if ridx == 1 else max(1, fetch_budget // 2))
-        pending = dict.fromkeys(
-            u for h in hits if (u := str(h.get("url") or "")) and u not in seen_urls and _in_scope(u, sites)
-        )
-        to_fetch = list(pending)[:per_round_cap]
+        s_ok = bool(sres.get("ok"))
+        s_err = str(sres.get("error") or "")
+        if not s_ok and s_err:
+            last_search_err = s_err
+        hits = list(sres.get("results") or []) if s_ok else []
+        all_search_hits.extend(hits)
+        fresh = []
+        for rank, hit in enumerate(hits, 1):
+            url = str(hit.get("url") or "")
+            if url and _in_scope(url, sites):
+                if hit.get("also_seen_at"):
+                    hit = {**hit, "also_seen_at": [u for u in hit["also_seen_at"]
+                                                   if isinstance(u, str) and _in_scope(u, sites)]}
+                task.offer(hit, cur_query, rank, ridx)
+                fresh.append(url)
+        cap = fetch_budget if ridx == 1 else min(fetch_budget, max(1, fetch_budget // 2))
+        hit_count = len(task.remaining()) if reuse else len(hits)
+        to_fetch = task.plan(fresh, cap) if int(schema_version) > 1 else list(dict.fromkeys(fresh))[:cap]
         if reuse and not to_fetch:
             break
-        seen_urls.update(to_fetch)
         fetched: list[dict[str, Any]] = []
         if to_fetch:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
-                for pg in ex.map(lambda u: fetch(u, timeout=timeout, respect_robots=True), to_fetch):
-                    d = pg.to_dict()
-                    if not d.get("error") and 300 <= int(d.get("status") or 0) < 400:
-                        d["error"] = "unresolved_redirect"
-                    if _usable(d):
-                        final_url = (d.get("meta") or {}).get("final_url")
-                        if not _in_scope(d["url"], sites) or (final_url and not _in_scope(final_url, sites)):
-                            d["error"] = "off_site"
-                        elif sites and not final_url and d.get("engine") in {"obscura", "cf-browser-run", "pinchtab", "tailnet:remote_worker"}:
-                            # These transports can echo the requested URL after a redirect.
-                            d["error"] = "unverified_final_url"
+                pages = ex.map(lambda url: _read_candidate(url, timeout, sites, version), to_fetch)
+                for requested, page in zip(to_fetch, pages, strict=True):
+                    if int(schema_version) > 1:
+                        page["input_url"] = requested
+                        if _usable(page):
+                            task.observe(page, version)
                         else:
-                            d["url"] = final_url or d["url"]
-                            seen_urls.add(d["url"])
-                    d["markdown"] = (d.get("markdown") or "")[:6000]
-                    fetched.append(d)
+                            task.failed(requested)
+                    fetched.append(page)
         all_pages.extend(fetched)
+        if version and fetched and not task.originals:
+            s_ok = False
+            last_search_err = s_err = fetched[0].get("error") or "unreadable_version"
         round_logs.append({
             "round": ridx,
             "query": cur_query,
             "ok": s_ok,
             "error": s_err,
-            "sources": sources,
-            "hits": len(pending) if reuse else len(hits),
+            "sources": sres.get("sources") or [],
+            "hits": hit_count,
             "reused": reuse,
+            "pending_sources": sres.get("pending_sources", []),
+            "stop_reason": sres.get("stop_reason", ""),
             "fetched": len(fetched),
         })
+        if version:
+            break
         if ridx < n_rounds:
             cur_query = _derive_followup_query(q, fetched)
 
     any_round_ok = any(r["ok"] for r in round_logs)
+
     if int(schema_version) <= 1:
         out_v1: dict[str, Any] = {
             "ok": any_round_ok,
@@ -320,35 +387,32 @@ def deep_research(
             out_v1["error"] = last_search_err or "all search rounds failed"
         return out_v1
 
-    # Concurrent requests can land on the same original. Retain all read
-    # outcomes, but do not present aliases as independent evidence.
-    originals: dict[str, dict[str, Any]] = {}
-    failed_fetches = []
-    for page in all_pages:
-        if _usable(page):
-            originals.setdefault(page["url"], page)
-        else:
-            failed_fetches.append({
-                "url": page.get("url"), "engine": page.get("engine"), "status": page.get("status"),
-                "error": page.get("error") or (page.get("meta") or {}).get("text_quality") or "empty_content",
-            })
+    failed_fetches = [
+        {"url": p.get("url"), "input_url": p["input_url"], "engine": p.get("engine"),
+         "status": p.get("status"),
+         "error": p.get("error") or (p.get("meta") or {}).get("text_quality") or "empty_content"}
+        for p in all_pages if not _usable(p)
+    ]
     citations = [
         {
             "index": i,
             "url": p.get("url"),
+            "input_url": p["input_url"],
+            "discovery": task.discovery[p["input_url"]],
             "title": p.get("title"),
             "engine": p.get("engine"),
             "status": p.get("status"),
             "chars": len(p.get("markdown") or ""),
             "archive_ref": p.get("body_sha") or (p.get("meta") or {}).get("archive_ref", ""),
         }
-        for i, p in enumerate(originals.values(), 1)
+        for i, p in enumerate(task.originals.values(), 1)
     ]
     out_v2: dict[str, Any] = {
         "ok": any_round_ok,
         "schema_version": 2,
         "query": q,
         "rounds": round_logs,
+        "evidence": task.summary(version, fetch_budget, round_logs),
         "citations": citations,
         "failed_fetches": failed_fetches,
         "fetched": all_pages,
