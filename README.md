@@ -117,19 +117,31 @@ Every capability slot delegates to maintained upstream projects. See [`UPSTREAM-
 
 ## Installation
 
+Start in an active Python 3.11+ virtual environment.
+
 ```powershell
 git clone https://github.com/mortal7520/web-search-crawl.git
 cd web-search-crawl
+python -m pip install -e .
+wsc-py --version
+```
 
-# Core OSS stack + dev tools (pytest, tach)
-pip install -e ".[dev]"
-pip install -e ./search/agent-reach
+Once you see `wsc-py` and its version, try the page reader above. The examples below use `wsc`, the optional Go launcher. With Python alone, replace the leading `wsc` with `wsc-py` and keep the same arguments.
 
-# Optional anti-bot browser drivers (CloakBrowser, Camoufox)
-pip install -e ".[antibot]"
+To build the launcher with Go 1.24+, run these commands in PowerShell from the repository root. A local build leaves `PATH` unchanged. In this session, use `.\daemon\cli-go\wsc.exe` in place of `wsc`.
 
-# Optional native Go thin CLI
-cd daemon/cli-go && go build -o wsc.exe .
+```powershell
+$env:WSC_SRC_ROOT = $PWD.Path
+go build -C daemon/cli-go -o wsc.exe .
+.\daemon\cli-go\wsc.exe --version
+```
+
+Install only the extras you need for development, Agent Reach or browser automation.
+
+```powershell
+python -m pip install -e ".[dev]"
+python -m pip install -e ./search/agent-reach
+python -m pip install -e ".[antibot]"
 ```
 
 Set `WSC_APP_ROOT` to relocate caches, LanceDB tables, `hishel` SQLite storage, models, and `local/overlay.toml` outside the repository.

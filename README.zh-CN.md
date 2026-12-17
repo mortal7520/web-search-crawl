@@ -117,19 +117,31 @@ flowchart TD
 
 ## 快速安装
 
+在已激活的 Python 3.11+ 虚拟环境里运行。
+
 ```powershell
 git clone https://github.com/mortal7520/web-search-crawl.git
 cd web-search-crawl
+python -m pip install -e .
+wsc-py --version
+```
 
-# 安装核心开源依赖与测试/架构门禁（pytest、tach）
-pip install -e ".[dev]"
-pip install -e ./search/agent-reach
+看到 `wsc-py` 和版本号后，就可以运行上方的网页读取示例。下文的 `wsc` 是可选的 Go 入口。只安装了 Python 包时，把命令开头的 `wsc` 换成 `wsc-py`，参数保持不变。
 
-# 可选：安装反检测浏览器驱动（CloakBrowser、Camoufox）
-pip install -e ".[antibot]"
+如需 Go 入口，请在仓库根目录用 PowerShell 运行（Go 1.24+）。本地编译不会把程序加入 `PATH`。在当前窗口中，用 `.\daemon\cli-go\wsc.exe` 代替下文的 `wsc`。
 
-# 可选：编译原生 Go 薄壳命令行
-cd daemon/cli-go && go build -o wsc.exe .
+```powershell
+$env:WSC_SRC_ROOT = $PWD.Path
+go build -C daemon/cli-go -o wsc.exe .
+.\daemon\cli-go\wsc.exe --version
+```
+
+按需安装开发工具、Agent Reach 或浏览器驱动。
+
+```powershell
+python -m pip install -e ".[dev]"
+python -m pip install -e ./search/agent-reach
+python -m pip install -e ".[antibot]"
 ```
 
 通过设置 `WSC_APP_ROOT` 可将缓存、LanceDB 数据、`hishel` SQLite 库、本地模型与 `local/overlay.toml` 独立存放在仓库目录之外。
