@@ -19,7 +19,7 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
     if not words:
         return None
     try:
-        if scoped := locate(text, question, words):
+        if scoped := locate(text, question):
             return scoped
     except sqlite3.OperationalError:
         # Keep the original exact-term path when Porter is unavailable.

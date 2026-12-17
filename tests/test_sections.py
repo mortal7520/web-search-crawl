@@ -70,6 +70,22 @@ def test_generic_heading_cannot_hide_an_explicit_answer():
     assert p["section"][-1]["title"] == "Notes" and "a day" in p["excerpt"]
 
 
+def test_counts_and_dates_leave_relevant_sources_visible():
+    t = "# Storage\n\nCaldera storage interruptions occur."
+    p = passage(t, "Caldera storage 2026")
+    assert p["unmatched_terms"] == ["2026"] and "Caldera" in p["excerpt"]
+    assert "5" in passage(t, "Caldera storage interrupted 5 times")["unmatched_terms"]
+    full = t + "\n\n# Notes\n\nCaldera storage 2026 rules."
+    assert passage(full, "Caldera storage 2026")["section"][-1]["title"] == "Notes"
+
+
+def test_parent_with_shorter_name_and_other_chapter_with_full_identity():
+    t = "# Tira\n\n## Tira-X\n\nThermal cutoff works."
+    assert passage(t, "Tira-X thermal cutoff")["excerpt"] == "Thermal cutoff works."
+    t = "# Tira-Y\n\nThermal cutoff works.\n\n# Notes\n\nTira-X thermal cutoff needs calibration."
+    assert passage(t, "Tira-X thermal cutoff")["excerpt"].startswith("Tira-X")
+
+
 @pytest.mark.parametrize("wanted,other", [
     ("Tira-X", "Tira-Y"), ("Tira-X", "Tira"), ("Foo.X", "Foo.Y"),
     ("Atlas 2.0", "Atlas 1.0"), ("Atlas 2.0", "Atlas"), ("Atlas 2", "Atlas 1"),

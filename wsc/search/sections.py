@@ -57,7 +57,7 @@ def _blocks(text, wanted, names):
                 stack.pop()[1]["end"] = start
             label = _visible(parser, blocks[i + 1].content[:512], heading=True)
             title = " ".join(scrub_credentials(label).split()).rstrip(" ¶")[:160]
-            matches = wanted.intersection(terms(title)) | (names & _names(title))
+            matches = wanted.intersection(_scoped_terms(title)) | (names & _names(title))
             stack.append((level, {"title": title, "start": start, "end": len(text)},
                           matches))
             if matches:
@@ -78,15 +78,28 @@ def _blocks(text, wanted, names):
 
 
 def _names(text):
-    return set(re.findall(r"(?<!\w)(?:\w+(?:[.-]\w+)+|v?\d+)(?!\w)", text.casefold()))
+    return set(re.findall(r"(?<!\w)(?:\w+(?:[.-]\w+)+|v\d+)(?!\w)", text.casefold()))
 
 
-def _conflict(names, path):
+def _scoped_terms(text):
+    return terms(text) + re.findall(r"(?<![\w.])\d(?![\w.])", text)
+
+
+def _numbered(text):
+    return re.findall(r"\b([^\W\d_]\w*)\s+(\d+)\b(?!\.\d)", text.casefold())
+
+
+def _conflict(names, numbered, path):
     """Do not silently reduce Tira-X to Tira, or Atlas 2.0 to Atlas."""
     for _, heading, matches in path:
         if not matches:
             continue
-        labels = _names(re.sub(r"^\d+(?:\.\d+)*\.\s+", "", heading["title"]))
+        title = re.sub(r"^\d+(?:\.\d+)*\.\s+", "", heading["title"])
+        # A missing count or year is a coverage gap. Only reject a different
+        # bare number when both texts attach it to the same label.
+        if any(k in numbered and v not in numbered[k] for k, v in _numbered(title)):
+            return True
+        labels = _names(title)
         for name in names - labels:
             if re.fullmatch(r"v?\d+(?:\.\d+)*", name):
                 if any(re.fullmatch(r"v?\d+(?:\.\d+)*", v) for v in labels):
@@ -96,12 +109,18 @@ def _conflict(names, path):
     return False
 
 
-def locate(text: str, question: str, query: list[str]) -> dict | None:
+def locate(text: str, question: str) -> dict | None:
     """Use title context only for queries that actually name a section."""
-    wanted = set(query) - _STOP
-    if not wanted or len(text) > 800_000 or not re.search(r"(?m)^ {0,3}(?:#|---|===)", text):
+    if len(text) > 800_000 or not re.search(r"(?m)^ {0,3}(?:#|---|===)", text):
         return None
     names = _names(question[:512])
+    numbered = {}
+    for key, value in _numbered(question):
+        numbered.setdefault(key, set()).add(value)
+    query = list(dict.fromkeys(_scoped_terms(question)))[:32]
+    wanted = set(query) - _STOP
+    if not wanted:
+        return None
     candidates = list(_blocks(text, wanted, names))
     if not any(a == b for a, b, _ in candidates):
         return None
@@ -112,7 +131,7 @@ def locate(text: str, question: str, query: list[str]) -> dict | None:
     best = ()
     for a, b, path in candidates:
         named = set().union(*(h[2] for h in path))
-        if names and _conflict(names, path):
+        if (names or numbered) and _conflict(names, numbered, path):
             continue
         strength = (len(named & names), len(named)) if named else ()
         if a == b:
@@ -123,9 +142,9 @@ def locate(text: str, question: str, query: list[str]) -> dict | None:
         if not visible.strip() or (names and not names <= (named | _names(visible))):
             continue
         best = max(best, strength)
-        rows.append((a, b, path, named, terms(visible), strength))
-    if not rows or not best:
-        return {"error": "section_identity_mismatch" if names and not best else "section_without_prose"}
+        rows.append((a, b, path, named, _scoped_terms(visible), strength))
+    if not rows:
+        return {"error": "section_identity_mismatch" if not best else "section_without_prose"}
     with closing(sqlite3.connect(":memory:")) as db:
         return _select(db, rows, text, query, wanted, best)
 
@@ -152,10 +171,10 @@ def _select(db, rows, text, query, wanted, best):
 
     # Compare explicit answers under other headings with the same tokenizer.
     # A partial word match outside the requested section never suffices.
-    main = [i for i, row in enumerate(rows) if row[5] == best]
+    main = [i for i, row in enumerate(rows) if best and row[5] == best]
     complete = [i for i, hits in enumerate(matched) if wanted <= hits]
     if not main and not complete:
-        return {"error": "section_without_prose"}
+        return {"error": "section_without_prose" if best else "section_identity_mismatch"}
     idx = max(main or complete, key=score)
     if complete and wanted - (rows[idx][3] | matched[idx]):
         idx = max(complete, key=score)
