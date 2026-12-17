@@ -658,3 +658,44 @@ def test_noisy_pool_does_not_prevent_fragment_search_or_lose_fallback(monkeypatc
     assert reads == [URLS[0], expected]
     assert d["evidence"]["assessment"]["supported_by"] == [expected]
     assert d["query"] == q
+
+
+@pytest.mark.parametrize("mode", ["change", "english", "one", "wrong", "neighbor", "redirect", "denied"])
+def test_pinned_manual_and_contrasting_release(monkeypatch, mode):
+    limit = 1 if mode == "one" else 2
+    q = f"只在 sample.example 查 Atlas 1.2 maps Tile.scale 如何选择，最多读 {limit} 页"
+    pin = "https://sample.example/fr/1.2/maps.html"
+    latest = "https://sample.example/latest/maps.html"
+    reads = []
+    pool = [latest, "https://sample.example/1.2/tutorial.html", pin]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **k: dict(ok=True, results=[dict(url=u) for u in pool]))
+
+    def read(url, **opts):
+        reads.append(url)
+        assert opts["respect_robots"]
+        version = "1.2.9" if url == pin and mode != "wrong" else "1.20.0"
+        target = latest if mode == "redirect" else url
+        key = "scales" if mode == "neighbor" and url == pin else "scale"
+        body = f"Tile.{key}[¶](#maps.Tile.{key})\n\nScale the tile.\n"
+        if url == latest:
+            body += "Changed in version 1.8: New units.\n" if mode == "english" else "在 1.8 版本发生变更: 新单位。\n"
+        body += "Tile.height[¶](#maps.Tile.height)\n\nChanged in version 1.5: other field."
+        if mode == "denied" and url == pin:
+            return Page(url=url, status=451, error="robots")
+        return Page(url=url, status=200, markdown=body, title=f"maps — Atlas {version}", meta={"final_url": target})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research(q, max_fetch=2, rounds=2)
+    a = d["evidence"]["assessment"]
+    assert reads == [pin, latest][:limit]
+    if mode in {"wrong", "neighbor", "redirect", "denied"}:
+        assert not a["supported_by"] and not d["ok"]
+        return
+    assert a["supported_by"] == [pin]
+    assert a["status"] == "entry_located"
+    points = a["checks"][0]["points"]
+    assert len(points) == limit and "other field" not in points[0]["excerpt"]
+    if limit == 2:
+        assert points[1]["changed_in"] == "1.8" and not points[1]["pinned"]
+        from wsc.search.brief import render_brief
+        assert "不能直接套用" in render_brief(d)

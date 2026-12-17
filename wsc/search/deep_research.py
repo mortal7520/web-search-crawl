@@ -27,6 +27,7 @@ from wsc.search.observation import Observation, _usable, arxiv_version, verify_v
 from wsc.search.papers import lookup_title, paper_title, same_title
 from wsc.search.provenance import declarations
 from wsc.search.planning import Decision, ResearchPlan, ResearchRequest, _document_query
+from wsc.search.editions import ManualEntry
 from wsc.search.planning import _derive_followup_query as _derive_followup_query  # compatibility
 from wsc.search.providers import (
     ProviderRows,
@@ -589,7 +590,9 @@ def deep_research(
                           track=track, recall=recall, find=find, column=column, paper_title=title,
                           title_query=title_query, document=document, terms=terms,
                           search_query=search_query, read_ceiling=ceiling, strict_host=bool(host),
-                          required_text=required_text, symbol=symbol)
+                          required_text=required_text, symbol=symbol,
+                          manual=ManualEntry.parse(subject) if (int(schema_version) > 1 and not terms and not target
+                                  and platform in {"web", "supplied"} and not find and not version) else None)
     return _execute(req, paper_reader)
 
 
@@ -791,7 +794,7 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
                         else:
                             task.observe(page, section=point)
                     elif _usable(page):
-                        task.observe(page, version)
+                        task.observe(page, version, manual=req.manual)
                 fetched.append(page)
             task.reconsider()
             # Do not start another wave after exhausting the original
@@ -898,6 +901,10 @@ def _deliver(run: _Run, halt: str, binding, previous) -> dict:
             evidence["gaps"].append("pdf_partial")
     if evidence:
         evidence["assessment"] = plan.assess(evidence)
+        if req.manual:
+            support = evidence["assessment"]["supported_by"]
+            evidence["direct"] = [{"url": u, "basis": "manual_entry"} for u in support]
+            task.rounds[-1]["progress"] = evidence["assessment"]["status"]
         if req.required_text and (req.symbol or target):
             support = evidence["assessment"]["supported_by"]
             evidence["direct"] = [d for d in evidence["direct"] if d["url"] in support]
@@ -968,6 +975,8 @@ def _deliver(run: _Run, halt: str, binding, previous) -> dict:
         out_v2.update(ok=False, error="no_readable_sources")
     elif target and not task.matches:
         out_v2.update(ok=False, error="target_not_found")
+    elif req.manual and not evidence["assessment"]["supported_by"]:
+        out_v2.update(ok=False, error="manual_entry_missing")
     elif req.required_text and (req.symbol or target) and not evidence["assessment"]["supported_by"]:
         out_v2.update(ok=False, error="signature_missing" if req.symbol else "target_terms_missing")
     if track:

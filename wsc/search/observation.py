@@ -75,6 +75,7 @@ class Observation:
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
         self.passage_errors: list[dict] = []
+        self.manual_entries: list[dict] = []
         self.statements: list[dict] = []
         self.probe = ""
         self.target = target
@@ -277,7 +278,7 @@ class Observation:
             yield self.plan(fresh, 1, reserved=True)
 
     def plan(self, fresh: list[str], cap: int, *, reserved: bool = False,
-             missing: tuple[str, ...] = ()) -> list[str]:
+             missing: tuple[str, ...] = (), manual_hint: str = "") -> list[str]:
         """Protect one exact lead, then a corroborating path, then breadth."""
         pending = dict.fromkeys(u for u in [*fresh, *self.discovery]
                                 if candidate_key(u) not in self.seen and u not in self.deferred)
@@ -295,6 +296,9 @@ class Observation:
             if reason:
                 self.discovery[url]["reason"] = reason
 
+        if manual_hint and manual_hint in pending and cap == 1:
+            take(manual_hint, "manual_entry")
+            return chosen
         if missing and cap:
             # Keep a strong identity hint ahead of a snippet about another object.
             pool = [u for u in pending if u in self.targets or self.discovery[u].get("document_hint")] or pending
@@ -380,7 +384,7 @@ class Observation:
             take(url)
         return chosen
 
-    def observe(self, page: dict[str, Any], version: str = "", *, section: dict | None = None) -> None:
+    def observe(self, page: dict[str, Any], version: str = "", *, section: dict | None = None, manual=None) -> None:
         """Called only for readable, in-scope pages."""
         url = page["url"]
         key = candidate_key(url)
@@ -408,6 +412,10 @@ class Observation:
         for claim in declarations:
             self.origins[url, claim["key"]] = {"from": url, **claim}
         self.aliases.extend(page.get("language_titles", ()))
+        if manual:
+            if entry := manual.locate(page):
+                self.manual_entries.append(entry)
+            return
         selected = passage(page["markdown"], self.focus or self.question)
         if selected and "error" in selected:
             self.passage_errors.append({"url": url, "reason": selected["error"]})

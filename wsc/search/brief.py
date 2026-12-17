@@ -253,6 +253,7 @@ _HALTS = {
     "identifier_checked": "已按指定编号核查，不改查其他版本。",
     "closed_pool": "仅核对指定来源，未向外搜索。",
     "target_matched": "已定位指定地址。",
+    "manual_entry_located": "已定位指定版本的手册条目。",
     "text_located": "已在同一页定位要求的文字。",
     "document_terms_located": "所列文字均在同一份文档中找到。",
     "total_read_limit": "已用完这次任务的总读取额度。",
@@ -272,6 +273,8 @@ def _status_label(assessment):
               "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
     if assessment.get("required") == "signature":
         labels["text_located"] = "已在指定名称的同一个签名中定位全部文字。"
+    elif assessment.get("required") == "manual_entry":
+        labels["entry_located"] = "已核到指定版本的接口条目，具体行为仍需结合原文判断。"
     elif assessment.get("required") == "target_text":
         labels["text_located"] = "名称或地址与所列文字在同一份材料中匹配，来源身份仍需核实。"
     return labels[assessment["status"]]
@@ -284,6 +287,17 @@ def _outcome(result, by_url):
     if assessment := evidence.get("assessment"):
         refs = [by_url[u] for u in assessment.get("supported_by", ()) if u in by_url]
         lines.append(_status_label(assessment) + "".join(f" [{i}]" for i in refs))
+        for check in assessment.get("checks", ()):
+            if check["kind"] != "manual_entry":
+                continue
+            for point in sorted(check["points"], key=lambda p: not p["pinned"]):
+                label = "指定版本" if point["pinned"] else "版本未匹配，仅供对照"
+                if not point["pinned"] and point.get("changed_in"):
+                    label = "对照版本，改动说明不能直接套用到指定版本"
+                lines.append(f"{label}  {point['release']}  {_clean(point['url'].split('#')[0])}#{point['anchor']}")
+                lines.append(_clean(point["excerpt"]))
+                if point.get("change") and point["change"] not in point["excerpt"]:
+                    lines.append("改动说明  " + _clean(point["change"]))
         if assessment.get("target"):
             lines.append("指定目标  " + _clean(assessment["target"]))
         if assessment.get("query_context") and assessment["required"] in {"body_text", "target_text", "target"}:
@@ -368,6 +382,7 @@ def _direct_lines(evidence, citations, by_url):
     if evidence["direct"]:
         basis = {"verified_version": "已核实摘要页版本（未读取 PDF 全文）", "repository_name": "仓库名相符", "title_only": "标题相符"}
         basis["rfc_section"] = "已核对 RFC 原文编号和章节"
+        basis["manual_entry"] = "版本路径、标题与接口锚点相符"
         if pdf := evidence.get("pdf"):
             basis["verified_version"] = "已核实摘要页版本"
             if pdf["ok"]:
@@ -650,9 +665,9 @@ def render_brief(result: dict[str, Any]) -> str:
     if passages:
         lines += _passage_lines(passages, by_url,
                                 supplemental=evidence.get("assessment", {}).get("required") in
-                                {"body_text", "signature", "target_text"})
+                                {"body_text", "signature", "target_text", "manual_entry"})
     elif (not evidence["direct"] and not catalogue.get("records") and "paper_lookup" not in result
-          and evidence.get("assessment", {}).get("status") not in {"text_located", "document_terms_located"}):
+          and evidence.get("assessment", {}).get("status") not in {"text_located", "document_terms_located", "entry_located"}):
         lines.append("没有定位到与查询词匹配的原文段落。")
     lines += _conditions(evidence, by_url)
     lines += _leads(evidence, passages, by_url)

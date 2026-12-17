@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from wsc.search import directory
+from wsc.search.editions import ManualEntry
 from wsc.search.aliases import locate_title, shared_excerpt, signature_excerpt
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
@@ -57,6 +58,7 @@ class ResearchRequest:
     strict_host: bool = False
     required_text: tuple[str, ...] = ()
     symbol: str = ""
+    manual: ManualEntry | None = None
 
     @property
     def legacy(self):
@@ -115,6 +117,19 @@ class ResearchPlan:
             yield list(dict.fromkeys(fresh))[:cap]
         elif step.action in {"supplied", "paired_indexes"}:
             yield task.plan(fresh, cap)
+        elif req.manual:
+            for attempted in range(cap):
+                candidates = task.remaining()
+                if not candidates:
+                    break
+                chosen = max(candidates, key=req.manual.priority)
+                yield task.plan([chosen], 1, manual_hint=chosen)
+                if entry := next((p for p in task.manual_entries if p["pinned"]), None):
+                    if attempted + 1 < cap and not entry.get("change"):
+                        other = next((u for u in task.remaining() if req.manual.companion(entry["url"], u)), None)
+                        if other:
+                            yield task.plan([other], 1, manual_hint=other)
+                    break
         elif not req.terms:
             yield from task.batches(fresh, cap)
         else:
@@ -170,7 +185,10 @@ class ResearchPlan:
                       input_url=source)
         if req.target and not req.required_text:
             check("target", task.matches, candidate=req.platform != "github" or "/" not in req.target)
-        if self.standard_url:
+        if req.manual:
+            entries = task.manual_entries
+            check("manual_entry", [p["url"] for p in entries if p["pinned"]], points=entries)
+        elif self.standard_url:
             check("section", [p["url"] for p in task.passages if not p.get("partial")])
         elif self.version or req.find:
             check("version", task.matches)
@@ -253,7 +271,11 @@ class ResearchPlan:
         text_support = self._text_support(checks)
         status = task.progress()
         observed = {c["kind"] for c in checks if c["state"] == "observed"}
-        if self.request.find:
+        if self.request.manual:
+            status = "entry_located" if "manual_entry" in observed else "unresolved"
+            if status == "unresolved":
+                gaps.append("manual_entry_missing")
+        elif self.request.find:
             status = "passage_located" if "pdf_passage" in observed else "unresolved"
         elif self.standard_url or self.version or (task.target and not self.request.terms):
             if not evidence["direct"]:
@@ -282,7 +304,7 @@ class ResearchPlan:
         elif status == "unresolved" and task.originals:
             gaps.append("no_matching_passage")
         req = self.request
-        required = ("pdf_passage" if req.find else "section" if self.standard_url else
+        required = ("manual_entry" if req.manual else "pdf_passage" if req.find else "section" if self.standard_url else
                     "version" if self.version else "signature" if req.symbol else
                     "target_text" if req.target and req.terms else "target" if req.target else
                     "document_terms" if req.document else
@@ -290,7 +312,7 @@ class ResearchPlan:
                     "supplied_sources" if req.sources else "relevant_passages")
         # Reference only the check that establishes this particular status.
         # An accessible source or a matching name is not proof of the requested passage.
-        basis = {"passages": "passage", "version_located": "version", "section_located": "section",
+        basis = {"entry_located": "manual_entry", "passages": "passage", "version_located": "version", "section_located": "section",
                  "passage_located": "pdf_passage", "address_located": "target"}.get(status)
         support = dict.fromkeys(u for c in checks if c["kind"] == basis and c["state"] == "observed"
                                 for u in c["urls"])
@@ -306,7 +328,7 @@ class ResearchPlan:
                 "platform": req.platform, "target": req.target or req.symbol,
                 "reads": len(task.readings), "failed_reads": len(task.failures),
                 "sites": list(self.request.sites), "source_count": len(self.request.sources),
-                "version": self.version, "round_limit": self.request.rounds,
+                "version": req.manual.series if req.manual else self.version, "round_limit": self.request.rounds,
                 "first_read_limit": self.request.budget, "timeout_per_round": self.request.timeout}
 
     def decide(self) -> Decision:
@@ -337,6 +359,8 @@ class ResearchPlan:
             return halt("identifier_checked")
         if platform == "supplied":
             return halt("closed_pool")
+        if self.request.manual and any(c["kind"] == "manual_entry" and c["urls"] for c in task.checks):
+            return halt("manual_entry_located")
         if target and not self.request.terms and task.matches and not logs[-1].get("pending_checks"):
             return halt("target_matched")
         if self.request.terms and logs[-1].get("supported_by"):
