@@ -118,3 +118,10 @@ def test_one_match_does_not_hide_unknowns(catalogue_data, monkeypatch):
 def test_ambiguous_bounds_do_not_fall_back_to_web(text, monkeypatch):
     monkeypatch.setattr(dr, "_execute", lambda *args: pytest.fail("unexpected request"))
     assert dr.deep_research(text)["error"] in {"invalid_site_scope", "invalid_read_limit"}
+
+
+@pytest.mark.parametrize("text", ["查资料，正文必须包含条件", "查资料，正文必须包含“a”或“b”",
+                                  "查资料，正文必须包含“ ”", "查资料，正文必须包含“x”，排除其它"])
+def test_ambiguous_body_condition_is_not_silently_dropped(text, monkeypatch):
+    monkeypatch.setattr(dr, "_execute", lambda *args: pytest.fail("unexpected request"))
+    assert dr.deep_research(text)["error"] == "invalid_body_requirement"

@@ -381,3 +381,54 @@ def test_limited_host_uses_existing_idna_and_rejects_redirect(monkeypatch):
     monkeypatch.setattr(dr, "fetch", redirected)
     d = dr.deep_research("只在例子.中国搜索 quartz calibration，最多读 1 页")
     assert not d["citations"] and d["failed_fetches"][0]["error"] == "unverified_final_url"
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_required_text_needs_one_original_and_guides_next_round(monkeypatch, full):
+    q = "只在 sample.example 查 calibration，正文必须包含“Alpha”和“Beta”，最多读 3 页"
+    fetched, queries = [], []
+
+    def search(query, **kwargs):
+        queries.append(query)
+        return dict(ok=True, results=[dict(url=u, title="Alpha Beta", snippet="Alpha Beta") for u in URLS[:3]])
+
+    def read(url, **kwargs):
+        fetched.append(url)
+        body = ["Alpha calibration [link](https://sample.example/Beta)",
+                "Beta calibration expression with alpha only.",
+                "Calibration: Alpha then Beta." if full else "Calibration still missing."][URLS.index(url)]
+        return Page(url=url, status=200, markdown=body, meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research(q, rounds=3, max_fetch=1)
+    assert queries == ["site:sample.example calibration"] and fetched == URLS[:3]
+    assert result["rounds"][0]["pending_checks"] == ["Beta"]
+    assert result["rounds"][1]["pending_checks"]
+    evidence = result["evidence"]
+    assessment = evidence["assessment"]
+    assert assessment["required"] == "body_text"
+    assert assessment["supported_by"] == ([URLS[2]] if full else [])
+    assert assessment["status"] == ("text_located" if full else "candidate")
+    assert evidence["halt"] == ("text_located" if full else "total_read_limit")
+    assert ("document_terms_missing" in evidence["gaps"]) != full
+
+
+def test_exact_text_can_stop_or_trigger_scoped_search(monkeypatch):
+    q = "只在 sample.example 搜 calibration，正文必须包含“phase shift”"
+    queries = []
+
+    def search(query, **kwargs):
+        queries.append(query)
+        return dict(ok=True, results=[dict(url=URLS[len(queries)-1])])
+
+    def read(url, **kwargs):
+        return Page(url=url, status=200, meta={"final_url": url},
+                    markdown="Calibration phase shift" if url == URLS[1] else "Calibration reference only.")
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    data = dr.deep_research(q, rounds=3, max_fetch=1)
+    assert queries == ["site:sample.example calibration", 'site:sample.example calibration "phase shift"']
+    assert data["evidence"]["assessment"]["supported_by"] == [URLS[1]]
+    assert data["evidence"]["halt"] == "text_located"

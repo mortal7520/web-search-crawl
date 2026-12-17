@@ -55,6 +55,7 @@ class ResearchRequest:
     search_query: str = ""
     read_ceiling: int | None = None
     strict_host: bool = False
+    required_text: tuple[str, ...] = ()
 
     @property
     def legacy(self):
@@ -119,7 +120,16 @@ class ResearchPlan:
             if req.find:
                 check("pdf_passage", [p["url"] for p in task.originals.values() if p["url"] not in task.matches
                                       and task.discovery.get(p["url"], {}).get("sources") == ["arxiv_pdf"]])
-        elif req.document:
+        elif req.terms:
+            self._text_checks(check)
+        elif not req.target:
+            check("passage", [p["url"] for p in task.passages])
+        return checks
+
+    def _text_checks(self, check):
+        req, task = self.request, self.task
+        pages = task.originals.values()
+        if req.document:
             # Require the landed address AND a title label. A mention, a provider
             # snippet, or a link to another document does not establish identity.
             label = req.document
@@ -140,19 +150,19 @@ class ResearchPlan:
                     pages.append(page)
             check("document_label", [p["url"] for p in pages] or [c["url"] for c in conflicts],
                   label=label, candidate=not pages, conflicts=conflicts)
-            # Never join half an answer from one landing to half from another.
-            best = []
-            for page in pages:
-                found = [(term, locate_title(page["markdown"], term)) for term in req.terms]
-                points = [dict(term=term, url=page["url"], **point) for term, point in found if point]
-                if len(points) > len(best):
-                    best = points
-            for term in req.terms:
-                points = [point for point in best if point["term"] == term]
-                check("literal", [p["url"] for p in points], term=term, points=points)
-        elif not req.target:
-            check("passage", [p["url"] for p in task.passages])
-        return checks
+        # Never join half an answer from one landing to half from another.
+        best = []
+        for page in pages:
+            found = [(term, locate_title(page["markdown"], term, exact=term in req.required_text))
+                     for term in req.terms]
+            points = [dict(term=term, url=page["url"], **point) for term, point in found if point]
+            if len(points) > len(best):
+                best = points
+                if len(best) == len(req.terms):
+                    break
+        for term in req.terms:
+            points = [point for point in best if point["term"] == term]
+            check("literal", [p["url"] for p in points], term=term, points=points)
 
     def assess(self, evidence: dict) -> dict:
         """What did the run establish? Neither transport success nor a halt proves a match."""
@@ -180,16 +190,16 @@ class ResearchPlan:
                 status = "address_located"
             else:
                 status = "candidate"
-        elif self.request.document:
-            if "document_label" not in observed:
+        elif self.request.terms:
+            if self.request.document and "document_label" not in observed:
                 disputed = any(c["kind"] == "document_label" and c["state"] == "candidate" for c in checks)
                 gaps.append("document_identity_uncertain" if disputed else "document_label_missing")
                 status = "candidate" if disputed else "unresolved"
-            elif any(c["kind"] == "literal" and c["state"] == "missing" for c in checks):
+            elif {c["term"] for c in checks if c["kind"] == "literal" and c["state"] == "observed"} != set(self.request.terms):
+                status = "candidate" if task.originals else "unresolved"
                 gaps.append("document_terms_missing")
-                status = "candidate"
             else:
-                status = "document_terms_located"
+                status = "document_terms_located" if self.request.document else "text_located"
         elif evidence.get("catalogue", {}).get("records"):
             status = "candidate"
         elif status == "unresolved" and task.originals:
@@ -198,12 +208,13 @@ class ResearchPlan:
         required = ("pdf_passage" if req.find else "section" if self.standard_url else
                     "version" if self.version else "target" if req.target else
                     "document_terms" if req.document else
+                    "body_text" if req.required_text else
                     "supplied_sources" if req.sources else "relevant_passages")
         # Reference only the check that establishes this particular status.
         # An accessible source or a matching name is not proof of the requested passage.
         basis = {"passages": "passage", "version_located": "version", "section_located": "section",
                  "passage_located": "pdf_passage", "address_located": "target",
-                 "document_terms_located": "literal"}.get(status)
+                 "document_terms_located": "literal", "text_located": "literal"}.get(status)
         support = dict.fromkeys(u for c in checks if c["kind"] == basis and c["state"] == "observed"
                                 for u in c["urls"])
         return {"status": status, "checks": checks, "required": required, "supported_by": list(support),
@@ -244,8 +255,8 @@ class ResearchPlan:
             return halt("closed_pool")
         if target and task.matches and not logs[-1].get("pending_checks"):
             return halt("target_matched")
-        if self.request.document and not logs[-1]["pending_checks"]:
-            return halt("document_terms_located")
+        if self.request.terms and not logs[-1]["pending_checks"]:
+            return halt("document_terms_located" if self.request.document else "text_located")
         ceiling = self.request.read_ceiling
         remaining = None if ceiling is None else ceiling - len(task.readings)
         if remaining is not None and remaining <= 0:
@@ -287,6 +298,11 @@ class ResearchPlan:
                 reduced = " ".join(f'"{word}"' if word == self.request.document else word
                                    for word in reduced.split())
             return search("document", reduced)
+        if self.request.required_text:
+            # Use the user's own words only. A web page cannot add a new condition.
+            if task.remaining():
+                return Decision("remaining", q, cap, self.request.sites)
+            return search("original", q + " " + " ".join(f'"{t}"' for t in self.request.required_text))
         if target:
             query = logs[-1]["query"]
             if count == 1 and re.fullmatch(r"[\w][\w. ]*", q):

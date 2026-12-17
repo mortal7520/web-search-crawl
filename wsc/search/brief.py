@@ -229,6 +229,7 @@ _HALTS = {
     "identifier_checked": "已按指定编号核查，不改查其他版本。",
     "closed_pool": "仅核对指定来源，未向外搜索。",
     "target_matched": "已定位指定地址。",
+    "text_located": "已在同一页定位要求的文字。",
     "document_terms_located": "所列文字均在同一份文档中找到。",
     "total_read_limit": "已用完这次任务的总读取额度。",
     "no_read_budget": "没有可用的正文读取额度。",
@@ -245,6 +246,7 @@ def _outcome(result, by_url):
     if assessment := evidence.get("assessment"):
         labels = {"unresolved": "尚未核到所求内容。", "candidate": "找到候选，仍需核实是否为所求对象。",
                   "passages": "找到可回查的原文片段，尚未确认全部条件。",
+                  "text_located": "同一页提取文本中出现了全部指定文字，含义仍需核对。",
                   "document_terms_located": "同一页的地址和标题符合文档标识，已在该页定位所列文字。",
                   "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
                   "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
@@ -300,7 +302,8 @@ def _document_lines(evidence, by_url):
                     lines.append(f"[{by_url[point['url']]}] {_clean(check['term'])}  字符 "
                                  f"{point['start']}–{point['end']}  {_clean(point['excerpt'])}")
                 if not check["points"]:
-                    lines.append(f"指定文档内尚未核到  {_clean(check['term'])}")
+                    label = "同一页尚未核到" if assessment.get("required") == "body_text" else "指定文档内尚未核到"
+                    lines.append(f"{label}  {_clean(check['term'])}")
     return lines
 
 
@@ -582,7 +585,9 @@ def render_brief(result: dict[str, Any]) -> str:
     if "evidence" not in result:
         if "paper_lookup" in result:
             return _HALTS["unresolved_title"] + " " + _clean(result["error"])
-        errors = {"invalid_site_scope": "未能确定唯一的限定域名，未开始检索。",
+        errors = {"invalid_body_requirement": "无法辨认要求的正文片段，请用引号逐段标明。",
+                  "conflicting_body_requirement": "无法同时验证指定对象与正文限制，未执行。",
+                  "invalid_site_scope": "未能确定唯一的限定域名，未开始检索。",
                   "invalid_read_limit": "未能确认任务和总页数，未开始检索。",
                   "invalid_source": "指定来源不符合范围或地址要求，未开始读取。"}
         return errors.get(result.get("error"), _clean(result.get("error") or "需要使用研究接口 v2"))
@@ -605,7 +610,8 @@ def render_brief(result: dict[str, Any]) -> str:
             lines.append(f"另有 {len(evidence['weak_matches'])} 条候选与提问重合不足两个词，保留地址，未读取。")
     if passages:
         lines += _passage_lines(passages, by_url)
-    elif not evidence["direct"] and not catalogue.get("records") and "paper_lookup" not in result:
+    elif (not evidence["direct"] and not catalogue.get("records") and "paper_lookup" not in result
+          and evidence.get("assessment", {}).get("status") not in {"text_located", "document_terms_located"}):
         lines.append("没有定位到与查询词匹配的原文段落。")
     lines += _conditions(evidence, by_url)
     lines += _leads(evidence, passages, by_url)

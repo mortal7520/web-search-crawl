@@ -132,3 +132,17 @@ def test_general_qualification_is_not_a_blank_option(pool):
     addition = second["tracking"]["changes"][1]
     assert addition["new_general_condition"] and addition["new_conditions"] == []
     assert "本次补到了上次未定位的适用条件" in render_brief(second)
+
+
+def test_user_body_evidence_survives_truncation_and_offline_recall(pool):
+    pages, calls = pool
+    pages[ONE] = "Calibration reference. " * 400 + "A special phase shift measured."
+    q = "Calibration，正文必须包含“phase shift”"
+    data = dr.deep_research(q, sources=[ONE], track="new")
+    assert "phase shift" not in data["fetched"][0]["markdown"]
+    assert data["evidence"]["assessment"]["status"] == "text_located"
+    point = next(c for c in data["evidence"]["assessment"]["checks"] if c["kind"] == "literal")["points"][0]
+    assert pages[ONE][point["start"]:point["end"]] == point["excerpt"]
+    recalled = dr.deep_research(q, sources=[ONE], recall=data["tracking"]["ref"])
+    assert "A special phase shift measured." in render_brief(recalled)
+    assert len(calls) == 1

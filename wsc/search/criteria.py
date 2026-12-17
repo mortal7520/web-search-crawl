@@ -8,7 +8,7 @@ _NUMBER = r"[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}"
 _EDITION = r"[1-9][0-9]*"
 
 
-def request_limits(text: str) -> tuple[str, str, int | None]:
+def request_limits(text: str) -> tuple[str, str, int | None, tuple[str, ...]]:
     """Separate explicit controls from the user's topic. Never guess a domain or a budget."""
     host, ceiling = "", None
     budget = re.search(r"[,，;；]\s*(?:总共|一共)?最多(?:读取|读)\s*([0-9]{1,6})\s*页[。.]?$", text)
@@ -26,7 +26,17 @@ def request_limits(text: str) -> tuple[str, str, int | None]:
         raise ValueError("invalid_site_scope")
     if not text or re.search(r"[,，;；]\s*(?:总共|一共)?最多(?:读取|读)\s*[^,，;；]*页[。.]?$", text):
         raise ValueError("invalid_read_limit")
-    return text, host, ceiling
+    topic, *clauses = re.split(r"[,，;；]\s*正文必须包含\s*", text)
+    terms = ()
+    if clauses:
+        quoted = r'“[^\r\n“”"]{1,128}”|"[^\r\n“”"]{1,128}"'
+        if (not topic.strip() or len(clauses) != 1
+                or not re.fullmatch(rf'(?:{quoted})(?:\s*[和与、]\s*(?:{quoted})){{0,7}}[。.]?', clauses[0])):
+            raise ValueError("invalid_body_requirement")
+        terms = tuple(dict.fromkeys(t[1:-1] for t in re.findall(quoted, clauses[0])))
+        if any(not term.strip() for term in terms):
+            raise ValueError("invalid_body_requirement")
+    return topic.strip(), host, ceiling, terms
 
 
 def version_request(text: str) -> str:

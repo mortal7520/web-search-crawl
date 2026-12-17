@@ -500,10 +500,10 @@ def deep_research(
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
     default_budget = len(sources) if isinstance(sources, list) else 4
     fetch_budget = max(0, int(max_fetch)) if max_fetch is not None else default_budget
-    host, ceiling = "", None
+    host, ceiling, required_text = "", None, ()
     if int(schema_version) == 2:
         try:
-            q, host, ceiling = request_limits(q)
+            q, host, ceiling, required_text = request_limits(q)
         except ValueError as exc:
             return {"ok": False, "error": str(exc), "schema_version": schema_version}
         if host:
@@ -517,6 +517,8 @@ def deep_research(
         match = re.fullmatch(r'([^“"]{1,240}?)\s*中?\s*(?:“([^”]+)”|"([^"]+)")\s*在哪一?页[?？]?', q)
         if match and (arxiv_version(match[1].strip()) or paper_title(match[1].strip())):
             q, find = match[1].strip(), match[2] or match[3]
+    if required_text and (find is not None or target or arxiv_version(q)):
+        return {"ok": False, "error": "conflicting_body_requirement", "schema_version": schema_version}
     title = None
     if find is not None or column != "full":
         title = paper_title(q)
@@ -575,12 +577,15 @@ def deep_research(
             terms = tuple(dict.fromkeys(w for w in q.split() if w.isalpha()))
             if not (0 < len(terms) <= 12 and all(len(w) <= 64 for w in terms)):
                 document, terms = "", ()
+    if required_text:
+        terms = tuple(dict.fromkeys((*terms, *required_text)))
+        title_query = ""
     req = ResearchRequest(question=query.strip(), platform=platform, target=target, sites=tuple(sites),
                           limit=limit, rounds=n_rounds, budget=fetch_budget, timeout=timeout,
                           version=version, sources=tuple(sources or ()), schema_version=int(schema_version),
                           track=track, recall=recall, find=find, column=column, paper_title=title,
                           title_query=title_query, document=document, terms=terms,
-                          search_query=search_query, read_ceiling=ceiling, strict_host=bool(host))
+                          search_query=search_query, read_ceiling=ceiling, strict_host=bool(host), required_text=required_text)
     return _execute(req, paper_reader)
 
 
@@ -663,7 +668,7 @@ def _prepare(req: ResearchRequest) -> _Run:
         q = version or req.paper_title[0]
     catalogue = {}
     work = locator = ""
-    eligible = (not req.find and platform == "web" and not target and not version and not sites and not req.legacy
+    eligible = (not req.find and not req.required_text and platform == "web" and not target and not version and not sites and not req.legacy
                 and limit > 0 and fetch_budget and is_module_enabled("search_oss"))
     allow_standard = eligible and schema_version == 2
     standard = standards.requested_section(q) if allow_standard else None
@@ -882,7 +887,7 @@ def _deliver(run: _Run, halt: str, binding, previous) -> dict:
             evidence["gaps"].append("pdf_partial")
     if evidence:
         evidence["assessment"] = plan.assess(evidence)
-        if req.find or req.document:
+        if req.find or req.terms:
             task.rounds[-1]["progress"] = evidence["assessment"]["status"]
     tracking = {}
     if track:

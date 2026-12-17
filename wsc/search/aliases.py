@@ -95,19 +95,19 @@ def _destinations(text: str):
         yield link.start(), pos
 
 
-def locate_title(text: str, title: str) -> dict[str, str | int] | None:
+def locate_title(text: str, title: str, *, exact: bool = False) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
     links = _destinations(text)
     link = next(links, None)
-    for match in re.finditer(re.escape(title), text, re.I):
+    for match in re.finditer(re.escape(title), text, 0 if exact else re.I):
         pos, end = match.span()
         while link and link[1] <= pos:
             link = next(links, None)
         if link and link[0] < end:
             continue
-        if pos and (text[pos - 1] in "/=" or (title[0].isascii() and text[pos - 1].isalnum())):
+        if not exact and pos and (text[pos - 1] in "/=" or (title[0].isascii() and text[pos - 1].isalnum())):
             continue
-        if end < len(text) and title[-1].isascii() and text[end].isalnum():
+        if not exact and end < len(text) and title[-1].isascii() and text[end].isalnum():
             continue
         start = max(pos - 90, text.rfind("\n", 0, pos) + 1)
         stop = text.find("\n", end)
