@@ -19,10 +19,10 @@ def _digest(text: str) -> str:
 
 
 def _read(ref: str) -> dict:
-    if not re.fullmatch("[a-f0-9]{64}", ref):
+    if not isinstance(ref, str) or not re.fullmatch("[a-f0-9]{64}", ref):
         raise ValueError("invalid_receipt")
     raw = read_markdown_blob(ref[:16], archive_dir=_ROOT)
-    if _digest(raw) != ref or not raw:
+    if not raw or _digest(raw) != ref:
         raise ValueError("unavailable_receipt")
     return json.loads(raw)
 
@@ -86,10 +86,10 @@ def _changes(previous, pages, originals):
             current = scrub_credentials(bodies[key])
             missing = [i for i, p in enumerate(before["points"]) if p["excerpt"] not in current]
             state = "passage_missing" if missing else "text_changed"
-        added = [p["subject"] for p in (after or {}).get("points", []) if previous
-                 and p["role"] == "qualification" and p["subject"] not in known]
+        added = {p["subject"] for p in (after or {}).get("points", []) if previous
+                 and p["role"] == "qualification" and p["subject"] not in known}
         yield {"state": state, "before": before, "after": after, "missing": missing,
-               "new_conditions": added}
+               "new_conditions": sorted(added - {""}), "new_general_condition": "" in added}
 
 
 def record(binding, previous, originals, evidence):

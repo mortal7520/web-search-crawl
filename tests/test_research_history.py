@@ -120,3 +120,15 @@ def test_untracked_query_and_credential_are_not_copied_to_receipt(pool):
     file, = history._ROOT.rglob("*.md")
     assert "FAKE_EXAMPLE" not in file.read_text(encoding="utf8")
     assert '"query"' not in file.read_text(encoding="utf8")
+
+
+def test_general_qualification_is_not_a_blank_option(pool):
+    pages, _ = pool
+    pages[ONE] = "LUMA supports parallel exports."
+    pages[TWO] = "LUMA does not support parallel exports on shared drives."
+    query = "LUMA parallel exports"
+    first = dr.deep_research(query, sources=[ONE], track="new")
+    second = dr.deep_research(query, sources=[ONE, TWO], track=first["tracking"]["ref"])
+    addition = second["tracking"]["changes"][1]
+    assert addition["new_general_condition"] and addition["new_conditions"] == []
+    assert "本次补到了上次未定位的适用条件" in render_brief(second)

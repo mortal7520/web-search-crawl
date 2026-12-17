@@ -169,6 +169,8 @@ def _history_lines(record: dict) -> list[str]:
         lines.append(f"{labels[state]}  {_clean((item['after'] or item['before'])['url'])}")
         if state in {"baseline", "same"}:
             continue
+        if item.get("new_general_condition"):
+            lines.append("  本次补到了上次未定位的适用条件，请核对原句。")
         for name in item.get("new_conditions", ()):
             lines.append(f"  上次没有定位到{_clean(name)}的限制，本次有了可复核的原句。")
         for key, when in (("before", "上次"), ("after", "已存" if state == "saved" else "本次")):
@@ -176,7 +178,7 @@ def _history_lines(record: dict) -> list[str]:
                 missing = key == "before" and i in item["missing"]
                 if key == "before" and state == "passage_missing" and not missing:
                     continue
-                label = f"{when} {_clean(p['subject'])} {roles[p['role']]}"
+                label = " ".join(filter(None, (when, _clean(p["subject"]), roles[p["role"]])))
                 lines.append(f"  {label}  字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
     if record.get("recalled") and record["gaps"]:
         lines.append("当时未核项  " + "、".join(record["gaps"]))
