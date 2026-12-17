@@ -165,7 +165,10 @@ def test_evidence_boundary_survives_new_sources_failure_and_recall(pool):
     assert "本次未能再次核实上次的依据" in render_brief(missing)
     count = len(calls)
     saved = dr.deep_research(q, sources=[ONE, TWO], recall=second["ref"])
-    assert "当时支持判断的来源  " + TWO in render_brief(saved)
+    brief = render_brief(saved)
+    assert "当时支持判断的来源  " + TWO in brief
+    assert brief.count("calibration using quartz with drift correction") == 1
+    assert "quartz、drift" in brief and "calibration using quartz\n" not in brief
     assert len(calls) == count
 
 

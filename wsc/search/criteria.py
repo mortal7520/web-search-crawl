@@ -8,6 +8,18 @@ _NUMBER = r"[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}"
 _EDITION = r"[1-9][0-9]*"
 
 
+def literal_spans(assessment, *, include_candidates=False):
+    """Group conditions by the exact source span that supports them."""
+    spans = {}
+    for check in assessment.get("checks", ()):
+        if check["kind"] != "literal" or (not include_candidates and check["state"] != "observed"):
+            continue
+        for point in check["points"]:
+            key = point["url"], point["start"], point["end"]
+            spans.setdefault(key, (point, []))[1].append(check["term"])
+    return spans.values()
+
+
 def request_limits(text: str) -> tuple[str, str, int | None, tuple[str, ...]]:
     """Separate explicit controls from the user's topic. Never guess a domain or a budget."""
     host, ceiling = "", None

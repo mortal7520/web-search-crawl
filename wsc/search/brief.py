@@ -7,6 +7,7 @@ from contextlib import closing
 from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.criteria import literal_spans
 from wsc.search.sections import locate, terms as _terms
 
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
@@ -318,7 +319,6 @@ def _outcome(result, by_url):
 def _document_lines(evidence, by_url):
     lines = []
     if assessment := evidence.get("assessment"):
-        spans = {}
         if any(c["kind"] == "literal" and c["state"] == "candidate" for c in assessment.get("checks", ())):
             lines.append("仅文字相符，未核到指定对象")
         for check in assessment.get("checks", ()):
@@ -333,15 +333,12 @@ def _document_lines(evidence, by_url):
                                      f"（字符 {h['start']}–{h['end']}），单独保留为线索。")
                     else:
                         lines.append(f"[{ref}] 页面声明另有版本，未据此认定为当前原件。")
-            elif check["kind"] == "literal":
-                for point in check["points"]:
-                    key = by_url[point["url"]], point["start"], point["end"], point["excerpt"]
-                    spans.setdefault(key, []).append(check["term"])
-                if not check["points"]:
-                    label = "同一页尚未核到" if assessment.get("required") == "body_text" else "指定文档内尚未核到"
-                    lines.append(f"{label}  {_clean(check['term'])}")
-        for (ref, start, end, excerpt), terms in spans.items():
-            lines.append(f"[{ref}] {_clean('、'.join(terms))}  字符 {start}–{end}  {_clean(excerpt)}")
+            elif check["kind"] == "literal" and not check["points"]:
+                label = "同一页尚未核到" if assessment.get("required") == "body_text" else "指定文档内尚未核到"
+                lines.append(f"{label}  {_clean(check['term'])}")
+        for point, terms in literal_spans(assessment, include_candidates=True):
+            lines.append(f"[{by_url[point['url']]}] {_clean('、'.join(terms))}  字符 "
+                         f"{point['start']}–{point['end']}  {_clean(point['excerpt'])}")
     return lines
 
 

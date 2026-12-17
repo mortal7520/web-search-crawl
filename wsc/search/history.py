@@ -10,6 +10,7 @@ from wsc.kernel.archive import read_markdown_blob, store_markdown_blob
 from wsc.kernel.config import ARCHIVE_DIR
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.kernel.registry import is_module_enabled
+from wsc.search.criteria import literal_spans
 
 _ROOT = ARCHIVE_DIR / "research"
 
@@ -43,6 +44,13 @@ def prepare(query, platform, target, sources, track, recall):
 
 
 def _points(evidence):
+    assessment = evidence.get("assessment", {})
+    if assessment.get("required") in {"signature", "target_text", "body_text", "document_terms"}:
+        # A topic match outside the checked object cannot stand in for its evidence.
+        # Keep each verified span once, even when it proves several conditions.
+        for point, terms in literal_spans(assessment):
+            yield point["url"], "passage", "、".join(terms), point
+        return
     seen = set()
     if note := evidence.get("decision_note"):
         for key, role in (("context", "additional"), ("qualification", "qualification")):
@@ -64,10 +72,6 @@ def _points(evidence):
             yield p["url"], "additional", item["label"], p
     for p in evidence.get("other_scenarios", ()):
         yield p["url"], "additional", p["subject"], p
-    for check in evidence.get("assessment", {}).get("checks", ()):
-        if check["kind"] == "literal" and check["state"] == "observed":
-            for point in check["points"]:
-                yield point["url"], "passage", check["term"], point
     for p in evidence["passages"]:
         yield p["url"], "passage", "", p
         if p.get("additional"):
