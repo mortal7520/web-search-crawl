@@ -201,6 +201,12 @@ def render_brief(result: dict[str, Any]) -> str:
     failed = result["failed_fetches"]
     lines = [_clean(result["query"]), "",
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    if assessment := evidence.get("assessment"):
+        labels = {"unresolved": "尚未核到所求内容。", "candidate": "找到候选，仍需核实是否为所求对象。",
+                  "passages": "找到可回查的原文片段，尚未确认全部条件。",
+                  "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
+                  "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
+        lines.append(labels[assessment["status"]])
     if tracking:
         lines += ["", *_history_lines(tracking)]
     if note := evidence.get("decision_note"):
@@ -411,6 +417,9 @@ def render_brief(result: dict[str, Any]) -> str:
                 lines.append(f"    [{by_url[h['from']]}] 字符 {h['start']} 的章节「{_clean(h['title'])}」"
                              "与此目录条目同题，未据此判定结论一致。")
     gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
+            "no_matching_passage": "已读网页未能定位匹配片段。",
+            "read_failures": "部分或全部来源读取失败，不能据此排除相关内容。",
+            "source_pool_partial": "未读完指定来源，结论只覆盖本次已读部分。",
             "section_identity_mismatch": "章节对象或版本未能匹配，未用它代替目标。",
             "qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
             "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",

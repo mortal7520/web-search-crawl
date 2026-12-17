@@ -8,7 +8,7 @@ from typing import Any
 
 from wsc.search import directory
 from wsc.search.fusion import candidate_key
-from wsc.search.observation import Observation
+from wsc.search.observation import Observation, _usable
 from wsc.search.providers import is_cjk_query, repository_matches
 from wsc.search.qualifications import limitation_query
 
@@ -44,10 +44,40 @@ class ResearchPlan:
     legacy: bool = False
     allow_directory: bool = True
 
-    def decide(self, logs: list[dict], hits: list[dict], fetched: list[dict]) -> Decision:
+    def assess(self, evidence: dict) -> dict:
+        """What did the run establish? Neither transport success nor a halt proves a match."""
+        task = self.task
+        gaps = evidence["gaps"]
+        if task.failures:
+            gaps.append("read_failures")
+        if self.sources and task.remaining():
+            gaps.append("source_pool_partial")
+        status = task.progress()
+        if self.standard_url or self.version or task.target:
+            if not evidence["direct"]:
+                status = "unresolved"
+            elif self.standard_url and "section_partial" not in gaps:
+                status = "section_located"
+            elif self.version:
+                status = "version_located"
+            elif task.target and "identity_unverified" not in gaps:
+                status = "address_located"
+            else:
+                status = "candidate"
+        elif evidence.get("catalogue", {}).get("records"):
+            status = "candidate"
+        elif status == "unresolved" and task.originals:
+            gaps.append("no_matching_passage")
+        return {"status": status, "platform": task.platform, "target": task.target,
+                "sites": list(self.sites), "source_count": len(self.sources),
+                "version": self.version, "round_limit": self.rounds,
+                "first_read_limit": self.budget, "timeout_per_round": self.timeout}
+
+    def decide(self) -> Decision:
         """Read the previous outcome, then issue exactly one action or a terminal reason."""
         task = self.task
         q, target, platform = task.question, task.target, task.platform
+        logs, hits = task.rounds, task.last_hits
         count = len(logs)
 
         def halt(reason):
@@ -126,13 +156,13 @@ class ResearchPlan:
                 return search("conditions", probe)
         if task.subjects:
             return search("original", q)
+        # One weak landing may still be a useful title lead. After several
+        # different landings yield no passages, exhaust the original pool first.
+        if task.progress() == "unresolved" and len(task.originals) > 1 and task.remaining():
+            return Decision("remaining", q, cap, self.sites)
+        attempts = logs[-1]["fetched"]
+        fetched = task.readings[-attempts:] if attempts else []
         return search("title_context", _derive_followup_query(q, fetched))
-
-
-def _usable(page: dict[str, Any]) -> bool:
-    return (not page.get("error") and 200 <= int(page.get("status") or 0) < 300
-            and bool((page.get("markdown") or "").strip())
-            and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
 
 
 def _document_query(query: str) -> str:

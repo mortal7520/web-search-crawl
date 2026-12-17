@@ -17,17 +17,18 @@ URLS = [f"https://sample.example/{i}" for i in range(7)]
 def test_plan_replay_has_no_side_effects():
     o = Observation("sample")
     plan = ResearchPlan(o, (), limit=7, rounds=3, budget=4, timeout=5)
-    initial = plan.decide([], [], [])
+    initial = plan.decide()
     assert initial.action == "discover" and initial.read_limit == 4
     logs = [dict(action="discover", query="sample", ok=True, fetched=4)]
     hits = [dict(url=URLS[4])]
     o.offer(hits[0], "sample", 5, 1)
-    choice = plan.decide(logs, hits, [])
-    assert choice == plan.decide(logs, hits, [])
+    o.finish_round(logs[0], hits, [])
+    choice = plan.decide()
+    assert choice == plan.decide()
     assert choice.action == "remaining" and choice.read_limit == 2
     assert not o.seen and o.remaining() == URLS[4:5]
     o.plan(URLS[4:5], 1)
-    assert plan.decide(logs, hits, []).stop == "no_new_candidates"
+    assert plan.decide().stop == "no_new_candidates"
 
 
 @pytest.fixture
@@ -84,3 +85,44 @@ def test_unknown_decision_cannot_open_a_route(routes):
     with pytest.raises(ValueError):
         dr._discover(plan, Decision("unknown", "not sent", 1, ()), fresh=False)
     assert routes == ([], [])
+
+
+@pytest.mark.parametrize("winner", [False, True])
+def test_noisy_first_batch_does_not_steer_search(monkeypatch, routes, winner):
+    from wsc.search.brief import render_brief
+
+    queries, _ = routes
+
+    def fetch(url, **opts):
+        body = "A guide to unrelated travel and tourism."
+        if winner and url == URLS[-1]:
+            body = "Cedar valley expedition detailed measurements."
+        return Page(url=url, status=200, title="An unrelated guide", markdown=body)
+
+    monkeypatch.setattr(dr, "fetch", fetch)
+    q = "Cedar valley expedition"
+    d = dr.deep_research(q, rounds=3, limit=7)
+    assert queries == [q]
+    assert [r["progress"] for r in d["rounds"][:2]] == ["unresolved"] * 2
+    assert [r["unread"] for r in d["rounds"]] == [3, 1, 0]
+    e = d["evidence"]
+    assert e["assessment"]["status"] == ("passages" if winner else "unresolved")
+    assert ("no_matching_passage" in e["gaps"]) != winner
+    if winner:
+        assert e["passages"][0]["url"] == URLS[-1]
+    else:
+        assert "尚未核到所求内容" in render_brief(d)
+
+
+def test_read_failure_and_search_success_are_distinct(routes):
+    d = dr.deep_research("sample", rounds=1)
+    assert d["ok"] and d["rounds"][0]["failed"] == len(d["failed_fetches"]) == 4
+    assert d["rounds"][0]["cited"] == 0 and d["evidence"]["assessment"]["status"] == "unresolved"
+    assert "read_failures" in d["evidence"]["gaps"]
+
+
+def test_partial_closed_scope_never_becomes_complete(routes):
+    d = dr.deep_research("sample", sources=URLS[4:], max_fetch=1)
+    state = d["evidence"]["assessment"]
+    assert state["platform"] == "supplied" and state["source_count"] == 3
+    assert state["status"] == "passages" and "source_pool_partial" in d["evidence"]["gaps"]

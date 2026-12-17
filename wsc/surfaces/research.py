@@ -34,10 +34,16 @@ def research_result(query, *, find=None, column="full", **options):
         version = q = proof["version"]
     result = deep_research(q, **options)
     result["query"] = query
+    if not result.get("rounds"):
+        return result
+    evidence = result["evidence"]
+    assessment = evidence["assessment"]
+    assessment["status"] = "unresolved"
+    turn = result["rounds"][0]
+    turn["progress"] = "unresolved"
     if title:
-        evidence = result["evidence"]
         evidence["paper_lookup"] = proof
-        result["rounds"][0]["fetched"] += 1
+        turn["fetched"] += 1
         result["fetched"].insert(0, dict(url=proof["registry"], input_url=proof["registry"],
                                          engine="http", status=proof["status"], markdown=""))
         if result["ok"] and (not result["citations"] or not same_title(
@@ -54,18 +60,19 @@ def research_result(query, *, find=None, column="full", **options):
     from wsc.store.paper import read_paper
 
     pdf = read_paper(version, find, column)
-    evidence = result["evidence"]
     evidence["pdf"] = pdf
     if pdf.get("url") and pdf.get("error") != "paper_module_disabled":
         url = pdf["url"]
         read = dict(url=url, input_url=url, status=pdf["status"], engine="http", markdown=pdf.get("excerpt", ""))
         result["fetched"].append(read)
-        result["rounds"][-1]["fetched"] += 1
+        turn["fetched"] += 1
         if pdf["ok"]:
+            turn["cited"] += 1
             result["citations"].append(dict(index=len(result["citations"])+1, title=version, url=url,
                 input_url=url, engine="http", status=pdf["status"], discovery={"sources": ["arxiv_pdf"]},
                 chars=len(read["markdown"]), archive_ref=""))
         else:
+            turn["failed"] += 1
             read["error"] = pdf["error"]
             result["failed_fetches"].append(read.copy())
     if not pdf["ok"]:
@@ -73,6 +80,7 @@ def research_result(query, *, find=None, column="full", **options):
         evidence["gaps"].append("pdf_passage_unverified")
         evidence["stop"] = "pdf_passage_unverified"
     else:
+        assessment["status"] = turn["progress"] = "passage_located"
         evidence["stop"] = "pdf_passage_found"
     if pdf.get("truncated") or pdf.get("empty_pages"):
         evidence["gaps"].append("pdf_partial")

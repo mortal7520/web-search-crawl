@@ -22,9 +22,9 @@ from wsc.search.criteria import work_request
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
-from wsc.search.observation import Observation, arxiv_version, verify_version
+from wsc.search.observation import Observation, _usable, arxiv_version, verify_version
 from wsc.search.provenance import declarations
-from wsc.search.planning import Decision, ResearchPlan, _derive_followup_query, _document_query, _usable
+from wsc.search.planning import Decision, ResearchPlan, _derive_followup_query, _document_query
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
@@ -440,8 +440,6 @@ def deep_research(
         return {"ok": False, "error": "conflicting_version", "schema_version": schema_version}
     version = (arxiv_version(q) if not target and platform == "web" and int(schema_version) > 1
                and limit > 0 and is_module_enabled("search_oss") else "")
-    round_logs: list[dict[str, Any]] = []
-    all_pages: list[dict[str, Any]] = []
     all_search_hits: list[dict[str, Any]] = []
     last_search_err = ""
     sites = target_sites(q)
@@ -493,7 +491,6 @@ def deep_research(
     if eligible and not standard and min(limit, fetch_budget) >= 2 and (code := standards.status_hint(q)):
         index = _read_candidate(standards.REGISTRY, timeout, (), "", "web", fresh=bool(track), exact=True)
         index["input_url"] = standards.REGISTRY
-        all_pages.append(index)
         if _usable(index) and (entry := standards.resolve_status(index, code)):
             standard, registry = entry
         else:
@@ -512,13 +509,11 @@ def deep_research(
                         standard_url=standard.url if standard else "", sources=tuple(sources or ()),
                         locator=locator, work=work, registry=bool(registry),
                         legacy=int(schema_version) <= 1, allow_directory=is_module_enabled("search_oss"))
-    hits: list[dict] = []
-    fetched: list[dict] = []
     while True:
-        step = plan.decide(round_logs, hits, fetched)
+        step = plan.decide()
         if step.stop:
             break
-        ridx, cur_query, cap = len(round_logs) + 1, step.query, step.read_limit
+        ridx, cur_query, cap = len(task.rounds) + 1, step.query, step.read_limit
         scope, host = step.sites, step.host
         pair = step.action == "paired_indexes"
         reuse = step.action == "remaining"
@@ -587,7 +582,6 @@ def deep_research(
                 # timeout. The unchosen sources remain visible as unread.
                 if deadline - time.monotonic() < 1:
                     break
-        all_pages.extend(fetched)
         if sres.get("stop_reason") == "work_locator" and not task.aliases:
             s_ok = False
             last_search_err = s_err = next((p.get("error") or "unreadable_work" for p in fetched
@@ -596,7 +590,7 @@ def deep_research(
         if version and not task.originals:
             s_ok = False
             last_search_err = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
-        round_logs.append({
+        task.finish_round({
             "round": ridx,
             "action": step.action,
             "read_limit": step.read_limit + int(ridx == 1 and bool(registry)),
@@ -609,10 +603,9 @@ def deep_research(
             "reused": reuse,
             "pending_sources": sres.get("pending_sources", []),
             "stop_reason": sres.get("stop_reason", ""),
-            "fetched": len(fetched) + int(ridx == 1 and bool(registry)),
-        })
-    any_round_ok = any(r["ok"] for r in round_logs)
-    evidence = task.summary(version, fetch_budget, round_logs) if int(schema_version) > 1 else {}
+        }, hits, [index, *fetched] if ridx == 1 and registry else fetched)
+    any_round_ok = any(r["ok"] for r in task.rounds)
+    evidence = task.summary(version, fetch_budget) if int(schema_version) > 1 else {}
     if evidence:
         evidence["halt"] = step.stop
     if registry:
@@ -647,13 +640,15 @@ def deep_research(
                 evidence["gaps"].append("unverified_catalogue_records")
         elif catalogue.get("more") or len(catalogue["records"]) > 1:
             evidence["gaps"].append("ambiguous_catalogue_records")
+    if evidence:
+        evidence["assessment"] = plan.assess(evidence)
     tracking = {}
     if track:
         try:
             tracking = history.record(binding, previous, task.originals, evidence)
         except (ValueError, OSError):
             tracking = {"error": "receipt_write_failed"}
-    for page in all_pages:
+    for page in task.readings:
         body = page.get("markdown") or ""
         page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
 
@@ -663,18 +658,12 @@ def deep_research(
             "schema_version": 1,
             "query": q,
             "search": {"count": len(all_search_hits), "results": all_search_hits[:limit]},
-            "fetched": all_pages,
+            "fetched": task.readings,
         }
         if not any_round_ok:
             out_v1["error"] = last_search_err or "all search rounds failed"
         return out_v1
 
-    failed_fetches = [
-        {"url": p.get("url"), "input_url": p["input_url"], "engine": p.get("engine"),
-         "status": p.get("status"),
-         "error": p.get("error") or (p.get("meta") or {}).get("text_quality") or "empty_content"}
-        for p in all_pages if not _usable(p)
-    ]
     citations = [
         {
             "index": i,
@@ -693,11 +682,11 @@ def deep_research(
         "ok": any_round_ok or bool(catalogue.get("counts", {}).get("match", catalogue.get("records"))),
         "schema_version": 2,
         "query": q,
-        "rounds": round_logs,
+        "rounds": task.rounds,
         "evidence": evidence,
         "citations": citations,
-        "failed_fetches": failed_fetches,
-        "fetched": all_pages,
+        "failed_fetches": task.failures,
+        "fetched": task.readings,
         "search_hits": all_search_hits[: limit * 2],
     }
     if standard and not citations:

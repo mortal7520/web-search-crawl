@@ -21,6 +21,12 @@ from wsc.search.qualifications import (
 from wsc.search.sections import section_topic, topic_terms
 
 
+def _usable(page: dict[str, Any]) -> bool:
+    return (not page.get("error") and 200 <= int(page.get("status") or 0) < 300
+            and bool((page.get("markdown") or "").strip())
+            and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
+
+
 def arxiv_version(query: str) -> str:
     """Only an explicit modern version identifies one specific abstract."""
     return version_request(query)
@@ -56,6 +62,10 @@ class Observation:
                  catalogue: dict | None = None):
         self.title = requested_title(target or query)
         self.question = query
+        self.rounds: list[dict] = []
+        self.readings: list[dict] = []
+        self.failures: list[dict] = []
+        self.last_hits: list[dict] = []
         self.catalogue = catalogue or {}
         self.subjects = (comparison_subjects(query) if not target and platform in {"web", "supplied"}
                          and not catalogue else ())
@@ -94,6 +104,31 @@ class Observation:
         self.excerpts: dict[str, set[str]] = {}
         self.probes: dict[str, list[str]] = {}
         self.context: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def progress(self) -> str:
+        """Conservative evidence state shared by the next decision and delivery."""
+        if self.matches or self.catalogue.get("records"):
+            return "candidate"
+        if self.passages:
+            return "passages"
+        return "unresolved"
+
+    def finish_round(self, log: dict, hits: list[dict], pages: list[dict]) -> None:
+        """Record every attempt, including rejected reads, once and in request order."""
+        failed = 0
+        for page in pages:
+            if _usable(page):
+                continue
+            failed += 1
+            self.failures.append({
+                "url": page.get("url"), "input_url": page.get("input_url", page.get("url")),
+                "engine": page.get("engine"), "status": page.get("status"),
+                "error": page.get("error") or (page.get("meta") or {}).get("text_quality") or "empty_content",
+            })
+        self.readings.extend(pages)
+        self.last_hits = hits
+        self.rounds.append(dict(log, fetched=len(pages), failed=failed, progress=self.progress(), passages=len(self.passages),
+                                cited=len(self.originals), unread=len(self.remaining())))
 
     def _matches(self, url: str, title: str) -> bool:
         if self.target and self.platform == "github":
@@ -387,7 +422,7 @@ class Observation:
                                                    "excerpt": scrub_credentials(text[start:end])}
                     break
 
-    def summary(self, version: str, budget: int, rounds: list[dict[str, Any]]) -> dict[str, Any]:
+    def summary(self, version: str, budget: int) -> dict[str, Any]:
         unread = self.remaining()
         direct, related = [], []
         for page in self.originals.values():
@@ -410,9 +445,9 @@ class Observation:
             gaps.append("identity_unverified")
         elif self.targets and not direct:
             gaps.append("title_unconfirmed")
-        if any(r["pending_sources"] for r in rounds):
+        if any(r["pending_sources"] for r in self.rounds):
             gaps.append("pending_sources")
-        if any(not r["ok"] for r in rounds):
+        if any(not r["ok"] for r in self.rounds):
             gaps.append("search_failed")
         if not self.originals:
             gaps.append("no_readable_evidence")
