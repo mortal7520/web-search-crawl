@@ -10,6 +10,7 @@ from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.search import directory
 from wsc.search.aliases import compare_titles, identifiers
 from wsc.search.brief import _terms, passage
+from wsc.search.bridges import method_link
 from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
@@ -479,6 +480,11 @@ class Observation:
         if len(self.originals) > 1:
             terms = list(dict.fromkeys(_terms(self.question[:512])))[:32]
             evidence["source_comparison"] = compare_sources(list(self.originals.values()), terms)
+            if (not version and not self.target and not self.catalogue and self.platform in {"web", "supplied"}
+                    and not self.subjects):
+                groups = evidence["source_comparison"]["groups"]
+                if link := method_link(list(self.originals.values()), groups, self.question):
+                    evidence["method_links"] = [link]
         evidence["identifiers"] = [item for pg in self.originals.values() for item in identifiers(pg)]
         if self.aliases:
             evidence.update(compare_titles(self.aliases, list(self.originals.values())))

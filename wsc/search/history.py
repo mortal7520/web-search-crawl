@@ -52,6 +52,9 @@ def _points(evidence):
                 if key not in seen:
                     seen.add(key)
                     yield point["url"], role, item.get("subject", ""), point
+    for item in evidence.get("method_links", ()):
+        for p in [*item["passages"], *item.get("limits", ())]:
+            yield p["url"], "additional", "、".join(item["terms"]), p
     for item in evidence.get("aligned_items", ()):
         for p in item["passages"]:
             yield p["url"], "additional", item["label"], p

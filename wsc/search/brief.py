@@ -239,6 +239,12 @@ def render_brief(result: dict[str, Any]) -> str:
                                  f"{_clean(part['excerpt'])}")
             if not row.get("qualification"):
                 lines.append("  未定位到该项的限制或前提。")
+    for lead in evidence.get("method_links", ()):
+        lines += ["", "两处原文都提到  " + " · ".join(map(_clean, lead["terms"])),
+                  "仅凭用词和动作相似，尚不能确认做法等价或来源独立。"]
+        for kind, label in (("passages", "做法线索"), ("limits", "移用前核对")):
+            for p in lead.get(kind, ()):
+                lines.append(f"{label} [{by_url[p['url']]}] 字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
     if evidence.get("aligned_items"):
         lines += ["", "两处原文怎样描述同一条目（仅按名称和主题词对照）"]
         for pair in evidence["aligned_items"]:

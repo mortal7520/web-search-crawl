@@ -95,23 +95,11 @@ def _non_prose(text: str) -> tuple[list[int], list[int]]:
     return starts, ends
 
 
-def statements(text: str, query: str, *, subjects: tuple[str, ...] = ()) -> dict:
-    """Shortlist relevant passages per role and page with original text offsets."""
-    terms, ids = _subject(query)
-    if not terms:
-        return {}
+def prose_sentences(text: str, terms: set[str], *, minimum=12):
+    """Bounded, attributable prose shared by conditions and cross-source comparisons."""
     truncated = len(text) > 96000
     text = text[:96000]
     starts, ends = _non_prose(text)
-    choices: dict[str, list] = {}
-    focus = terms - {"vs", "versus", "同时", "多个"} - {t for n in subjects for t in _terms(n)}
-    if subjects:
-        # A leading mixed-case product can qualify the first name. Keep
-        # standalone feature acronyms and version numbers as query terms.
-        prefix = re.match(rf"({_LATIN})\s+{re.escape(subjects[0])}(?![A-Za-z0-9])", query)
-        if prefix and not prefix[1].isupper() and not prefix[1].islower():
-            focus.discard(prefix[1].casefold())
-    sentences = []
     parser = None
     start = 0
     # At a hard cut, keep complete sentences only. A long one-line
@@ -119,7 +107,7 @@ def statements(text: str, query: str, *, subjects: tuple[str, ...] = ()) -> dict
     for boundary in _SENTENCE.finditer(text if truncated else text + "\n\n"):
         a, b = start, boundary.start()
         start = boundary.end()
-        if not 12 <= b - a <= 600:
+        if not minimum <= b - a <= 600:
             continue
         last = bisect_right(starts, b - 1) - 1
         if last >= 0 and ends[last] > a:
@@ -153,6 +141,24 @@ def statements(text: str, query: str, *, subjects: tuple[str, ...] = ()) -> dict
                     or _CONDITION.search(prose) or _LIMIT.search(prose) or _CONTRAST.search(prose)):
                 continue
             visible = " ".join("".join(words).split())
+        yield a, b, visible
+
+
+def statements(text: str, query: str, *, subjects: tuple[str, ...] = ()) -> dict:
+    """Shortlist relevant passages per role and page with original text offsets."""
+    terms, ids = _subject(query)
+    if not terms:
+        return {}
+    choices: dict[str, list] = {}
+    focus = terms - {"vs", "versus", "同时", "多个"} - {t for n in subjects for t in _terms(n)}
+    if subjects:
+        # A leading mixed-case product can qualify the first name. Keep
+        # standalone feature acronyms and version numbers as query terms.
+        prefix = re.match(rf"({_LATIN})\s+{re.escape(subjects[0])}(?![A-Za-z0-9])", query)
+        if prefix and not prefix[1].isupper() and not prefix[1].islower():
+            focus.discard(prefix[1].casefold())
+    sentences = []
+    for a, b, visible in prose_sentences(text, terms):
         if subjects and _BOUND.search(visible):
             role, strength = "qualification", 4
         elif _CONTRAST.search(visible) or (_LIMIT.search(visible) and _CONDITION.search(visible)):

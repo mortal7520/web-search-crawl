@@ -53,3 +53,48 @@ def test_question_focus_and_no_title_drift(ask):
 def test_preserve_explicit_constraints(ask, q):
     _, queries = ask(q, {B: ("x", "A page with no topic.")}, rounds=1)
     assert queries == ([q[7:-1]] if "sites store" in q else [q])
+
+
+LEFT = ("Digital archives compare checksums regularly to detect file corruption. "
+        "A checksum cannot tell you which part changed.")
+RIGHT = ("For cloud storage, compare the new checksum against the original before archiving. "
+         "If the checksums don't agree, check the copy. A checksum might change on conversion.")
+
+
+def test_two_originals_and_caveats(ask):
+    pages = {A: ("Archive", LEFT), B: ("Cloud", RIGHT)}
+    d, queries = ask(Q, pages, sources=[A, B])
+    assert not queries
+    link, = d["evidence"]["method_links"]
+    assert link["terms"] == ["compare", "checksum"] and link["applicability"] == "unverified"
+    assert len(link["limits"]) == 2 and "might change" in link["limits"][1]["excerpt"]
+    for p in link["passages"] + link["limits"]:
+        assert p["excerpt"] == pages[p["url"]][1][p["start"]:p["end"]]
+        assert p["excerpt"] in render_brief(d)
+    from wsc.search.history import _points
+    assert all(any(pt[3] == p for pt in _points(d["evidence"])) for p in link["passages"] + link["limits"])
+
+
+@pytest.mark.parametrize("other", ["", LEFT, "Other heading.\n\n" + LEFT, "~~~\n" + RIGHT + "\n~~~",
+                                   RIGHT.replace("compare", "never compare"), RIGHT.replace("compare", "describe"),
+                                   "For cloud storage systems use the [manual](https://example.org/compare/checksum).",
+                                   "Cloud storage clients compare a checksum once.", "Read my checksum. Compare checksum."])
+def test_no_recommendation_from_noise_or_a_copy(ask, other):
+    d, _ = ask(Q, {A: ("archive", LEFT), B: (RIGHT, other)}, sources=[A, B])
+    assert "method_links" not in d["evidence"]
+
+
+def test_host_and_asked_concept(ask):
+    for q, url in [(Q, A + "/copy"), (Q.replace("file corruption", "checksum changes"), B)]:
+        d, _ = ask(q, {A: ("", LEFT), url: ("", RIGHT)}, sources=[A, url])
+        assert "method_links" not in d["evidence"]
+
+
+def test_second_language_and_unrelated_operation(ask):
+    q = "档案馆和快递中心怎样识别物品？"
+    pages = {A: ("", "档案馆通过比对识别码确认物品的归属。识别码不能证明所有权。"),
+             B: ("", "快递中心入库时比对识别码和订单号。每个包裹都由系统分配识别码。")}
+    d, _ = ask(q, pages, sources=[A, B])
+    lead, = d["evidence"]["method_links"]
+    assert lead["terms"] == ["比对", "识别码"]
+    assert "不能" in lead["limits"][0]["excerpt"]
