@@ -296,7 +296,7 @@ class Observation:
         key = candidate_key(url)
         self.seen.add(key)
         declarations = page.pop("_declarations", ())
-        if self.focus and not _matches(self.topic, [(0, 0, page["markdown"][:96000])])[0]:
+        if self.focus and len(_matches(self.topic, [(0, 0, page["markdown"][:96000])])[0]) < 2:
             # Keep the readable response for inspection. Do not turn it into
             # evidence or mine its title, links and metadata for follow-ups.
             self.unmatched.append(page["input_url"])

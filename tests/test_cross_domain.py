@@ -36,7 +36,7 @@ def ask(monkeypatch):
 
 def test_question_focus_and_no_title_drift(ask):
     pages = {A: ("What is a DO?", "How do you become a doctor?"),
-             B: ("digital archives", "An archive preserves photographs.")}
+             B: ("digital archives", "A digital archive preserves photographs.")}
     d, queries = ask(Q, pages)
     assert d["query"] == Q and queries == [Q[7:-1]]
     assert [c["url"] for c in d["citations"]] == [B]
@@ -45,6 +45,14 @@ def test_question_focus_and_no_title_drift(ask):
     d, queries = ask(Q, {A: (Q, "A DO is an osteopathic physician.")})
     assert not d["ok"] and not d["citations"] and d["error"] == "topic_unverified"
     assert queries == [Q[7:-1], Q]
+
+
+def test_one_word_definitions_do_not_verify_a_question(ask):
+    d, queries = ask(Q, {A: ("Digital", "Digital, a dictionary definition."),
+                         B: ("digital archives and storage", "The adjective digital is very common.")})
+    assert not d["citations"] and d["error"] == "topic_unverified"
+    assert d["evidence"]["unmatched_reads"] == [B, A]
+    assert len(queries) == 2 and len(d["fetched"]) == 2
 
 
 @pytest.mark.parametrize("q", ["How do sites store shared files?", "How do a b?", "How DO files work?",
