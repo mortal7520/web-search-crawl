@@ -435,7 +435,8 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         # each a slot even when the other returns many similar entries.
         missing = list(scope)
         cancel = threading.Event()
-        jobs = {h: (lambda h=h, other=other: directory.companion_document(h, other, q, cancel))
+        topics = ("concurrency", "transaction") if plan.task.writer_comparison else ()
+        jobs = {h: (lambda h=h, other=other: directory.companion_document(h, other, q, cancel, topics))
                 for h, other in (missing, missing[::-1])}
         reports = {}
         groups, _, pending, _ = _collect(jobs, missing, scope, "", limit, cancel, reports=reports)
@@ -929,7 +930,7 @@ def _deliver(run: _Run, halt: str, binding, previous) -> dict:
             evidence["direct"] = [d for d in evidence["direct"] if d["url"] in support]
             if target and not support and evidence["stop"] == "name_matched":
                 evidence["stop"] = "target_terms_missing"
-        if req.find or req.terms or plan.origin_topic:
+        if req.find or req.terms or plan.origin_topic or "writer_limits" in evidence:
             task.rounds[-1]["progress"] = evidence["assessment"]["status"]
     tracking = {}
     if track:

@@ -14,7 +14,7 @@ from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.papers import proposal
 from wsc.search.providers import is_cjk_query, repository_matches
-from wsc.search.qualifications import limitation_query
+from wsc.search.qualifications import limitation_query, writer_limits
 from wsc.search.sections import main_heading
 
 
@@ -187,7 +187,10 @@ class ResearchPlan:
                       input_url=source)
         if req.target and not req.required_text:
             check("target", task.matches, candidate=req.platform != "github" or "/" not in req.target)
-        if self.origin_topic:
+        if task.writer_comparison and task.rounds and task.rounds[0].get("action") == "paired_indexes":
+            points = writer_limits(task.manuals().values())
+            check("writer_limits", [p["url"] for p in points], points=points)
+        elif self.origin_topic:
             points = [p for page in task.originals.values() if (p := proposal(page, self.origin_topic))]
             points.sort(key=lambda p: p["submitted"])
             check("proposal", [p["url"] for p in points], points=points)
@@ -277,7 +280,11 @@ class ResearchPlan:
         text_support = self._text_support(checks)
         status = task.progress()
         observed = {c["kind"] for c in checks if c["state"] == "observed"}
-        if self.origin_topic:
+        if "writer_limits" in evidence:
+            status = "bounds_located" if len(evidence["writer_limits"]) == 2 else "unresolved"
+            if status == "unresolved":
+                gaps.append("bounds_missing")
+        elif self.origin_topic:
             evidence["proposals"] = next((c["points"] for c in checks if c["kind"] == "proposal"), [])
             gaps.append("priority_unverified" if evidence["proposals"] else "proposal_unverified")
             status = "proposal_located" if evidence["proposals"] else "unresolved"
@@ -316,7 +323,8 @@ class ResearchPlan:
         elif status == "unresolved" and task.originals:
             gaps.append("no_matching_passage")
         req = self.request
-        required = ("proposal" if self.origin_topic else "manual_entry" if req.manual else "pdf_passage" if req.find else "section" if self.standard_url else
+        required = ("writer_limits" if "writer_limits" in evidence else
+                    "proposal" if self.origin_topic else "manual_entry" if req.manual else "pdf_passage" if req.find else "section" if self.standard_url else
                     "version" if self.version else "signature" if req.symbol else
                     "target_text" if req.target and req.terms else "target" if req.target else
                     "document_terms" if req.document else
@@ -324,7 +332,7 @@ class ResearchPlan:
                     "supplied_sources" if req.sources else "relevant_passages")
         # Reference only the check that establishes this particular status.
         # An accessible source or a matching name is not proof of the requested passage.
-        basis = {"proposal_located": "proposal", "entry_located": "manual_entry", "passages": "passage", "version_located": "version", "section_located": "section",
+        basis = {"bounds_located": "writer_limits", "proposal_located": "proposal", "entry_located": "manual_entry", "passages": "passage", "version_located": "version", "section_located": "section",
                  "passage_located": "pdf_passage", "address_located": "target"}.get(status)
         support = dict.fromkeys(u for c in checks if c["kind"] == basis and c["state"] == "observed"
                                 for u in c["urls"])
@@ -358,6 +366,11 @@ class ResearchPlan:
                 return halt("unresolved_title")
             return Decision("paper_directory", self.request.paper_title[0], 0, ())
         if count == 0:
+            if (task.writer_comparison and self.allow_directory and self.request.budget >= 2
+                    and self.request.limit >= 2 and not self.request.sites and not self.request.terms
+                    and not self.request.legacy):
+                hosts = tuple(task.publishers.values())
+                return Decision("paired_indexes", q, 2, hosts, hosts[0])
             if self.origin_topic:
                 return Decision("paper_origin", f'site:arxiv.org "we propose" "{self.origin_topic}" original paper',
                                 self.request.budget, ("arxiv.org",))
@@ -427,6 +440,13 @@ class ResearchPlan:
             sites = " ".join(f"site:{site}" for site in self.request.sites)
             probe = f'{sites} {manual.product} "{manual.series}" {manual.module} "{manual.name}"'
             return search("original", probe.strip())
+        if task.writer_comparison and logs[0]["action"] == "paired_indexes":
+            if count == 1:
+                if ref := task.scenario_reference():
+                    host, refs = ref
+                    return Decision("reference_index", q, 1, (host,), host, refs)
+                return Decision("discover", q, cap, self.request.sites)
+            return halt("comparison_read")
         if any((origin := task.discovery[u].get("recovered_by"))
                and (not self.request.required_text or origin != "citation") for u in task.remaining()):
             return Decision("remaining", q, cap, self.request.sites)

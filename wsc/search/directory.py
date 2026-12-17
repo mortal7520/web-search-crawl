@@ -33,7 +33,7 @@ _MANUALS.update({k.removesuffix("_docs"): v["domain"] for k, v in PLATFORM_CATAL
 
 def publishers(query: str, subjects: tuple[str, ...]) -> dict[str, str]:
     """Route only plain paired requests to documentation hosts we know."""
-    if (len(subjects) != 2 or re.search(r"[^\w\s?？]|\d|(?:^|\s)(?:AND|OR|NOT)\b|版本|最新版", query)
+    if (len(subjects) != 2 or re.search(r"[^\w\s?？，,。]|\d|(?:^|\s)(?:AND|OR|NOT)\b|版本|最新版", query)
             or len(query) > 512):
         return {}
     hosts = {}
@@ -103,10 +103,27 @@ def paired_indexes(hosts: list[str]) -> bool:
     return len(hosts) == 2 and all(h in _INDEXES for h in hosts)
 
 
-def companion_document(host: str, other: str, query: str, cancel: Event) -> list[dict]:
+def covers_pair(publishers):
+    indexes = _INDEXES | _REFERENCE_INDEXES
+    return len(publishers) == 2 and all(h in indexes and indexes[h][0] == n.casefold()
+                                        for n, h in publishers.items())
+
+
+def companion_document(host: str, other: str, query: str, cancel: Event, topics=()) -> list[dict]:
     """One lead from this publisher: a joint entry or a close topical filename."""
-    name, path, _ = _INDEXES[host]
-    partner = _INDEXES[other][0]
+    indexes = _INDEXES | _REFERENCE_INDEXES
+    name, path, _ = indexes[host]
+    partner = indexes[other][0]
+    if topics:
+        # A whole index label is a lookup lead, never evidence of a capability.
+        docs = _documents(host, cancel)
+        for topic in topics:
+            matches = {(title, url) for title, _, url in docs if title.casefold() == topic}
+            if len(matches) == 1:
+                title, url = matches.pop()
+                return [dict(url=url, title=title, snippet=topic, directory=f"https://{host}{path}",
+                             entry=title, source=SOURCE)]
+        return []
     words = set(_terms(query)) - _COMMON - {name, partner, "vs", "versus"}
     best = None
     high = (False, 0, 0)

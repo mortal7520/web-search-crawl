@@ -224,6 +224,7 @@ _GAPS = {"section_without_prose": "只找到相关章节线索，未定位到可
          "no_candidates": "本次未获得可读候选，不能断定原文不存在。",
          "proposal_unverified": "未能在已读的 arXiv 初版摘要里核到作者提出该方法的原句。",
          "priority_unverified": "尚未核对会议、期刊或其他更早发表记录。",
+         "bounds_missing": "两份手册的写入限制没有核齐，不能据此选定其中一方。",
          "no_matching_passage": "已读网页未能定位匹配片段。",
          "ambiguous_paper_title": "同名论文不止一条，无法判断要查哪一篇。",
          "incomplete_title_results": "论文目录只返回了部分候选。",
@@ -271,6 +272,7 @@ _HALTS = {
     "round_limit": "已到本次轮数上限。",
     "no_available_sources": "当前没有可继续查询的渠道。",
     "no_new_candidates": "没有新的候选可读。",
+    "comparison_read": "已核对本轮可取得的对照材料。",
     "proposal_located": "已核到初版摘要中的相关表述，未穷尽其他发表渠道。",
 }
 
@@ -282,7 +284,9 @@ def _status_label(assessment):
               "document_terms_located": "同一页的地址和标题符合文档标识，已在该页定位所列文字。",
               "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
               "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
-    if assessment.get("required") == "proposal":
+    if assessment.get("required") == "writer_limits":
+        labels["bounds_located"] = "已定位两种写入限制，实际吞吐量与部署配置未测试。"
+    elif assessment.get("required") == "proposal":
         labels["proposal_located"] = "找到原论文候选。下列日期是 arXiv 首次提交时间，不能据此认定全球首发。"
     elif assessment.get("required") == "signature":
         labels["text_located"] = "已在指定名称的同一个签名中定位全部文字。"
@@ -297,6 +301,28 @@ def _outcome(result, by_url):
     """Project the existing assessment, never infer task success from transport status."""
     evidence = result["evidence"]
     lines = [_clean(result["query"])]
+    if limits := evidence.get("writer_limits"):
+        if len(limits) == 2:
+            lines.append("选择建议（推断）  如果要求两个进程同时直接写同一文件，两份手册所述模式都不能支持这个选择。"
+                         "可先评估由单个写入进程接收数据。")
+        else:
+            lines.append("只核到一方的写入限制，另一方仍缺依据。")
+        for item in limits:
+            meaning = "同一时刻只有一个写事务" if item["bound"] == "transaction" else "写入限于一个进程，线程数不能当成进程数"
+            lines.append(f"[{by_url[item['url']]}] {item['subject']}  {meaning}")
+            lines.append(f"字符 {item['start']}–{item['end']}  {_clean(item['excerpt'])}")
+        for point in evidence.get("other_scenarios", ()):
+            if not any(item["url"] == point["url"] for item in limits):
+                continue
+            lines.append(f"换一种使用方式  [{by_url[point['url']]}] {point['subject']}  "
+                         f"{_clean(point['other_heading']['title'])}，字符 {point['start']}–{point['end']}")
+            lines.append(_clean(point["excerpt"]))
+            if server := point.get("deployment"):
+                lines.append(f"部署条件  [{by_url[server['url']]}] 字符 {server['start']}–{server['end']}  "
+                             + _clean(server["excerpt"]))
+                lines.append("若能部署服务，可继续评估客户端与服务器的方案。这会改变直接打开文件的前提。")
+            else:
+                lines.append("需要另核该模式的部署条件，不能把它直接套在原来的文件写入方式上。")
     if assessment := evidence.get("assessment"):
         refs = [by_url[u] for u in assessment.get("supported_by", ()) if u in by_url]
         lines.append(_status_label(assessment) + "".join(f" [{i}]" for i in refs))
@@ -692,7 +718,7 @@ def render_brief(result: dict[str, Any]) -> str:
             lines.append(f"首轮分组检索  {_clean(catalogue['phrase'])}")
         if evidence.get("weak_matches"):
             lines.append(f"另有 {len(evidence['weak_matches'])} 条候选与提问重合不足两个词，保留地址，未读取。")
-    if evidence.get("assessment", {}).get("required") == "proposal":
+    if evidence.get("assessment", {}).get("required") == "proposal" or evidence.get("writer_limits"):
         return "\n".join(lines + _references(citations, by_url) + _search_limits(result, evidence, citations)
                          + _failures(evidence, failed, by_url))
     if passages:

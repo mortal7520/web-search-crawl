@@ -16,7 +16,8 @@ from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
 from wsc.search.qualifications import (
-    aligned_items, compare_statements, comparison_subjects, decision_note, other_scenario, side_by_side, statements,
+    aligned_items, compare_statements, comparison_subjects, concurrent_writers, decision_note, other_scenario,
+    deployment_condition, side_by_side, statements,
 )
 from wsc.search.sections import section_topic, topic_terms
 
@@ -71,6 +72,7 @@ class Observation:
         self.subjects = (comparison_subjects(query) if not target and platform in {"web", "supplied"}
                          and not catalogue else ())
         self.publishers = directory.publishers(query, self.subjects) if platform == "web" else {}
+        self.writer_comparison = directory.covers_pair(self.publishers) and concurrent_writers(query)
         self.deferred: set[str] = set()
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
@@ -239,6 +241,24 @@ class Observation:
             rows = [p for p in self.statements if p["url"] in verified and directory.manual(p["url"], host)]
             result[name] = {"host": host, **side_by_side(rows, (name,))[0]}
         return result
+
+    def scenarios(self, rows):
+        for item in rows:
+            if point := item.get("qualification"):
+                body = self.originals[candidate_key(point["url"])]["markdown"]
+                if other := other_scenario(body, point, self.subjects):
+                    yield other
+
+    def scenario_reference(self):
+        """Return a same-publisher lookup key, not a URL to fetch."""
+        for point in self.scenarios(self.manuals().values()):
+            host = self.publishers[point["subject"]]
+            for link in re.finditer(r"\]\((https://[^)\s]+)\)", point["excerpt"]):
+                url = link[1].partition("#")[0]
+                if not directory.manual(url, host):
+                    continue
+                ref = {"from": point["url"], "mentioned": url, "start": point["start"] + link.start(1)}
+                return host, {url: ref, url.removesuffix(".html"): ref}
 
     def missing_manuals(self) -> list[str]:
         missing = [r["host"] for r in self.manuals().values() if "qualification" not in r]
@@ -600,6 +620,9 @@ class Observation:
             if self.publishers:
                 manuals = self.manuals()
                 evidence["manuals"] = list(manuals.values())
+                for check in self.checks:
+                    if check["kind"] == "writer_limits":
+                        evidence["writer_limits"] = check["points"]
                 if any("qualification" not in item for item in manuals.values()):
                     gaps.append("missing_manual_conditions")
             pages = list(self.originals.values())
@@ -609,14 +632,21 @@ class Observation:
                 pages = [group[0] for group in by_host if len(group) == 1]
             if paired := aligned_items(pages, self.question, self.subjects):
                 evidence["aligned_items"] = paired
-            for item in evidence.get("manuals", rows):
-                if point := item.get("qualification"):
-                    body = self.originals[candidate_key(point["url"])]["markdown"]
-                    if other := other_scenario(body, point, self.subjects):
-                        evidence.setdefault("other_scenarios", []).append(other)
+            if scenarios := list(self.scenarios(evidence.get("manuals", rows))):
+                evidence["other_scenarios"] = scenarios
+                for page in self.originals.values():
+                    reference = self.discovery.get(page.get("input_url"), {}).get("reference")
+                    if not reference or page["url"] != (page.get("meta") or {}).get("final_url"):
+                        continue
+                    for case in scenarios:
+                        if (reference["from"] == case["url"] and case["start"] <= reference["start"] < case["end"]
+                                and directory.manual(page["url"], self.publishers.get(case["subject"], ""))):
+                            if condition := deployment_condition(page, case["subject"]):
+                                case["deployment"] = condition
             if not all("qualification" in row for row in rows):
                 gaps.append("missing_option_conditions")
-            if any("qualification" in row and not row["qualification"]["topic_matches"] for row in rows):
+            if len(evidence.get("writer_limits", [])) != 2 and any(
+                    "qualification" in row and not row["qualification"]["topic_matches"] for row in rows):
                 gaps.append("option_topic_unverified")
         comparison = {} if self.subjects else compare_statements(self.statements, self.question)
         if (not version and not self.subjects and not self.target and not self.catalogue

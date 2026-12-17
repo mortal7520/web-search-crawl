@@ -48,6 +48,48 @@ def comparison_subjects(query: str) -> tuple[str, ...]:
     return (a, b) if a.casefold() != b.casefold() else ()
 
 
+def concurrent_writers(query):
+    """Require both the execution unit and the operation. Threads are not processes."""
+    if re.search(r"线程|串行|轮流|不要|无需|不需要|没有|不同时|\b(?:thread\w*|not|without|sequential\w*)\b", query, re.I):
+        return False
+    return all(re.search(pattern, query, re.I) for pattern in (
+        r"(?:多|两|不同|独立|各个|多个|两个)[^，。？,?\n]{0,10}进程|\b(?:multiple|two|separate|different) (?:\w+ ){0,2}processes\b",
+        r"同时|并发|并行|\b(?:simultaneous\w*|concurrent\w*|parallel)\b",
+        r"写入|同时写|并发写|并行写|\b(?:writ(?:e|es|ers?|ing))\b",
+    ))
+
+
+def writer_limits(manuals):
+    """Compare explicit upper bounds only. Never infer global impossibility."""
+    rows = []
+    for item in manuals:
+        point = item.get("qualification")
+        if not point:
+            continue
+        text = " ".join(re.sub(r"https?://\S+", "", point["excerpt"]).split()).lower()
+        if re.search(r"\b(?:not|unless|except|formerly|previously|whether|no longer)\b|\?", text):
+            continue
+        if re.search(r"\bonly one (?:simultaneous |concurrent )?write transaction\b", text):
+            bound = "transaction"
+        elif re.search(r"\b(?:within (?:that |a )?single writer process|only one writer process)\b", text):
+            bound = "process"
+        else:
+            continue
+        rows.append(dict(subject=item["subject"], bound=bound, **{k: point[k] for k in ("url", "excerpt", "start", "end")}))
+    return rows
+
+
+def deployment_condition(page, subject):
+    """Find an explicit deployment change on the related publisher page."""
+    for a, b, sentence in prose_sentences(page["markdown"], {"server", "client"}):
+        if (re.search(rf"\b{re.escape(subject)}\b", sentence, re.I)
+                and re.search(r"\bserver\b", sentence, re.I)
+                and re.search(r"\bclients?\b", sentence, re.I)
+                and not re.search(r"\b(?:not|unless|unsupported|cannot)\b", sentence, re.I)
+                and scrub_credentials(page["markdown"][a:b]) == page["markdown"][a:b]):
+            return dict(url=page["url"], subject=subject, start=a, end=b, excerpt=page["markdown"][a:b])
+
+
 def _subject(query: str) -> tuple[set[str], set[str]]:
     plain = re.sub(r"(?:^|\s)site:\S+", " ", query[:512], flags=re.I)
     terms = set(_terms(plain)) - _STOP

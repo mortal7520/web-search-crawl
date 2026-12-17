@@ -22,6 +22,65 @@ STORY = "DuckDB 不能让多个进程同时写入。"
 DB = "DuckDB allows only one writer process at a time."
 
 
+@pytest.mark.parametrize("case", ["verified", "unlisted", "redirected", "limited"])
+def test_deployment_alternative_needs_index_membership_and_a_readable_page(network, case):
+    pages, index, queries, reads = network
+    sql_index, sql = "https://sqlite.org/doclist.html", "https://sqlite.org/tx.html"
+    pages[sql_index] = Page(url=sql_index, status=200, meta={"final_url": sql_index},
+                            html='<a href="tx.html">Transaction</a>')
+    pages[sql] = "SQLite permits only one simultaneous write transaction."
+    link = ROOT + "extension/overview"
+    if case != "unlisted":
+        index.html += '<a href="/docs/2.0/extension/overview">Service</a>'
+    pages[DOC] = (f"## Single Process\n\n{DB}\n\n## Multiple Processes\n\n"
+                  f"DuckDB supports multiple processes through [a service]({link}.html).")
+    pages[link] = Page(url=link, status=200, markdown="The DuckDB server accepts connections from clients.",
+                       meta={"final_url": DECOY if case == "redirected" else link})
+    q = "两个进程同时写一个文件，SQLite 和 DuckDB 怎么选"
+    if case == "limited":
+        q += "，最多读 2 页"
+    result = dr.deep_research(q, rounds=3)
+    scenario, = result["evidence"]["other_scenarios"]
+    assert not queries and DECOY not in reads and link+".html" not in reads
+    if case == "verified":
+        assert scenario["deployment"]["url"] == link
+        assert "若能部署服务" in render_brief(result)
+    else:
+        assert "deployment" not in scenario
+        if case != "redirected":
+            assert link not in reads
+
+
+@pytest.mark.parametrize("case", ["pair", "reverse", "negated", "missing", "one", "threads"])
+def test_plain_decision_uses_verified_limits_not_forum_claims(network, case):
+    pages, _, queries, reads = network
+    index, sql = "https://sqlite.org/doclist.html", "https://sqlite.org/tx.html"
+    pages[index] = Page(url=index, status=200, meta={"final_url": index},
+                        html='<a href="tx.html">Transaction</a>')
+    pages[sql] = "SQLite permits only one simultaneous write transaction."
+    if case == "negated":
+        pages[sql] = "SQLite permits not only one simultaneous write transaction."
+    if case == "missing":
+        pages[sql] = Page(url=sql, status=451, error="robots")
+    names = "DuckDB 和 SQLite" if case == "reverse" else "SQLite 和 DuckDB"
+    q = f"我有两个采集进程，要同时写同一份文件，{names} 哪个合适？"
+    if case == "threads":
+        q = q.replace("进程", "线程")
+    result = dr.deep_research(q, max_fetch=1 if case == "one" else 2, rounds=1)
+    e = result["evidence"]
+    if case in {"threads", "one"}:
+        assert queries == [q] and "writer_limits" not in e and ROOT not in reads
+        return
+    assert not queries and set(reads) == {sql, index, DOC, ROOT}
+    assert len(result["fetched"]) == 2
+    if case in {"negated", "missing"}:
+        assert "bounds_missing" in e["gaps"] and "选择建议" not in render_brief(result)
+        return
+    assert set(e["assessment"]["supported_by"]) == {sql, DOC}
+    assert {row["bound"] for row in e["writer_limits"]} == {"transaction", "process"}
+    assert "选择建议（推断）" in render_brief(result)
+
+
 @pytest.fixture
 def network(monkeypatch):
     queries, reads = [], []
