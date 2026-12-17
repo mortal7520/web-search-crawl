@@ -58,12 +58,18 @@ def test_recurring_words_still_align_after_a_different_first_character():
 def test_late_version_change_beats_link_churn():
     line = "Updated in release 4.2.1: The exported table now contains one entry per station, including those with no data."
     base = "[manual](https://docs.example.org/4.2/source)\n" + ("method " * 2000) + "\n" + line
+    repeated = "Updated in release 4.1: The table includes every station, including those with no data."
+    base += "\n" + repeated
     newer = base.replace("4.2.1:", "4.3:").replace("4.2/source", "4.3/source")
     result = compare_sources([dict(markdown=base), dict(markdown=newer)], ["station", "entry"])
     pair, = result["overlaps"]
     assert result["partial"] == [1, 2]
     assert all(a > 6000 for a, _ in pair["difference"])
     assert "4.2.1" in pair["contexts"][0]["excerpt"] and "4.3" in pair["contexts"][1]["excerpt"]
+    # If multiple differing rows share the frame, don't guess a pairing.
+    ambiguous = newer.replace("4.1:", "4.0:")
+    result = compare_sources([dict(markdown=base), dict(markdown=ambiguous)], ["station", "entry"])
+    assert not any("difference" in p for p in result["overlaps"])
 
 
 def test_sensitive_context_and_short_matching_headlines():

@@ -89,18 +89,25 @@ def _focus(text: str, terms: list[str]) -> dict:
         if not 12 <= len(tokens) <= 300:
             continue
         key = tuple(t[0] for t in tokens[:3] + tokens[-3:])
-        # Ambiguous anchors cannot identify the corresponding line.
-        lines[key] = None if key in lines else (score, tokens)
-    return {k: v for k, v in lines.items() if v}
+        lines.setdefault(key, {})[m[0]] = (score, tokens)
+    return lines
 
 
 def _focused_pair(left: dict, right: dict, terms: list[str]) -> dict | None:
-    keys = [k for k in left if k in right]
-    keys.sort(key=lambda k: left[k][0] + right[k][0], reverse=True)
-    for key in keys[:12]:
-        a, b = left[key][1], right[key][1]
-        if [m[0] for m in a] == [m[0] for m in b]:
+    candidates = []
+    for key, rows in left.items():
+        if key not in right:
             continue
+        # Repeated frames (e.g. changelogs) can contain unchanged statements.
+        # Remove those before requiring an unambiguous one-to-one comparison.
+        other = right[key]
+        before, after = rows.keys() - other.keys(), other.keys() - rows.keys()
+        if len(before) == len(after) == 1:
+            sa, a = rows[before.pop()]
+            sb, b = other[after.pop()]
+            candidates.append((sa + sb, a, b))
+    candidates.sort(key=lambda row: row[0], reverse=True)
+    for _, a, b in candidates[:12]:
         found = _align(a, b, terms)
         if found and "difference" in found:
             return found
