@@ -105,6 +105,7 @@ class ResearchResult:
 
     def _locate(self):
         pages = {p["url"]: (i, p) for i, p in enumerate(self.graph.originals.values(), 1)}
+        supported = self.evidence["assessment"].get("supported_by", ())
         # Reuse the same addresses and offsets as opt-in offline receipts.
         points = list(_pdf_points(self.evidence.get("pdf", {})))
         points.extend(iter_points(self.evidence))
@@ -120,6 +121,14 @@ class ResearchResult:
                     point = passage(page["markdown"], term)
                     if point and "error" not in point:
                         points.append((url, "related", term, point))
+        # A pinned abstract can support a checklist term outside the version
+        # header, but only on the exact landing that passed the version check.
+        if self.spec.version and not self.spec.find:
+            for url in supported:
+                if url in pages:
+                    for term in self.spec.needs:
+                        if point := locate_title(pages[url][1]["markdown"], term, exact=True):
+                            points.append((url, "criterion", term, point))
         positions, mentions, related = {}, {}, {}
         for url, role, subject, point in points:
             if url not in pages:
@@ -136,9 +145,10 @@ class ResearchResult:
                 self.graph.anchors[key] = dict(anchor_id=key, **item)
             if role in ("related", "criterion"):
                 refs = related if role == "related" else mentions
-                refs.setdefault(subject, []).append(positions[pos])
-        allowed = {i for url, (i, _) in pages.items()
-                   if url in self.evidence["assessment"].get("supported_by", ())}
+                keys = refs.setdefault(subject, [])
+                if positions[pos] not in keys:
+                    keys.append(positions[pos])
+        allowed = {i for url, (i, _) in pages.items() if url in supported}
         for term in self.spec.needs:
             # With a hard target, check only already-scoped passages, never
             # a string from a different edition or from a search result.

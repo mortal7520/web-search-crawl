@@ -108,3 +108,44 @@ def test_receipts_include_user_criteria_and_keep_previous_no_need_identity(guide
     assert dr.deep_research("Pixel Mill", sources=[A], recall=ref)["error"] == "different_research_scope"
     assert dr.deep_research("Pixel Mill", sources=[A], needs=["Docker"], recall=ref)["ok"]
     assert len(guide[1]) == 1
+
+
+@pytest.mark.parametrize("correct", [False, True])
+def test_version_checklist_uses_the_verified_scope_only(monkeypatch, correct):
+    v = "1706.03762v1"
+    def read(url, **kw):
+        assert kw["respect_robots"]
+        stamp = v if correct else v[:-1] + "2"
+        return Page(url=url, title=f"[{stamp}] Prior art", status=200, meta={"final_url": url},
+                    markdown=f"**arXiv:{stamp}**\n> Abstract: offline archive for researchers.")
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research(v, needs=["offline archive"])
+    check, = result["research"]["criteria"]
+    assert bool(result["citations"]) == correct
+    assert (check["state"] == "located") == correct
+    if not correct:
+        assert not check["anchors"] and check["state"] == "missing"
+    assert check["scope"] == "selected_passages"
+
+
+def test_repeated_preview_does_not_erase_early_condition_hint():
+    from wsc.search.observation import EvidenceGraph
+    t = EvidenceGraph("Pixel Mill")
+    t.conditions = {"offline archive": [], "export": []}
+    for preview in ["offline archive", "EXPORT", "Version 2", "offline archive"]:
+        t.offer(dict(url=A, title="Pixel Mill", snippet=preview), "Mill", 2, 1)
+    assert t.discovery[A]["need_hints"] == ["offline archive", "export"]
+
+
+def test_mcp_step_keeps_user_conditions_even_if_host_skips(guide):
+    from wsc.surfaces.mcp_search import research_start, research_step
+
+    msg = json.loads(research_start("Pixel Mill", max_reads=2, rounds=1, needs=["offline archive"]))
+    assert msg["request"]["arguments"]["context"]["needs"] == ["offline archive"]
+    for _ in range(12):
+        msg = json.loads(research_step(msg["research_id"], msg["continuation"]))
+        if msg["done"]:
+            break
+    check, = msg["result"]["research"]["criteria"]
+    assert check["term"] == "offline archive" and check["state"] == "located"
+    assert guide[1] == [A, C] and check["entailment"] == UNVERIFIED

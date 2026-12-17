@@ -525,7 +525,8 @@ def deep_research(
             valid_text(n, 160) and n.isprintable() for n in needs)):
         return {"ok": False, "error": "invalid_criteria", "schema_version": schema_version}
     requested = tuple(dict.fromkeys(n.strip() for n in needs or ()))
-    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or requested or cognition and cognition.hosted):
+    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or needs is not None
+                                     or cognition and cognition.hosted):
         return {"ok": False, "error": "research_controls_require_v2", "schema_version": schema_version}
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
@@ -713,7 +714,8 @@ def _prepare(req: ResearchRequest) -> ResearchRun:
             work = work_request(q).get("title", "")
             locator = work_locator(work)
     task = Observation(q, target=target, platform=platform, catalogue=catalogue)
-    if not (req.manual or req.terms or req.target or req.find or standard or topic):
+    if not (req.manual or req.terms or req.target or req.find or standard or topic or version
+            or work or catalogue.get("records") or catalogue.get("criteria")):
         task.conditions = {term: [] for term in req.needs}
     plan = ResearchPlan(req, task, version=version, origin_topic=topic,
                         standard_url=standard.url if standard else "",

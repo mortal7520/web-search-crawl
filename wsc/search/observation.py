@@ -204,8 +204,9 @@ class EvidenceGraph:
         eligible = url in self.discovery and url not in self.deferred
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
         if self.conditions:
-            preview = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"[:2048]
-            self.discovery[url]["need_hints"] = [n for n in self.conditions if n in preview]
+            preview = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"[:2048].casefold()
+            hints = self.discovery[url].setdefault("need_hints", [])
+            hints.extend(n for n in self.conditions if n not in hints and n.casefold() in preview)
         if len(self.topic) > 1:
             sample = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"
             self.hints[url] = self.topic.intersection(_terms(sample[:2048]))
