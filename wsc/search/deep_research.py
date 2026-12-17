@@ -18,7 +18,8 @@ from wsc.kernel.cache import get_search_cache, set_search_cache
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
 from wsc.search import directory
-from wsc.search.aliases import language_titles
+from wsc.search.aliases import language_titles, work_locator
+from wsc.search.criteria import work_request
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
@@ -325,11 +326,21 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
 
 
 def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str,
-                    question: str = "", *, provenance: bool = False) -> dict[str, Any]:
+                    question: str = "", *, provenance: bool = False, work: str = "") -> dict[str, Any]:
     """Perform one bounded read. A link, failed redirect or partial body cannot be evidence."""
     raw = None
     if version:
         page = _read_version(version, timeout)
+    elif work:
+        raw = fetch(url, engine="http", exact_url=True, prefer_html=True, timeout=timeout, respect_robots=True)
+        page = raw.to_dict()
+        if _usable(page):
+            if page["url"] != url or (page.get("meta") or {}).get("final_url") != url:
+                page["error"] = "unverified_final_url"
+            elif names := language_titles(url, getattr(raw, "html", ""), work, work=True):
+                page["language_titles"] = names
+            else:
+                page["error"] = "unverified_work_title"
     elif platform == "supplied":
         raw = fetch(url, engine="http", exact_url=True, timeout=timeout, respect_robots=True)
         page = raw.to_dict()
@@ -443,12 +454,16 @@ def deep_research(
         fetch_budget = min(len(sources) if max_fetch is None else fetch_budget, max(0, limit))
 
     catalogue = {}
+    work = locator = ""
     if (fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
             and not target and not sites and not version and (title_query or "《" in q)
             and is_module_enabled("search_oss")):
         from wsc.search.catalogue import lookup
 
         catalogue = lookup(q, limit)
+        if not catalogue or catalogue.get("error") == "title_not_resolved":
+            work = work_request(q).get("title", "")
+            locator = work_locator(work)
     task = Observation(q, target=target, platform=platform, catalogue=catalogue)
     if catalogue.get("phrase"):
         # Only regroup words the user already provided. Never send catalogue
@@ -466,6 +481,12 @@ def deep_research(
             # An identifier is a locator until its landing is verified.
             locator = {"url": f"https://arxiv.org/abs/{version}", "source": "arxiv", "kind": "locator"}
             sres = {"ok": True, "sources": ["arxiv"], "results": [locator], "stop_reason": "identifier"}
+        elif ridx == 2 and locator and candidate_key(locator) not in task.seen:
+            # One fixed lookup inside the existing second round. No page can
+            # nominate a URL, no translation is sent to a provider.
+            reuse = False
+            sres = {"ok": True, "sources": ["wikipedia"], "stop_reason": "work_locator",
+                    "results": [{"url": locator, "source": "wikipedia", "kind": "locator"}]}
         elif reuse:
             # Exhaust untried sources within this round's budget, without
             # repeating a search or counting the same hits a second time.
@@ -522,7 +543,8 @@ def deep_research(
                     break
                 allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
                 pages = ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform, title_query,
-                                                           provenance=int(schema_version) > 1), to_fetch)
+                                                           provenance=int(schema_version) > 1,
+                                                           work=work if url == locator else ""), to_fetch)
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested
@@ -534,6 +556,11 @@ def deep_research(
                 if deadline - time.monotonic() < 1:
                     break
         all_pages.extend(fetched)
+        if sres.get("stop_reason") == "work_locator" and not task.aliases:
+            s_ok = False
+            last_search_err = s_err = next((p.get("error") or "unreadable_work" for p in fetched
+                                            if p["input_url"] == locator),
+                                           "work_locator_unread")
         if version and not task.originals:
             s_ok = False
             last_search_err = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
@@ -579,7 +606,7 @@ def deep_research(
                     if references:
                         linked_name = name
                         cur_query = f"{name} in:name"
-            elif (catalogue.get("criteria") or catalogue.get("phrase") or catalogue.get("more")
+            elif (work or catalogue.get("criteria") or catalogue.get("phrase") or catalogue.get("more")
                   or len(catalogue.get("records", ())) > 1):
                 # An unrelated title can turn an artwork into a book or a
                 # product. Fall back to the user's exact words instead.
@@ -598,6 +625,10 @@ def deep_research(
     evidence = task.summary(version, fetch_budget, round_logs) if int(schema_version) > 1 else {}
     if sources is not None and len(sources) > 1 and len(task.originals) < 2:
         evidence["gaps"].append("insufficient_comparable_sources")
+    if locator and task.aliases:
+        evidence["gaps"].append("identity_unverified")
+        if catalogue.get("error") == "title_not_resolved":
+            catalogue = lookup(q, limit, title_leads=task.aliases)
     if catalogue:
         evidence["catalogue"] = catalogue
         if catalogue.get("error"):

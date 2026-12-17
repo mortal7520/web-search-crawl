@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from markdown_it.helpers import parseLinkDestination
 from selectolax.lexbor import LexborHTMLParser
@@ -26,24 +26,51 @@ def _article(url: str) -> tuple[str, str] | None:
     return host[1], title
 
 
-def language_titles(url: str, html: str, question: str) -> list[dict[str, str]]:
+def work_locator(title: str) -> str:
+    """Only a literal user title can supply this lookup, never a discovered name."""
+    if not re.search(r"[\u3400-\u9fff]", title) or not re.fullmatch(r"[\w '’·-]{2,96}", title):
+        return ""
+    return "https://zh.wikipedia.org/wiki/" + quote(title.replace(" ", "_"))
+
+
+def language_titles(url: str, html: str, question: str, *, work: bool = False) -> list[dict[str, str]]:
     """Read only a matching article's own canonical language switcher."""
     original = _article(url)
     if not original or not html or original[1].casefold() != question.casefold():
         return []
     tree = LexborHTMLParser(html)
     canonical = tree.css_first('link[rel="canonical"]')
-    if canonical is None or _article(canonical.attributes.get("href") or "") != original:
+    subject = canonical and _article(canonical.attributes.get("href") or "")
+    if not subject or subject[0] != original[0]:
+        return []
+    if work:
+        # A literal Chinese title can resolve to a different script or to
+        # an unrelated place or species. Keep only explicitly named works.
+        heading = tree.css_first("#firstHeading")
+        intro = next((p.text(strip=True) for p in tree.css(".mw-parser-output > p")
+                      if p.text(strip=True)), "")
+        named = re.match(r"《([\w '’·-]{1,96})》", intro)
+        if (not heading or heading.text(strip=True) != subject[1] or not named
+                or subject[1] not in {original[1], named[1]}):
+            return []
+    elif subject != original:
         return []
     leads = []
+    if work and named[1] != subject[1]:
+        # Regional variants can change the first sentence but not the URL.
+        leads.append({"language": original[0], "title": named[1], "from": url,
+                      "article": subject[1], "via": url})
     for lang in ("en", "zh", "ja"):
         if lang == original[0]:
             continue
-        for node in tree.css(f'a[hreflang="{lang}"]'):
+        selector = f'a[hreflang="{lang}"]'
+        for node in tree.css(".interlanguage-link " + selector if work else selector):
             href = node.attributes.get("href") or ""
             item = _article(href)
             if item and item[0] == lang and item[1].casefold() != original[1].casefold():
                 leads.append({"language": lang, "title": item[1], "from": url, "via": href})
+                if work:
+                    leads[-1]["article"] = subject[1]
                 break
     return leads
 

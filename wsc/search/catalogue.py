@@ -63,7 +63,7 @@ def install(source: Path, labels: Path | None = None) -> int:
             return count
 
 
-def _constrained(db: sqlite3.Connection, terms: dict, cap: int) -> dict:
+def _constrained(db: sqlite3.Connection, terms: dict, cap: int, leads: list[dict]) -> dict:
     sources = []
     has_names = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='names'").fetchone()
 
@@ -79,6 +79,9 @@ def _constrained(db: sqlite3.Connection, terms: dict, cap: int) -> dict:
 
     titles = names(terms["title"])
     artists = names(terms["artist"]) if "artist" in terms else set()
+    tentative = not titles and bool(leads)
+    if tentative:
+        titles = {_key(lead["title"]) for lead in leads}
     if not titles:
         return {"criteria": terms, "error": "title_not_resolved"}
     records = []
@@ -87,6 +90,11 @@ def _constrained(db: sqlite3.Connection, terms: dict, cap: int) -> dict:
             row = {k: entry[k] for k in entry.keys() if k not in ("name", "maker")}
             row["basis"] = "title"
             evaluate(row, terms, artists, _key)
+            if tentative:
+                row["basis"] = "alternate_title"
+                row["checks"]["title"] = "unknown"
+                if row["verdict"] == "match":
+                    row["verdict"] = "unknown"
             records.append(row)
     if not records:
         return {"criteria": terms, "error": "no_catalogue_record", "labels": sources}
@@ -97,7 +105,7 @@ def _constrained(db: sqlite3.Connection, terms: dict, cap: int) -> dict:
             "counts": {v: sum(r["verdict"] == v for r in records) for v in order}}
 
 
-def lookup(question: str, limit: int) -> dict:
+def lookup(question: str, limit: int, *, title_leads: list[dict] | None = None) -> dict:
     """Preserve every query word in order within a field. No operators or URL traversal."""
     terms = work_request(question)
     if not 0 < len(question) <= 160 or limit <= 0 or (not terms and not re.fullmatch(r"[\w][\w '’·]*", question)):
@@ -123,7 +131,7 @@ def lookup(question: str, limit: int) -> dict:
                 return {"error": "snapshot_mismatch"}
             db.row_factory = sqlite3.Row
             if terms:
-                return _constrained(db, terms, cap)
+                return _constrained(db, terms, cap, title_leads or [])
             for (name, maker), phrase in keys.items():
                 sql = "SELECT record,title,artist,date,classification,accession,object_id FROM works WHERE name=?"
                 args = (name,) if maker is None else (name, maker)

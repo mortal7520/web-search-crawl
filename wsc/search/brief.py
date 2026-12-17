@@ -98,7 +98,7 @@ def catalogue_lines(catalogue: dict) -> list[str]:
     if catalogue.get("records"):
         lines.append("纽约现代艺术博物馆公开目录（馆方数据快照）")
         terms = catalogue.get("criteria") or {}
-        labels = {"artist": "作者", "year": "年份", "medium": "类别或材料"}
+        labels = {"artist": "作者", "year": "年份", "medium": "类别或材料", "title": "译名对应"}
         verdict = {"match": "相符", "conflict": "冲突", "unknown": "未核实"}
         if terms:
             counts = catalogue["counts"]
@@ -197,9 +197,10 @@ def render_brief(result: dict[str, Any]) -> str:
         if not turn["reused"]:
             lines.append(f"补查词  {_clean(turn['query'])}")
     if evidence.get("alternate_titles"):
-        lines += ["", "跨语言线索（同一百科的语种链接，未独立核实）"]
+        lines += ["", "跨语言线索（同一百科的题名和语种链接，未独立核实）"]
         for alias in evidence["alternate_titles"]:
-            lines.append(f"[{by_url[alias['from']]}] {alias['language']}  {_clean(alias['title'])}")
+            subject = f"《{_clean(alias['article'])}》 → " if alias.get("article") else ""
+            lines.append(f"[{by_url[alias['from']]}] {subject}{alias['language']}  {_clean(alias['title'])}")
         if not evidence["title_mentions"]:
             lines.append("已读的其他页面中未定位到这个译名。")
         for mention in evidence["title_mentions"]:
@@ -284,5 +285,7 @@ def render_brief(result: dict[str, Any]) -> str:
         errors = evidence.get("passage_errors", [])
         lines.extend(f"[{by_url[p['url']]}] {gaps.get(p['reason'], p['reason'])}" for p in errors)
         lines.extend(gaps.get(g, g) for g in evidence["gaps"] if not any(e["reason"] == g for e in errors))
-        lines.extend(f"{_clean(p['input_url'])}  {p['status']} {_clean(p['error'])}" for p in failed)
+        for p in failed:
+            reason = "未能核对作品题名" if p["error"] == "unverified_work_title" else p["error"]
+            lines.append(f"{_clean(p['input_url'])}  {p['status']} {_clean(reason)}")
     return "\n".join(lines)
