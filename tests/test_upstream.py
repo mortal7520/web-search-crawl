@@ -172,3 +172,30 @@ def test_ambiguous_families_do_not_prove_a_transfer():
     hits = [{"url": BASE + name, "source": "gh_cli"} for name in
             [ROOT, "other/InkMill", "authors/InkMill-py", "other/InkMill-rs"]]
     assert not dr._linked_projects(hits, "InkMill", [BASE + "legacy/InkMill"])
+
+
+def test_later_family_hint_preserves_both_search_route_and_unverified_link(gh, monkeypatch):
+    _, replies = gh
+    # Two different namesakes, first read points to a third, earlier address.
+    replies[:] = [[ROOT, "other/InkMill"], [ROOT, "authors/InkMill-rs"]]
+    old = BASE + "former/InkMill"
+
+    def read(url, **kw):
+        return Page(url=url, status=200, markdown=f"Paper model uses [InkMill]({old})",
+                    links=[old], meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    data = dr.deep_research(QUERY, platform="github", max_fetch=1)
+    assert data["citations"][1]["url"] == BASE + ROOT
+    route = data["citations"][1]["discovery"]
+    assert route["round"] == 1 and route["query"] == QUERY
+    assert route["unresolved_links"] == [old] and old in render_brief(data)
+    assert not data["evidence"]["discoveries"]
+
+
+def test_repeat_name_from_empty_primary_merges_by_url(gh):
+    _, replies = gh
+    replies[:] = [[], [ROOT, "other/InkMill", ROOT]]
+    rows = providers.search_github(QUERY, 3)
+    assert [r["title"] for r in rows] == [ROOT, "other/InkMill"]
+    assert all(r["repo_match"] == "name" and "match_scope" in r for r in rows)

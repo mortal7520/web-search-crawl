@@ -410,11 +410,12 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         for row in exact:
             row.update(repository_hint=name, repo_match="name")
     # Preserve alternate owners; let the normal ranker choose between them.
-    front = [r for r in exact if not r.get("is_fork")]
+    front = list({r["url"]: r for r in exact if not r.get("is_fork")}.values())
     # When alternatives outnumber slots, retain a non-fork from the
     # narrower search alongside the first name match if space permits.
     retained = next((r for r in primary if not r.get("is_fork")), None)
-    if retained and retained not in front and len(front) >= limit > 1:
+    if (retained and len(front) >= limit > 1
+            and all(row["url"] != retained["url"] for row in front)):
         front.insert(limit - 1, retained)
     merged = {}
     for row in [*front, *primary, *exact]:
