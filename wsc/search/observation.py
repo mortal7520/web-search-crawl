@@ -38,7 +38,7 @@ class Observation:
         self.links: dict[str, str] = {}
         self.originals: dict[str, dict[str, Any]] = {}
         self.matches: list[str] = []
-        self.covered: set[str] = set()
+        self.attempted: set[str] = set()
         self.context: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _matches(self, url: str, title: str) -> bool:
@@ -66,11 +66,18 @@ class Observation:
     def remaining(self) -> list[str]:
         return [u for u in self.discovery if candidate_key(u) not in self.seen]
 
+    def batches(self, fresh: list[str], cap: int):
+        """Keep the last choice open only when there is competition for it."""
+        reserve = int(cap > 1 and len(self.remaining()) > cap)
+        yield self.plan(fresh, cap - reserve)
+        if reserve:
+            yield self.plan(fresh, 1)
+
     def plan(self, fresh: list[str], cap: int) -> list[str]:
         """Protect one exact lead, then a corroborating path, then breadth."""
         pending = dict.fromkeys(u for u in [*fresh, *self.discovery] if candidate_key(u) not in self.seen)
         chosen: list[str] = []
-        providers = self.covered.copy()
+        providers = self.attempted
 
         def take(url: str, reason: str = "") -> None:
             if len(chosen) >= cap or candidate_key(url) in self.seen:
@@ -90,8 +97,13 @@ class Observation:
                 take(exact, "target_candidate")
                 if candidate_key(exact) in self.links:
                     self.discovery[exact]["linked_from"] = self.links[candidate_key(exact)]
+        # Body references take priority over navigation-only links.
+        references = {key for _, key in self.context}
         linked = next((u for u in pending if candidate_key(u) not in self.seen
-                       and candidate_key(u) in self.links), None)
+                       and candidate_key(u) in references), None)
+        if not linked and not self.context:
+            linked = next((u for u in pending if candidate_key(u) not in self.seen
+                           and candidate_key(u) in self.links), None)
         if linked and len(chosen) < cap:
             take(linked, "linked_candidate")
             self.discovery[linked]["linked_from"] = self.links[candidate_key(linked)]
@@ -119,7 +131,6 @@ class Observation:
         if key in self.originals:
             return
         self.originals[key] = page
-        self.covered.update(self.discovery[page["input_url"]]["sources"])
         if version or self._matches(url, str(page.get("title") or "")):
             self.matches.append(url)
         for link in page.get("links") or []:
@@ -128,7 +139,7 @@ class Observation:
                 if dest == key:
                     continue
                 self.links.setdefault(dest, url)
-                if not self.target or not link or len(link) > 400:
+                if not link or len(link) > 400:
                     continue
                 # Keep a bounded witness before the ordinary 6000-character
                 # page preview is clipped. Do not send the URL to a fetcher.
@@ -155,7 +166,7 @@ class Observation:
                 if self.target and self.platform == "github":
                     basis = "repository_name"
                 direct.append({"url": url, "basis": basis})
-            referring = self.links.get(candidate_key(page["input_url"]))
+            referring = self.links.get(candidate_key(page["input_url"])) or self.links.get(candidate_key(url))
             if referring and referring != url:
                 related.append({"from": referring, "to": url, "basis": "page_link"})
         gaps = []
@@ -180,15 +191,19 @@ class Observation:
                 else "budget_reached" if unread else "no_more_candidates")
         evidence = {"direct": direct, "related": related, "gaps": gaps, "unread": unread, "stop": stop}
         if self.target:
-            # Only surface relationships between two successful reads. A
-            # mention is a discovery lead, never independent confirmation.
-            discoveries = []
-            for item in self.originals.values():
-                dest = candidate_key(item["input_url"])
-                for (origin, link), proof in self.context.items():
-                    if dest != link or item["url"] == origin:
-                        continue
-                    if (item["url"] in self.matches) != (origin in self.matches):
-                        discoveries.append({"from": origin, "to": item["url"], "basis": "page_link", **proof})
-            evidence.update(target=self.target, discoveries=discoveries)
+            evidence["target"] = self.target
+        # Keep both ends and the actual passage. The relationship is a lead,
+        # not a second independent confirmation or a claim of authorship.
+        destinations = {candidate_key(p["input_url"]): p for p in self.originals.values()}
+        destinations.update(self.originals)
+        discoveries = []
+        for (origin, link), proof in self.context.items():
+            item = destinations.get(link)
+            if not item or item["url"] == origin:
+                continue
+            if self.target and (item["url"] in self.matches) == (origin in self.matches):
+                continue
+            discoveries.append({"from": origin, "to": item["url"], "input_url": item["input_url"],
+                                "basis": "page_link", **proof})
+        evidence["discoveries"] = discoveries
         return evidence

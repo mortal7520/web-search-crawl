@@ -88,7 +88,7 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
         urls = [urllib.parse.urlsplit(candidate_key(row["url"])) for row in uniq]
         # Tracking tags may vary between copies. Never reorder, decode or
         # case-fold other parameters, or replace the URL used to read a page.
-        params = [tuple(p for p in u.query.split("&") if not p.startswith("utm_")) for u in urls]
+        params = [tuple(p for p in u.query.split("&") if p and not p.startswith("utm_")) for u in urls]
         for idx, r in enumerate(uniq):
             mh = RMinHash(num_perm=64, seed=42)
             toks = _tokenize_for_rensa(f"{r.get('title', '')} {r.get('snippet', '')}")

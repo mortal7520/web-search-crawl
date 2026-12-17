@@ -306,6 +306,8 @@ def deep_research(
         return {"ok": False, "error": "unsupported_research_scope", "schema_version": schema_version}
     if target and not re.fullmatch(r"[\w][\w. /+-]{0,149}", target):
         return {"ok": False, "error": "invalid_target", "schema_version": schema_version}
+    if platform == "github" and target and not re.fullmatch(r"(?:[\w.-]+/)?[\w.-]+", target, re.ASCII):
+        return {"ok": False, "error": "invalid_target", "schema_version": schema_version}
     if target and arxiv_version(q):
         return {"ok": False, "error": "conflicting_version", "schema_version": schema_version}
     task = Observation(q, target=target, platform=platform)
@@ -354,13 +356,17 @@ def deep_research(
             # Do not spend the remaining budget reading unrelated namesakes.
             cap = min(cap, 1)
         hit_count = len(task.remaining()) if reuse else len(hits)
-        to_fetch = task.plan(fresh, cap) if int(schema_version) > 1 else list(dict.fromkeys(fresh))[:cap]
-        if reuse and not to_fetch:
+        if reuse and (not cap or not hit_count):
             break
         fetched: list[dict[str, Any]] = []
-        if to_fetch:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
-                pages = ex.map(lambda url: _read_candidate(url, timeout, sites, version, platform), to_fetch)
+        batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
+        deadline = time.monotonic() + timeout
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            for to_fetch in batches:
+                if not to_fetch:
+                    break
+                allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
+                pages = ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform), to_fetch)
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested
@@ -369,6 +375,10 @@ def deep_research(
                     body = page.get("markdown") or ""
                     page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
                     fetched.append(page)
+                # Do not start another wave after exhausting the original
+                # timeout. The unchosen sources remain visible as unread.
+                if deadline - time.monotonic() < 1:
+                    break
         all_pages.extend(fetched)
         if version and not task.originals:
             s_ok = False
@@ -391,7 +401,7 @@ def deep_research(
             if target:
                 # Never remove filters or send terms from an untrusted page
                 # as operators. Narrow only a plain question to the supplied name.
-                if ridx == 1 and re.fullmatch(r"[\w][\w. +-]*", q):
+                if ridx == 1 and re.fullmatch(r"[\w][\w. ]*", q):
                     cur_query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
             else:
                 cur_query = _derive_followup_query(q, fetched)

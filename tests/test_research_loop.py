@@ -106,3 +106,72 @@ def test_shared_summary_never_erases_an_unread_source(monkeypatch, suffixes):
     assert first["evidence"]["unread"] == urls[1:]
     both = dr.deep_research("Record", max_fetch=1, rounds=2)
     assert [c["url"] for c in both["citations"]] == urls
+
+
+@pytest.mark.parametrize("revision", ["A", "a"])
+def test_ordinary_question_replans_from_body_within_one_round(monkeypatch, revision):
+    urls = ["https://news.example/report", "https://news.example/opinion",
+            "https://archive.example/data?v=A", "https://archive.example/data?v=a"]
+    rows = [dict(url=u, source="index") for u in urls]
+    cited = urls[2 if revision == "A" else 3]
+    source = "摘要" * 3200 + "\n[原始观测](" + cited + ")，仅适用于低潮。"
+    calls = []
+
+    def read(url, **kw):
+        assert kw["respect_robots"]
+        calls.append(url)
+        if url == urls[0]:
+            return Page(url=url, status=200, markdown=source, links=[urls[1], cited])
+        return Page(url=url, status=200, markdown="数据", body_sha="record")
+
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=rows))
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research("潮位校订", max_fetch=2, rounds=1)
+    assert calls == [urls[0], cited]
+    entry = result["citations"][1]
+    assert entry["discovery"]["rank"] == urls.index(cited) + 1
+    assert entry["discovery"]["linked_from"] == urls[0] and entry["archive_ref"] == "record"
+    proof, = result["evidence"]["discoveries"]
+    assert proof["start"] > 6000 and proof["to"] == cited
+    assert "仅适用于低潮" in proof["excerpt"] == source[proof["start"]:proof["end"]]
+
+
+@pytest.mark.parametrize("first,last", [(200, 200), (403, 200), (403, 451)])
+def test_failed_reads_cannot_steer_or_certify_the_next_source(monkeypatch, first, last):
+    urls = ["https://news.example/a", "https://news.example/b", "https://station.example/obs"]
+    rows = [dict(url=u, source="news" if i < 2 else "station") for i, u in enumerate(urls)]
+
+    def read(url, **kw):
+        if url == urls[0]:
+            return Page(url=url, status=first, markdown=urls[1], links=[urls[1]], meta={"text_quality": "low"})
+        return Page(url=url, status=last, markdown="观测记录")
+
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=rows))
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research("港口复测", max_fetch=2, rounds=1)
+    assert [p["url"] for p in result["fetched"]] == [urls[0], urls[2]]
+    assert [c["url"] for c in result["citations"]] == ([urls[2]] if last == 200 else [])
+    assert len(result["failed_fetches"]) == (1 if last == 200 else 2)
+    assert not result["evidence"]["discoveries"]
+
+
+def test_filters_and_tracking_only_urls(sources):
+    options = dict(platform="github", target="Map")
+    assert not dr.deep_research("python -legacy", **options)["ok"]
+    assert not dr.deep_research("python", platform="github", target="owner/Map/")["ok"]
+    assert sources == (["Map python -legacy"], [PORT])
+    rows = [dict(url=PORT + suffix, title="Item", snippet="An identical long summary.")
+            for suffix in ("", "?utm_source=daily")]
+    assert fuse_and_deduplicate(rows)[0]["also_seen_at"] == [rows[1]["url"]]
+
+
+def test_reference_to_final_landing_is_locatable(monkeypatch):
+    urls = ["https://news.example/report", "https://data.example/redirect"]
+    final = "https://data.example/latest"
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=[dict(url=u) for u in urls]))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: (
+        Page(url=u, status=200, markdown="See " + final, links=[final]) if u == urls[0]
+        else Page(url=u, status=200, markdown="Data", meta={"final_url": final})))
+    result = dr.deep_research("field notes", rounds=1)
+    link, = result["evidence"]["discoveries"]
+    assert link["input_url"] == urls[1] and link["to"] == final and link["from"] == urls[0]
