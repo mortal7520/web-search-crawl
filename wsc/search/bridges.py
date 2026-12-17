@@ -37,13 +37,14 @@ def _concepts(text):
                         yield term
 
 
-def _profile(page, topic, known):
+def operation_profile(page, topic, query):
     text = page["markdown"]
     rows = list(islice(prose_sentences(text, topic, minimum=8), 600))
     matches = _matches(topic, rows)
     covered = set().union(*matches)
     if len(covered) < 2:
         return None
+    known = set(_concepts(query[:512]))
     count, uses, limits = Counter(), {}, {}
     for (a, b, line), matched in zip(rows, matches, strict=True):
         if re.search(r"https?://|[<>]", line) or scrub_credentials(text[a:b]) != text[a:b]:
@@ -69,18 +70,18 @@ def _profile(page, topic, known):
     return covered, count, uses, limits
 
 
-def method_link(pages, groups, query):
+def method_link(pages, groups, query, profiles_by_url):
     topic = topic_terms(query) - {"do", "did", "will", "如何", "怎样", "怎么"}
     if len(topic) < 3 or len(groups) < 2:
         return None
-    known = set(_concepts(query[:512]))
     profiles = []
     for group in groups[:8]:
         page = pages[group["citations"][0]-1]
         if (page.get("meta") or {}).get("final_url") != page["url"]:
             continue
         host = (urlsplit(page["url"]).hostname or "").removeprefix("www.")
-        if host and (profile := _profile(page, topic, known)):
+        profile = profiles_by_url.get(page["url"]) or operation_profile(page, topic, query)
+        if host and profile:
             profiles.append((host, *profile))
     best, result = (), None
     for (h, left, freq, uses, limits), (k, right, other, actions, bounds) in combinations(profiles, 2):

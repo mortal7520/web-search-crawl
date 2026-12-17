@@ -202,7 +202,7 @@ def render_brief(result: dict[str, Any]) -> str:
     if tracking:
         lines += ["", *_history_lines(tracking)]
     if skipped := evidence.get("unmatched_reads"):
-        lines.append(f"另有 {len(skipped)} 次读取在正文前 96000 字内匹配不足两个主题词，保留在 fetched 中。")
+        lines.append(f"另有 {len(skipped)} 次读取在抽样正文中匹配不足两个主题词，保留在 fetched 中。")
     if coverage := evidence.get("coverage"):
         lines += ["", "补查线索（仅匹配节选字词，可能含标记，含义待核）"]
         refs = {c["input_url"]: c["index"] for c in citations}

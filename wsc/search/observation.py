@@ -10,13 +10,13 @@ from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.search import directory
 from wsc.search.aliases import compare_titles, identifiers
 from wsc.search.brief import _terms, passage
-from wsc.search.bridges import method_link
+from wsc.search.bridges import method_link, operation_profile
 from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
 from wsc.search.qualifications import (
-    _matches, aligned_items, compare_statements, comparison_subjects, other_scenario, side_by_side, statements,
+    aligned_items, compare_statements, comparison_subjects, other_scenario, side_by_side, statements,
 )
 from wsc.search.sections import section_topic, topic_terms
 
@@ -86,6 +86,7 @@ class Observation:
         plain = re.fullmatch(r"(?i:how (?:do|does|can|did|will)) ([a-zA-Z0-9 ]+)\?", query)
         self.focus = ""
         self.unmatched: list[str] = []
+        self.profiles: dict[str, tuple] = {}
         if plain and not self.subjects and len(topic_terms(plain[1])) >= 3 and self.topic:
             self.focus = plain[1].strip()
             self.topic = topic_terms(self.focus)
@@ -296,11 +297,14 @@ class Observation:
         key = candidate_key(url)
         self.seen.add(key)
         declarations = page.pop("_declarations", ())
-        if self.focus and len(_matches(self.topic, [(0, 0, page["markdown"][:96000])])[0]) < 2:
-            # Keep the readable response for inspection. Do not turn it into
-            # evidence or mine its title, links and metadata for follow-ups.
-            self.unmatched.append(page["input_url"])
-            return
+        if self.focus and key not in self.originals:
+            # Screen prose once. Navigation links and URL fragments cannot
+            # turn an unrelated page into evidence or a follow-up source.
+            profile = operation_profile(page, self.topic, self.focus)
+            if not profile:
+                self.unmatched.append(page["input_url"])
+                return
+            self.profiles[url] = profile
         # One citation per landing, but keep every observed request route.
         original = self.originals.setdefault(key, page)
         requested = page.get("input_url") or url
@@ -483,7 +487,7 @@ class Observation:
             if (not version and not self.target and not self.catalogue and self.platform in {"web", "supplied"}
                     and not self.subjects):
                 groups = evidence["source_comparison"]["groups"]
-                if link := method_link(list(self.originals.values()), groups, self.question):
+                if link := method_link(list(self.originals.values()), groups, self.question, self.profiles):
                     evidence["method_links"] = [link]
         evidence["identifiers"] = [item for pg in self.originals.values() for item in identifiers(pg)]
         if self.aliases:

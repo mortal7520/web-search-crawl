@@ -48,7 +48,7 @@ def test_question_focus_and_no_title_drift(ask):
 
 
 def test_one_word_definitions_do_not_verify_a_question(ask):
-    d, queries = ask(Q, {A: ("Digital", "Digital, a dictionary definition."),
+    d, queries = ask(Q, {A: ("Digital", "Digital, a dictionary definition.\n\n[Source](https://example.org/archives)"),
                          B: ("digital archives and storage", "The adjective digital is very common.")})
     assert not d["citations"] and d["error"] == "topic_unverified"
     assert d["evidence"]["unmatched_reads"] == [B, A]
