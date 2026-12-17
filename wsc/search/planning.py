@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from wsc.search import directory
-from wsc.search.aliases import locate_title
+from wsc.search.aliases import locate_title, shared_excerpt
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.providers import is_cjk_query, repository_matches
@@ -153,12 +153,16 @@ class ResearchPlan:
         # Never join half an answer from one landing to half from another.
         best = []
         for page in pages:
+            if req.required_text and not req.document and len(req.terms) > 1:
+                if point := shared_excerpt(page["markdown"], req.terms, task.question):
+                    best = [dict(term=term, url=page["url"], **point) for term in req.terms]
+                    break
             found = [(term, locate_title(page["markdown"], term, exact=term in req.required_text))
                      for term in req.terms]
             points = [dict(term=term, url=page["url"], **point) for term, point in found if point]
             if len(points) > len(best):
                 best = points
-                if len(best) == len(req.terms):
+                if not req.required_text and len(best) == len(req.terms):
                     break
         for term in req.terms:
             points = [point for point in best if point["term"] == term]

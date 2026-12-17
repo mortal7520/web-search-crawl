@@ -285,6 +285,7 @@ def _outcome(result, by_url):
 def _document_lines(evidence, by_url):
     lines = []
     if assessment := evidence.get("assessment"):
+        spans = {}
         for check in assessment.get("checks", ()):
             if check["kind"] == "document_label":
                 refs = " ".join(f"[{by_url[u]}]" for u in check["urls"])
@@ -299,11 +300,13 @@ def _document_lines(evidence, by_url):
                         lines.append(f"[{ref}] 页面声明另有版本，未据此认定为当前原件。")
             elif check["kind"] == "literal":
                 for point in check["points"]:
-                    lines.append(f"[{by_url[point['url']]}] {_clean(check['term'])}  字符 "
-                                 f"{point['start']}–{point['end']}  {_clean(point['excerpt'])}")
+                    key = by_url[point["url"]], point["start"], point["end"], point["excerpt"]
+                    spans.setdefault(key, []).append(check["term"])
                 if not check["points"]:
                     label = "同一页尚未核到" if assessment.get("required") == "body_text" else "指定文档内尚未核到"
                     lines.append(f"{label}  {_clean(check['term'])}")
+        for (ref, start, end, excerpt), terms in spans.items():
+            lines.append(f"[{ref}] {_clean('、'.join(terms))}  字符 {start}–{end}  {_clean(excerpt)}")
     return lines
 
 
@@ -358,9 +361,9 @@ def _direct_lines(evidence, citations, by_url):
     return lines
 
 
-def _passage_lines(passages, by_url):
+def _passage_lines(passages, by_url, *, supplemental=False):
     lines = []
-    lines += ["", "与问题相关的原文"]
+    lines += ["", "主题相关片段（不作为指定文字的依据）" if supplemental else "与问题相关的原文"]
     seen = {}
     for item in passages:
         index = by_url[item["url"]]
@@ -609,7 +612,8 @@ def render_brief(result: dict[str, Any]) -> str:
         if evidence.get("weak_matches"):
             lines.append(f"另有 {len(evidence['weak_matches'])} 条候选与提问重合不足两个词，保留地址，未读取。")
     if passages:
-        lines += _passage_lines(passages, by_url)
+        lines += _passage_lines(passages, by_url,
+                                supplemental=evidence.get("assessment", {}).get("required") == "body_text")
     elif (not evidence["direct"] and not catalogue.get("records") and "paper_lookup" not in result
           and evidence.get("assessment", {}).get("status") not in {"text_located", "document_terms_located"}):
         lines.append("没有定位到与查询词匹配的原文段落。")

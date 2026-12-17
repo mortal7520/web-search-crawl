@@ -95,8 +95,8 @@ def _destinations(text: str):
         yield link.start(), pos
 
 
-def locate_title(text: str, title: str, *, exact: bool = False) -> dict[str, str | int] | None:
-    """Find a literal mention outside URLs. Do not infer identity or independence."""
+def _mentions(text: str, title: str, exact: bool):
+    """Offsets of literal mentions outside URLs and link destinations."""
     links = _destinations(text)
     link = next(links, None)
     for match in re.finditer(re.escape(title), text, 0 if exact else re.I):
@@ -109,10 +109,51 @@ def locate_title(text: str, title: str, *, exact: bool = False) -> dict[str, str
             continue
         if not exact and end < len(text) and title[-1].isascii() and text[end].isalnum():
             continue
+        yield pos, end
+
+
+def locate_title(text: str, title: str, *, exact: bool = False) -> dict[str, str | int] | None:
+    """Find a literal mention outside URLs. Do not infer identity or independence."""
+    for pos, end in _mentions(text, title, exact):
         start = max(pos - 90, text.rfind("\n", 0, pos) + 1)
         stop = text.find("\n", end)
         stop = min(stop if stop >= 0 else len(text), end + 150)
         return {"start": start, "end": stop, "excerpt": scrub_credentials(text[start:stop])}
+    return None
+
+
+def shared_excerpt(text: str, terms: tuple[str, ...], query: str) -> dict | None:
+    """Prefer one short line containing all terms, close to the subject if possible."""
+    from heapq import merge
+
+    if not all(term in text for term in terms):
+        return None
+
+    def positions(term):
+        for start, end in _mentions(text, term, True):
+            yield start, end, term
+
+    subject = re.sub(r"(?i)(?:^|\s)site:\S+", "", query).strip()
+    names = {subject, ".".join(subject.split(".")[-2:])} - {""}
+    latest = {}
+    best = None
+    for start, end, term in merge(*(positions(t) for t in terms)):
+        latest[term] = (start, end)
+        if len(latest) < len(terms):
+            continue
+        left = min(p[0] for p in latest.values())
+        right = max(p[1] for p in latest.values())
+        if right - left > 512 or "\n" in text[left:right]:
+            continue
+        a = text.rfind("\n", max(0, left - 120), left) + 1 or max(0, left - 120)
+        b = text.find("\n", right, right + 120)
+        b = b if b >= 0 else min(len(text), right + 120)
+        rank = (not any(name in text[a:b] for name in names), right - left, left)
+        if best is None or rank < best[0]:
+            best = rank, a, b
+    if best:
+        _, a, b = best
+        return dict(start=a, end=b, excerpt=scrub_credentials(text[a:b]))
     return None
 
 

@@ -432,3 +432,19 @@ def test_exact_text_can_stop_or_trigger_scoped_search(monkeypatch):
     assert queries == ["site:sample.example calibration", 'site:sample.example calibration "phase shift"']
     assert data["evidence"]["assessment"]["supported_by"] == [URLS[1]]
     assert data["evidence"]["halt"] == "text_located"
+
+
+def test_joint_context_takes_priority_over_first_occurrence(monkeypatch):
+    body = ("Record.stat(mode=True)\n"
+            "Other(mode, flag)\n"
+            "Record.walk [link](https://test.example/mode/flag)\n"
+            "Record.walk(mode=False, flag=None)\n")
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=body, meta={"final_url": u}))
+    q = "package.Record.walk，正文必须包含“mode”和“flag”"
+    data = dr.deep_research(q, sources=URLS[:1])
+    checks = [c for c in data["evidence"]["assessment"]["checks"] if c["kind"] == "literal"]
+    assert len(checks) == 2
+    for c in checks:
+        point, = c["points"]
+        assert body[point["start"]:point["end"]] == point["excerpt"] == "Record.walk(mode=False, flag=None)"
+    assert "mode、flag  字符" in research(q, sources=URLS[:1], brief=True)
