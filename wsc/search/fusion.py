@@ -85,6 +85,10 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
         # titles use scripts outside the tokenizer. Require title agreement.
         titles = [" ".join(str(row.get("title") or "").split()) for row in uniq]
         snippets = [" ".join(str(row.get("snippet") or "").split()) for row in uniq]
+        urls = [urllib.parse.urlsplit(candidate_key(row["url"])) for row in uniq]
+        # Tracking tags may vary between copies. Never reorder, decode or
+        # case-fold other parameters, or replace the URL used to read a page.
+        params = [tuple(p for p in u.query.split("&") if not p.startswith("utm_")) for u in urls]
         for idx, r in enumerate(uniq):
             mh = RMinHash(num_perm=64, seed=42)
             toks = _tokenize_for_rensa(f"{r.get('title', '')} {r.get('snippet', '')}")
@@ -94,18 +98,22 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
                 for j in lsh.query(mh):
                     if titles[j] != titles[idx] or snippets[j] != snippets[idx]:
                         continue
+                    a, b = urls[idx], urls[j]
+                    if params[idx] != params[j] or (a.path != b.path and a.path.rstrip("/") == b.path.rstrip("/")):
+                        continue
                     if len(snippets[idx]) < 16:
                         # Weak title-only matches can share a display slot
                         # only when the same engines returned both paths
                         # on one origin. Preserve every parameterized URL.
                         if not r.get("sources") or r["sources"] != uniq[j].get("sources"):
                             continue
-                        a, b = (urllib.parse.urlsplit(row["url"]) for row in (r, uniq[j]))
                         if a.query or b.query or (a.scheme, a.netloc) != (b.scheme, b.netloc):
                             continue
                     duplicate = j
                     break
                 if duplicate is not None:
+                    # RRF votes belong to the exact URL. A shared snippet
+                    # must not let a mirror vote for a different page.
                     uniq[duplicate].setdefault("also_seen_at", []).append(r["url"])
                 else:
                     lsh.insert(idx, mh)
@@ -114,6 +122,8 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
                 kept.append(r)
         return kept
     except Exception:
+        for row in uniq:
+            row.pop("also_seen_at", None)
         return uniq
 
 

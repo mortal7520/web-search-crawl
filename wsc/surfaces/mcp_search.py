@@ -40,11 +40,13 @@ def read_url(url: str, engine: str = "auto", use_cache: bool = True) -> str:
 
 
 @mcp.tool()
-def research(query: str, limit: int = 6, rounds: int = 2, schema_version: int = 2) -> str:
-    """Multi-round iterative deep_loop research returning cited Markdown evidence (`schema_version=1|2`)."""
+def research(query: str, limit: int = 6, rounds: int = 2, schema_version: int = 2,
+             target: str = "", platform: str = "web") -> str:
+    """Return cited evidence. In v2, supply a target title or repository name and platform web or github to trace related passages."""
     from wsc.search.deep_research import deep_research
 
-    return _j(deep_research(query, limit=limit, rounds=rounds, schema_version=schema_version))
+    return _j(deep_research(query, limit=limit, rounds=rounds, schema_version=schema_version,
+                            target=target, platform=platform))
 
 
 @mcp.tool()

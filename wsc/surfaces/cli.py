@@ -80,6 +80,8 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--limit", type=int, default=6)
     pr.add_argument("--rounds", type=int, default=2)
     pr.add_argument("--schema-version", type=int, default=2)
+    pr.add_argument("--target", default="", help="Named target to look up separately if a plain query misses it")
+    pr.add_argument("--platform", choices=("web", "github"), default="web")
 
     pd = sub.add_parser("doc", help="Convert PDF/Image/Office/Media via pdf_oxide / RTX GPU OCR / isolated Docling / markitdown / yt-dlp")
     pd.add_argument("target")
@@ -253,7 +255,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "research":
         from wsc.search.deep_research import deep_research
 
-        res = deep_research(args.query, limit=args.limit, rounds=args.rounds, schema_version=args.schema_version)
+        res = deep_research(args.query, limit=args.limit, rounds=args.rounds, schema_version=args.schema_version,
+                            target=args.target, platform=args.platform)
         _dump(res)
         return 0 if res.get("ok") else 1
 

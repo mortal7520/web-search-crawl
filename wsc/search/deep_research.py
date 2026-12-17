@@ -47,7 +47,7 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    raw = f"v4|{q}|{plat}|{int(limit)}|{','.join(engines)}"
+    raw = f"v5|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -264,11 +264,11 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
     return query
 
 
-def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str) -> dict[str, Any]:
+def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str) -> dict[str, Any]:
     """Perform one bounded read. A link, failed redirect or partial body cannot be evidence."""
     page = (_read_version(version, timeout) if version
-            else fetch(url, timeout=timeout, respect_robots=True).to_dict())
-    page["markdown"] = (page.get("markdown") or "")[:6000]
+            else fetch(url, engine="http" if platform == "github" else "auto",
+                       timeout=timeout, respect_robots=True).to_dict())
     if not page.get("error") and 300 <= int(page.get("status") or 0) < 400:
         page["error"] = "unresolved_redirect"
     if _usable(page):
@@ -291,6 +291,8 @@ def deep_research(
     rounds: int = 2,
     schema_version: int = 2,
     timeout: float = 20.0,
+    target: str = "",
+    platform: str = "web",
 ) -> dict[str, Any]:
     """Multi-round iterative deep_loop research (`schema_version=1|2`): search -> concurrent fetch -> follow-up round -> cited dossier."""
     q = (query or "").strip()
@@ -299,14 +301,26 @@ def deep_research(
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
     fetch_budget = max(0, int(max_fetch))
-    task = Observation(q)
-    version = arxiv_version(q) if int(schema_version) > 1 and limit > 0 and is_module_enabled("search_oss") else ""
+    target = target.strip()
+    if platform not in {"web", "github"} or (int(schema_version) <= 1 and (target or platform != "web")):
+        return {"ok": False, "error": "unsupported_research_scope", "schema_version": schema_version}
+    if target and not re.fullmatch(r"[\w][\w. /+-]{0,149}", target):
+        return {"ok": False, "error": "invalid_target", "schema_version": schema_version}
+    if target and arxiv_version(q):
+        return {"ok": False, "error": "conflicting_version", "schema_version": schema_version}
+    task = Observation(q, target=target, platform=platform)
+    version = (arxiv_version(q) if not target and platform == "web" and int(schema_version) > 1
+               and limit > 0 and is_module_enabled("search_oss") else "")
     round_logs: list[dict[str, Any]] = []
     all_pages: list[dict[str, Any]] = []
     all_search_hits: list[dict[str, Any]] = []
-    cur_query = q
+    cur_query = f"{target} {q}" if target and target.casefold() not in q.casefold() else q
     last_search_err = ""
     sites = target_sites(q)
+    if platform == "github":
+        if any(not matches_site(site, ("github.com",)) for site in sites):
+            return {"ok": False, "error": "conflicting_site", "schema_version": schema_version}
+        sites = sites or ("github.com",)
 
     for ridx in range(1, n_rounds + 1):
         reuse = any(r["query"] == cur_query for r in round_logs)
@@ -319,7 +333,7 @@ def deep_research(
             # repeating a search or counting the same hits a second time.
             sres = {"ok": True, "stop_reason": "reused"}
         else:
-            sres = federated_search(cur_query, platform="web", limit=limit)
+            sres = federated_search(cur_query, platform=platform, limit=limit)
         s_ok = bool(sres.get("ok"))
         s_err = str(sres.get("error") or "")
         if not s_ok and s_err:
@@ -336,6 +350,9 @@ def deep_research(
                 task.offer(hit, cur_query, rank, ridx)
                 fresh.append(url)
         cap = fetch_budget if ridx == 1 else min(fetch_budget, max(1, fetch_budget // 2))
+        if target and ridx > 1 and not task.matches:
+            # Do not spend the remaining budget reading unrelated namesakes.
+            cap = min(cap, 1)
         hit_count = len(task.remaining()) if reuse else len(hits)
         to_fetch = task.plan(fresh, cap) if int(schema_version) > 1 else list(dict.fromkeys(fresh))[:cap]
         if reuse and not to_fetch:
@@ -343,19 +360,19 @@ def deep_research(
         fetched: list[dict[str, Any]] = []
         if to_fetch:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
-                pages = ex.map(lambda url: _read_candidate(url, timeout, sites, version), to_fetch)
+                pages = ex.map(lambda url: _read_candidate(url, timeout, sites, version, platform), to_fetch)
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested
                         if _usable(page):
                             task.observe(page, version)
-                        else:
-                            task.failed(requested)
+                    body = page.get("markdown") or ""
+                    page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
                     fetched.append(page)
         all_pages.extend(fetched)
-        if version and fetched and not task.originals:
+        if version and not task.originals:
             s_ok = False
-            last_search_err = s_err = fetched[0].get("error") or "unreadable_version"
+            last_search_err = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
         round_logs.append({
             "round": ridx,
             "query": cur_query,
@@ -368,10 +385,16 @@ def deep_research(
             "stop_reason": sres.get("stop_reason", ""),
             "fetched": len(fetched),
         })
-        if version:
+        if version or (target and (not fetch_budget or task.matches)):
             break
         if ridx < n_rounds:
-            cur_query = _derive_followup_query(q, fetched)
+            if target:
+                # Never remove filters or send terms from an untrusted page
+                # as operators. Narrow only a plain question to the supplied name.
+                if ridx == 1 and re.fullmatch(r"[\w][\w. +-]*", q):
+                    cur_query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
+            else:
+                cur_query = _derive_followup_query(q, fetched)
 
     any_round_ok = any(r["ok"] for r in round_logs)
 
@@ -420,4 +443,6 @@ def deep_research(
     }
     if not any_round_ok:
         out_v2["error"] = last_search_err or "all search rounds failed"
+    elif target and not task.matches:
+        out_v2.update(ok=False, error="target_not_found")
     return out_v2

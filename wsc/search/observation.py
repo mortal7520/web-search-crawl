@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.fusion import candidate_key, requested_title
 
 
@@ -27,8 +28,10 @@ def verify_version(page: dict[str, Any], version: str, url: str) -> bool:
 class Observation:
     """One research request, no cross-task state, no implicit link traversal."""
 
-    def __init__(self, query: str):
-        self.title = requested_title(query)
+    def __init__(self, query: str, *, target: str = "", platform: str = "web"):
+        self.title = requested_title(target or query)
+        self.target = target
+        self.platform = platform
         self.discovery: dict[str, dict[str, Any]] = {}
         self.targets: set[str] = set()
         self.seen: set[str] = set()
@@ -36,21 +39,28 @@ class Observation:
         self.originals: dict[str, dict[str, Any]] = {}
         self.matches: list[str] = []
         self.covered: set[str] = set()
-        self.alternatives: dict[str, list[str]] = {}
+        self.context: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _matches(self, url: str, title: str) -> bool:
+        if self.target and self.platform == "github":
+            # An owner/repo is more specific than a repository name. Neither
+            # proves ownership of a project with the same name.
+            match = re.fullmatch(r"https://github\.com/([\w.-]+/([\w.-]+))/?", url, re.I | re.ASCII)
+            return bool(match and self.target.casefold() in {v.casefold() for v in match.groups()})
+        return bool(self.title and " ".join(title.split()) == self.title)
 
     def offer(self, hit: dict[str, Any], query: str, rank: int, turn: int) -> None:
         url = str(hit["url"])
         sources = hit.get("sources") or ([hit["source"]] if hit.get("source") else [])
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
-        if hit.get("also_seen_at"):
-            self.alternatives[url] = hit["also_seen_at"]
-        if self.title and " ".join(str(hit.get("title") or "").split()) == self.title:
+        if self._matches(url, str(hit.get("title") or "")):
             self.targets.add(url)
-
-    def failed(self, url: str) -> None:
-        """A matching snippet is not evidence that the other page is broken."""
-        for other in self.alternatives.get(url, ()):
-            self.discovery.setdefault(other, {**self.discovery[url], "sources": [],
+        # A shared snippet is only a display grouping. Even a readable
+        # representative does not prove that all other pages are identical.
+        for other in hit.get("also_seen_at", ()):
+            if self.target and self._matches(other, str(hit.get("title") or "")):
+                self.targets.add(other)
+            self.discovery.setdefault(other, {"query": query, "rank": rank, "round": turn, "sources": [],
                                               "reason": "matching_snippet", "alternative_to": url})
 
     def remaining(self) -> list[str]:
@@ -72,9 +82,14 @@ class Observation:
                 self.discovery[url]["reason"] = reason
 
         if not self.matches:
-            exact = next((u for u in pending if u in self.targets), None)
+            exacts = [u for u in pending if u in self.targets]
+            exact = next((u for u in exacts if candidate_key(u) in self.links), None)
+            if not exact and exacts:
+                exact = exacts[0]
             if exact:
-                take(exact, "title_candidate")
+                take(exact, "target_candidate")
+                if candidate_key(exact) in self.links:
+                    self.discovery[exact]["linked_from"] = self.links[candidate_key(exact)]
         linked = next((u for u in pending if candidate_key(u) not in self.seen
                        and candidate_key(u) in self.links), None)
         if linked and len(chosen) < cap:
@@ -105,11 +120,30 @@ class Observation:
             return
         self.originals[key] = page
         self.covered.update(self.discovery[page["input_url"]]["sources"])
-        if version or (self.title and " ".join((page.get("title") or "").split()) == self.title):
+        if version or self._matches(url, str(page.get("title") or "")):
             self.matches.append(url)
         for link in page.get("links") or []:
             if isinstance(link, str):
-                self.links.setdefault(candidate_key(link), url)
+                dest = candidate_key(link)
+                if dest == key:
+                    continue
+                self.links.setdefault(dest, url)
+                if not self.target or not link or len(link) > 400:
+                    continue
+                # Keep a bounded witness before the ordinary 6000-character
+                # page preview is clipped. Do not send the URL to a fetcher.
+                text = page["markdown"]
+                match = re.search(re.escape(link) + r"""(?=$|[\s)\]>"'])""", text)
+                if not match:
+                    continue
+                pos = match.start()
+                if pos and text[pos - 1] not in " \t\r\n(<\"'":
+                    continue
+                start = max(text.rfind("\n", 0, pos) + 1, pos - 240)
+                end = text.find("\n", pos)
+                end = min(end if end >= 0 else len(text), pos + len(link) + 120)
+                self.context[url, dest] = {"start": start, "end": end,
+                                           "excerpt": scrub_credentials(text[start:end])}
 
     def summary(self, version: str, budget: int, rounds: list[dict[str, Any]]) -> dict[str, Any]:
         unread = self.remaining()
@@ -117,13 +151,20 @@ class Observation:
         for page in self.originals.values():
             url = page["url"]
             if url in self.matches:
-                direct.append({"url": url, "basis": "verified_version" if version else "title_only"})
+                basis = "verified_version" if version else "title_only"
+                if self.target and self.platform == "github":
+                    basis = "repository_name"
+                direct.append({"url": url, "basis": basis})
             referring = self.links.get(candidate_key(page["input_url"]))
             if referring and referring != url:
                 related.append({"from": referring, "to": url, "basis": "page_link"})
         gaps = []
         if version and not direct:
             gaps.append("version_unverified")
+        elif self.target and not direct:
+            gaps.append("target_not_found")
+        elif self.target and direct and (self.platform != "github" or "/" not in self.target):
+            gaps.append("identity_unverified")
         elif self.targets and not direct:
             gaps.append("title_unconfirmed")
         if any(r["pending_sources"] for r in rounds):
@@ -135,5 +176,19 @@ class Observation:
         if unread:
             gaps.append("unread_candidates")
         stop = ("no_fetch_budget" if not budget else "version_verified" if version and direct
+                else "name_matched" if self.target and direct
                 else "budget_reached" if unread else "no_more_candidates")
-        return {"direct": direct, "related": related, "gaps": gaps, "unread": unread, "stop": stop}
+        evidence = {"direct": direct, "related": related, "gaps": gaps, "unread": unread, "stop": stop}
+        if self.target:
+            # Only surface relationships between two successful reads. A
+            # mention is a discovery lead, never independent confirmation.
+            discoveries = []
+            for item in self.originals.values():
+                dest = candidate_key(item["input_url"])
+                for (origin, link), proof in self.context.items():
+                    if dest != link or item["url"] == origin:
+                        continue
+                    if (item["url"] in self.matches) != (origin in self.matches):
+                        discoveries.append({"from": origin, "to": item["url"], "basis": "page_link", **proof})
+            evidence.update(target=self.target, discoveries=discoveries)
+        return evidence
