@@ -69,3 +69,12 @@ def test_other_formats():
     d = note("# Atlas\n\nAtlas.export()[¶](#atlas.export)\n\nCaution\n\nNever proceed without checking the data.")
     assert d["signal"] == "precaution"
     assert note(DOC.replace("Atlas supports", "Other supports")) is None
+
+
+def test_after_code_requires_the_heading_name_in_the_warning():
+    text = "# Atlas — containers\n\n~~~\nexample\n~~~\n\nWarning\n\nLoading Atlas from an untrusted source is insecure."
+    result = note(text)
+    assert result["context_type"] == "heading" and result["signal"] == "source_trust"
+    assert result["context"]["excerpt"] == "# Atlas — containers"
+    assert note(text.replace("Loading Atlas", "Loading Neptune")) is None
+    assert note(text.replace("Warning", "## Neptune\n\nWarning")) is None

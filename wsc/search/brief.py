@@ -212,7 +212,8 @@ def render_brief(result: dict[str, Any]) -> str:
             "precaution": "先核对下列警告是否适用于你的场景，再决定是否采用。",
         }[note["signal"]]
         lines += ["", f"采用 {subject} 前值得核实的事", action]
-        for key, label in (("context", "原文场景"), ("qualification", "原文提醒")):
+        context = "章节标题" if note.get("context_type") == "heading" else "原文场景"
+        for key, label in (("context", context), ("qualification", "原文提醒")):
             p = note[key]
             lines.append(f"[{by_url[p['url']]}] {label}  字符 {p['start']}–{p['end']}  {_clean(p['visible'])}")
     if skipped := evidence.get("unmatched_reads"):

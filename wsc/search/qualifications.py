@@ -287,7 +287,7 @@ def other_scenario(text: str, point: dict, subjects: tuple[str, ...]) -> dict | 
 
 
 _NOTICE = re.compile(r"^(?:warning|caution|important|警告|重要|注意事项)[:：]?$", re.I)
-_RESTRICT = re.compile(r"\b(?:never|only|avoid|not|unsafe|lose|lost|risk)\b|切勿|不要|避免|丢失|风险", re.I)
+_RESTRICT = re.compile(r"\b(?:never|only|avoid|not|unsafe|insecure|untrusted|lose|lost|risk)\b|切勿|不要|避免|丢失|风险", re.I)
 
 
 def _decision_axis(body):
@@ -315,7 +315,7 @@ def decision_note(page: dict, question: str) -> dict | None:
     offsets = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", text)), len(text)]
     blocks = [t for t in parser.disable("inline").parse(text) if t.map and t.level == 0]
     inline = MarkdownIt("commonmark")
-    heading, context, best = set(), [], None
+    heading, context, best, title = set(), [], None, None
 
     def point(block):
         a, b = (offsets[n] for n in block.map)
@@ -331,6 +331,7 @@ def decision_note(page: dict, question: str) -> dict | None:
         row = point(block) if block.type in {"heading_open", "paragraph_open"} else None
         if block.type == "heading_open":
             heading = wanted.intersection(_terms(row["visible"])) if row else set()
+            title = row
             context = []
             continue
         if not row:
@@ -340,7 +341,7 @@ def decision_note(page: dict, question: str) -> dict | None:
             context.append(row)
             continue
         previous, context = context[-4:], []
-        if not heading or not previous or blocks[i+1].type != "paragraph_open":
+        if not heading or blocks[i+1].type != "paragraph_open":
             continue
         warning = point(blocks[i+1])
         if not warning or len(warning["visible"]) < 12:
@@ -348,6 +349,13 @@ def decision_note(page: dict, question: str) -> dict | None:
         body = warning["visible"]
         if not (_RESTRICT.search(body) or _LIMIT.search(body) or _CONDITION.search(body)):
             continue
+        # A code example breaks adjacency to prose. A warning can still
+        # explicitly name the leading identifier in the current heading.
+        if title and not names and i and blocks[i-1].type in {"fence", "code_block"}:
+            label = re.match(r"^#+\s+\x60?([^\W\d][\w-]{2,})\x60?(?:\s+[—–-]\s+|\s*$)", title["visible"])
+            if label and label[1].casefold() in heading.intersection(_terms(body)) and best is None:
+                best = (0, 0, 0), dict(subject=label[1], context=title, qualification=warning,
+                                      marker=row, signal=_decision_axis(body), context_type="heading")
         for lead in reversed(previous):
             if row["start"]-lead["start"] > 2000 or len(lead["visible"]) < 15:
                 continue
