@@ -218,6 +218,20 @@ def render_brief(result: dict[str, Any]) -> str:
                                  f"{point['start']}–{point['end']}  {_clean(point['excerpt'])}")
                 if not check["points"]:
                     lines.append(f"指定文档内尚未核到  {_clean(check['term'])}")
+    if "no_candidates" in evidence["gaps"]:
+        reasons = {"restricted": "访问受限", "failed": "调用失败", "filtered": "候选被过滤",
+                   "invalid_response": "返回格式无法识别", "unavailable": "当前不可用",
+                   "empty": "返回空列表", "off_scope": "均在限定范围外", "timeout": "超时",
+                   "pending": "提前收束时尚未返回", "deadline": "到时尚未返回", "skipped": "本轮跳过",
+                   "usable": "有候选但未入选"}
+        for turn in result["rounds"]:
+            groups = {}
+            for name, report in turn.get("source_reports", {}).items():
+                groups.setdefault(reasons.get(report["state"], "未返回候选，原因未知"), []).append(_clean(name))
+            if groups:
+                prefix = "缓存记录" if turn.get("cached") else "检索"
+                lines.append(f"第 {turn['round']} 轮{prefix}  " +
+                             "；".join(f"{label}（{'、'.join(names)}）" for label, names in groups.items()))
     if tracking:
         lines += ["", *_history_lines(tracking)]
     if note := evidence.get("decision_note"):
@@ -430,6 +444,7 @@ def render_brief(result: dict[str, Any]) -> str:
     gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
             "document_label_missing": "仅凭相关页面不能确认已找到指定文档。",
             "document_terms_missing": "尚未在同一份文档里核到所列文字。",
+            "no_candidates": "本次未获得可读候选，不能断定原文不存在。",
             "no_matching_passage": "已读网页未能定位匹配片段。",
             "read_failures": "部分或全部来源读取失败，不能据此排除相关内容。",
             "source_pool_partial": "未读完指定来源，结论只覆盖本次已读部分。",

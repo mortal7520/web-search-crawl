@@ -27,6 +27,7 @@ from wsc.search.papers import lookup_title, paper_title, same_title
 from wsc.search.provenance import declarations
 from wsc.search.planning import Decision, ResearchPlan, ResearchRequest, _derive_followup_query, _document_query
 from wsc.search.providers import (
+    ProviderRows,
     available_tier0_providers,
     is_cjk_query,
     matches_site,
@@ -58,7 +59,7 @@ def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
     version = "v8" if plat == "github" else "v6"
     if "directory" in engines:
         version = "v10"
-    raw = f"{version}|{q}|{plat}|{int(limit)}|{','.join(engines)}"
+    raw = f"{version}|reports1|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -72,6 +73,12 @@ def _in_scope(url: str, sites: tuple[str, ...]) -> bool:
         return False
 
 
+def _source_report(rows, accepted):
+    rejected = len(rows) - len(accepted)
+    state = "usable" if accepted else "off_scope" if rejected else getattr(rows, "state", "unknown")
+    return dict(state=state, accepted=len(accepted), off_scope=rejected, filtered=getattr(rows, "filtered", 0))
+
+
 def federated_search(
     query: str,
     *,
@@ -79,6 +86,7 @@ def federated_search(
     limit: int = 10,
     engines: tuple[str, ...] = _BASE_ENGINES + ("directory",),
     cache_ttl: float = 120.0,
+    skip_sources: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run parallel OSS + Tier-0 search with Bandit ordering, cooperative subprocess cancellation (zero exit hang), true Per-Source RRF, Rust `rensa`, and RTX Qwen3 rerank."""
     if not is_module_enabled("search_oss"):
@@ -100,11 +108,12 @@ def federated_search(
     if not index:
         engines = tuple(e for e in engines if e != "directory")
     ckey = _cache_key(q, canon, limit, engines)
-    use_disk_cache = cache_ttl > 0 and not os.environ.get("PYTEST_CURRENT_TEST")
+    use_disk_cache = not skip_sources and cache_ttl > 0 and not os.environ.get("PYTEST_CURRENT_TEST")
     if use_disk_cache and (cached := get_search_cache(ckey, max_age=cache_ttl)):
         return {**cached, "cached": True}
 
     sites = target_sites(q)
+    reports = {}
     if canon != "web":
         dom = str(meta.get("domain") or "")
         # Native social providers can have alternate domains. A generic
@@ -113,10 +122,14 @@ def federated_search(
             return [r for r in rows if _in_scope(r.get("url", ""), sites)
                     and (not domain or _in_scope(r.get("url", ""), (domain,)))]
 
-        raw = scoped(search_platform_cli(canon, q, limit), dom if canon == "github" else "")
+        rows = ProviderRows(state="skipped") if canon in skip_sources else search_platform_cli(canon, q, limit)
+        raw = scoped(rows, dom if canon == "github" else "")
+        reports[canon] = _source_report(rows, raw)
         if not raw:
             site_q = f"site:{dom} {q}" if dom else q
-            raw = scoped(search_ddgs(site_q, limit), dom)
+            rows = ProviderRows(state="skipped") if "ddgs" in skip_sources else search_ddgs(site_q, limit)
+            raw = scoped(rows, dom)
+            reports["ddgs"] = _source_report(rows, raw)
         deduped = fuse_and_deduplicate({canon: raw})
         ranked, rr = rerank(q, deduped, top_k=limit)
         if canon == "github":
@@ -124,7 +137,8 @@ def federated_search(
             lead = next((r for r in ranked if r.get("repo_match") and not r.get("is_fork")), None)
             if lead:
                 ranked = [lead, *(r for r in ranked if r is not lead)]
-        res = {"ok": True, "query": q, "platform": canon, "reranker": rr, "count": len(ranked), "results": ranked}
+        res = {"ok": True, "query": q, "platform": canon, "source_reports": reports,
+               "reranker": rr, "count": len(ranked), "results": ranked}
         if use_disk_cache and ranked:
             set_search_cache(ckey, res, ttl=cache_ttl)
         return res
@@ -136,8 +150,11 @@ def federated_search(
     if "tier0" in engines:
         for tname, tfn in available_tier0_providers():
             task_map[tname] = lambda _fn=tfn: _fn(q, limit)
+    # A provider may ignore site:. Filter a bounded pool before the display cut.
+    # Only widen the public DDGS and OpenSERP candidate lists, never the read budget.
+    depth = max(limit, 10) if sites and limit > 0 else limit
     if "ddgs" in engines:
-        task_map["ddgs"] = lambda: search_ddgs(q, limit)
+        task_map["ddgs"] = lambda: search_ddgs(q, depth)
     if "mcporter" in engines:
         task_map["mcporter:open-websearch"] = lambda: search_mcporter(q, limit, "open-websearch.search", cancel_event=cancel_ev)
     if "exa" in engines:
@@ -145,19 +162,23 @@ def federated_search(
     if "openserp" in engines:
         # Use one existing OpenSERP route, not a second copy of the same query.
         engine = "baidu" if re.search(r"[\u3400-\u9fff]", q) else "bing"
-        task_map["openserp"] = lambda: search_openserp(q, limit, engine=engine, cancel_event=cancel_ev)
+        task_map["openserp"] = lambda: search_openserp(q, depth, engine=engine, cancel_event=cancel_ev)
     if "tailnet" in engines:
         task_map["tailnet"] = lambda: search_tailnet_searxng(q, limit)
     if "firstparty" in engines:
-        if _CODE_INTENT_RE.search(q):
+        if _CODE_INTENT_RE.search(q) and (not sites or matches_site("github.com", sites)):
             task_map["firstparty:github"] = lambda: search_github(q, min(limit, 6), cancel_event=cancel_ev, source="firstparty:github")
-        if _PAPER_INTENT_RE.search(q):
+        if _PAPER_INTENT_RE.search(q) and (not sites or matches_site("arxiv.org", sites)):
             task_map["firstparty:arxiv"] = lambda: search_arxiv(q, min(limit, 6), cancel_event=cancel_ev)
 
+    for name in skip_sources:
+        if name in task_map:
+            del task_map[name]
+            reports[name] = {"state": "skipped"}
     bucket = "zh" if is_cjk_query(q) else "en"
     ordered_names = _BANDIT.rank_arms(list(task_map.keys()), bucket=bucket)
 
-    grouped, deduped, pending_sources, stop = _collect(task_map, ordered_names, sites, bucket, limit, cancel_ev)
+    grouped, deduped, pending_sources, stop = _collect(task_map, ordered_names, sites, bucket, limit, cancel_ev, reports=reports)
     ranked, rr = rerank(q, deduped, top_k=limit)
     ranked = preserve_title(q, deduped, ranked)
     if index:
@@ -183,6 +204,7 @@ def federated_search(
         "query": q,
         "platform": "web",
         "sources": list(grouped),
+        "source_reports": reports,
         "pending_sources": pending_sources,
         "stop_reason": stop,
         "reranker": rr,
@@ -199,24 +221,24 @@ def federated_search(
 
 def _collect(
     task_map: dict[str, Any], ordered_names: list[str], sites: tuple[str, ...],
-    bucket: str, limit: int, cancel_ev: threading.Event,
+    bucket: str, limit: int, cancel_ev: threading.Event, *, reports: dict | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[str], str]:
     """Collect in arrival order, sharing one deadline across all sources."""
     # A slow supplier must not hold the client open after cancellation.
-    done_q: queue.Queue[tuple[str, list[dict[str, Any]], float]] = queue.Queue()
+    done_q: queue.Queue = queue.Queue()
+    if reports is None:
+        reports = {}
 
     def _worker(name: str, fn: Any) -> None:
         t0 = time.perf_counter()
-        rows: list[dict[str, Any]] = []
         try:
-            rows = fn() or []
-            if sites:
-                # Apply before early completion: off-site hits must not crowd
-                # out the requested source, including on first-party routes.
-                rows = [r for r in rows if _in_scope(r.get("url", ""), sites)]
-        except Exception:
+            raw = fn()
+            rows = [r for r in raw if _in_scope(r.get("url", ""), sites)] if sites else raw
+            report = _source_report(raw, rows)
+        except Exception as exc:
             rows = []
-        done_q.put((name, rows, time.perf_counter() - t0))
+            report = _source_report(ProviderRows.failure(exc), rows)
+        done_q.put((name, rows, time.perf_counter() - t0, report))
 
     for name in ordered_names:
         threading.Thread(target=_worker, args=(name, task_map[name]), daemon=True).start()
@@ -233,11 +255,12 @@ def _collect(
         try:
             if wait <= 0:
                 raise queue.Empty
-            name, rows, elapsed = done_q.get(timeout=wait)
+            name, rows, elapsed, report = done_q.get(timeout=wait)
         except queue.Empty:
             stop = "overlap_cutoff" if grace else "timeout"
             break
         completed_arms.add(name)
+        reports[name] = report
         if bucket and not os.environ.get("PYTEST_CURRENT_TEST"):
             _BANDIT.record(name, bucket=bucket, rows=rows, elapsed_sec=elapsed)
         if rows:
@@ -260,6 +283,8 @@ def _collect(
                         deadline, grace = cutoff, True
     cancel_ev.set()
     pending_sources = [arm for arm in ordered_names if arm not in completed_arms]
+    for arm in pending_sources:
+        reports[arm] = {"state": "deadline" if stop == "timeout" else "pending"}
     if bucket and stop == "timeout" and not os.environ.get("PYTEST_CURRENT_TEST"):
         for arm in pending_sources:
             _BANDIT.record(arm, bucket=bucket, rows=[], elapsed_sec=14.0)
@@ -377,9 +402,10 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         cancel = threading.Event()
         jobs = {h: (lambda h=h, other=other: directory.companion_document(h, other, q, cancel))
                 for h, other in (missing, missing[::-1])}
-        groups, _, pending, _ = _collect(jobs, missing, scope, "", limit, cancel)
+        reports = {}
+        groups, _, pending, _ = _collect(jobs, missing, scope, "", limit, cancel, reports=reports)
         docs = [hit for h in missing for hit in groups.get(h, ())]
-        return {"ok": True, "results": docs, "sources": list(groups), "pending_sources": pending,
+        return {"ok": True, "results": docs, "sources": list(groups), "source_reports": reports, "pending_sources": pending,
                 "directory_status": "matched" if docs else "no_usable_match",
                 "stop_reason": "paired_indexes"}
     elif step.action == "reference_index":
@@ -401,6 +427,13 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         # Only the initial general search can use the title directory.
         # A cited-document lookup above replaces a whole search round.
         opts = {}
+        # Only suppress unavailable or explicitly restricted routes for this request.
+        # Cached failures and unexplained empty lists are not live availability signals.
+        blocked = {name for log in plan.task.rounds if not log.get("cached")
+                   for name, report in log.get("source_reports", {}).items()
+                   if report["state"] in {"unavailable", "restricted"}}
+        if blocked:
+            opts["skip_sources"] = tuple(sorted(blocked))
         if fresh:
             opts["cache_ttl"] = 0
         if (step.action != "discover" or not plan.request.budget or plan.task.target or plan.request.legacy or step.query != q):
@@ -691,6 +724,8 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
             "hits": hit_count,
             "reused": reuse,
             "pending_sources": sres.get("pending_sources", []),
+            **({"source_reports": sres["source_reports"], "cached": bool(sres.get("cached"))}
+               if "source_reports" in sres else {}),
             "stop_reason": sres.get("stop_reason", ""),
         }, hits, [index, *fetched] if ridx == 1 and registry else fetched)
         plan.checkpoint()

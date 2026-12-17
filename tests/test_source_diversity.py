@@ -104,3 +104,80 @@ def test_refinement_can_use_unread_originals_and_trace_landing(monkeypatch, fail
     assert citation["discovery"] == {"round": 1, "query": TITLE, "rank": 2, "sources": ["catalog"]}
     v1 = dr.deep_research(TITLE, schema_version=1, max_fetch=1)
     assert len(v1["fetched"]) == 1 and "input_url" not in v1["fetched"][0]
+
+
+def test_source_reports_separate_filtering_failures_and_empty_returns():
+    import json
+    from urllib.error import HTTPError
+    from wsc.search.providers import ProviderRows, clean_rows
+
+    def restricted():
+        raise HTTPError("private", 429, "private", {}, None)
+
+    tasks = {
+        "missing": lambda: ProviderRows(state="unavailable"),
+        "empty": lambda: ProviderRows(),
+        "unexplained": lambda: [],
+        "blocked": restricted,
+        "timed": lambda: (_ for _ in ()).throw(TimeoutError("private")),
+        "crash": lambda: (_ for _ in ()).throw(RuntimeError("private")),
+        "clean": lambda: clean_rows([dict(url="file:///private")], query="q", source="clean"),
+        "scope": lambda: [dict(url="https://publisher.example.org.fiction.test/private")],
+        "valid": lambda: [dict(url=SOURCE), dict(url="https://other.example/private")],
+    }
+    reports = {}
+    rows, _, pending, stop = dr._collect(tasks, list(tasks), ("publisher.example.org",), "en", 3,
+                                         threading.Event(), reports=reports)
+    assert stop == "complete" and not pending and list(rows) == ["valid"]
+    assert {k: v["state"] for k, v in reports.items()} == {
+        "missing": "unavailable", "empty": "empty", "unexplained": "unknown", "blocked": "restricted",
+        "timed": "timeout", "crash": "failed", "clean": "filtered", "scope": "off_scope", "valid": "usable"}
+    assert reports["clean"]["filtered"] == reports["valid"]["off_scope"] == 1
+    assert "private" not in json.dumps(reports)
+
+
+def test_followup_uses_live_availability_without_repeating_blocked_routes(monkeypatch):
+    from wsc.search.providers import ProviderRows
+    from wsc.search.brief import render_brief
+
+    calls = []
+    def unavailable(q, n, *args, **kw):
+        calls.append(q)
+        return ProviderRows(state="unavailable")
+
+    monkeypatch.setattr(dr, "available_tier0_providers", lambda: [])
+    for name in ("search_mcporter", "search_openserp", "search_tailnet_searxng", "search_ddgs"):
+        monkeypatch.setattr(dr, name, unavailable)
+    monkeypatch.setattr(dr, "rerank", lambda q, rows, top_k: (rows[:top_k], "test"))
+    monkeypatch.setattr(dr, "fetch", lambda *args, **kw: pytest.fail("no usable URL"))
+    monkeypatch.setattr(dr, "search_arxiv", lambda *a, **kw: pytest.fail("off-scope first party"))
+    q = "site:publisher.example.org TIDE-LOG survey"
+    first = dr.deep_research(q)
+    assert len(calls) == 5 and first["evidence"]["halt"] == "no_available_sources"
+    assert "当前不可用" in render_brief(first) and "no_candidates" in first["evidence"]["gaps"]
+
+    calls.clear()
+    attempted = []
+    def online(query, n):
+        attempted.append(query)
+        return ProviderRows([dict(url="https://other.example/")])
+    monkeypatch.setattr(dr, "search_ddgs", online)
+    second = dr.deep_research(q)
+    assert len(calls) == 4 and attempted == [q, "site:publisher.example.org TIDE-LOG"]
+    assert second["rounds"][1]["source_reports"]["openserp"]["state"] == "skipped"
+    assert "限定范围外" in render_brief(second)
+
+
+@pytest.mark.parametrize("engine", ["ddgs", "openserp"])
+def test_site_filter_precedes_display_cut_without_extra_reads(monkeypatch, engine):
+    calls = []
+    def search(q, n, **kw):
+        calls.append(n)
+        return [dict(url="https://off.example/"), dict(url=SOURCE)][:n]
+    monkeypatch.setattr(dr, "search_" + engine, search)
+    monkeypatch.setattr(dr, "rerank", lambda q, rows, top_k: (rows[:top_k], "test"))
+    d = dr.federated_search("site:publisher.example.org item", limit=1, engines=(engine,))
+    assert len(calls) == 1 and [r["url"] for r in d["results"]] == [SOURCE]
+    assert d["source_reports"][engine]["off_scope"] == 1
+    d = dr.federated_search("item", limit=1, engines=(engine,))
+    assert calls[-1] == 1 and d["count"] == 1

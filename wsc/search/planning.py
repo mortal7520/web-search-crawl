@@ -142,6 +142,8 @@ class ResearchPlan:
         gaps = evidence["gaps"]
         if task.failures:
             gaps.append("read_failures")
+        if any("source_reports" in log and not log["hits"] for log in task.rounds) and not task.discovery:
+            gaps.append("no_candidates")
         if self.request.sources and task.remaining():
             gaps.append("source_pool_partial")
         checks = task.checks
@@ -220,6 +222,10 @@ class ResearchPlan:
             return halt("no_read_budget")
         if count >= self.request.rounds:
             return halt("round_limit")
+        reports = logs[-1].get("source_reports", {})
+        if (not task.remaining() and not hits and reports and not logs[-1].get("cached")
+                and all(r["state"] in {"skipped", "unavailable", "restricted"} for r in reports.values())):
+            return halt("no_available_sources")
 
         cap = max(1, self.request.budget // 2)
         if count == 1 and task.catalogue.get("records"):

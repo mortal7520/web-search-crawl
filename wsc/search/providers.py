@@ -79,6 +79,22 @@ def matches_site(host: str, sites: tuple[str, ...]) -> bool:
     return any(site and (name == site or name.endswith("." + site)) for site in map(_domain, sites))
 
 
+class ProviderRows(list):
+    """List-compatible output. Never retain exceptions, response text or rejected URLs."""
+
+    def __init__(self, rows=(), *, state="", filtered=0):
+        super().__init__(rows)
+        self.filtered = filtered
+        self.state = state or ("usable" if self else "filtered" if filtered else "empty")
+
+    @classmethod
+    def failure(cls, exc):
+        code = getattr(exc, "code", None)
+        if code in (401, 403, 429):
+            return cls(state="restricted")
+        return cls(state="timeout" if isinstance(exc, TimeoutError) else "failed")
+
+
 def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform: str = "web") -> list[dict[str, Any]]:
     is_cjk = is_cjk_query(query)
     semantic_query = _SEARCH_OP_RE.sub(" ", query or "")
@@ -114,7 +130,7 @@ def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform:
                     if not q_tokens or not (q_tokens & sample_tokens):
                         continue
         out.append({"title": title, "url": scrub_credentials(url), "snippet": snippet, "source": source, "platform": platform})
-    return out
+    return ProviderRows(out, filtered=len(rows) - len(out))
 
 
 def _http_json_post(url: str, payload: dict[str, Any], headers: dict[str, str], *, timeout: float = 12.0) -> Any:
@@ -135,54 +151,54 @@ def _http_json_get(url: str, headers: dict[str, str], *, timeout: float = 12.0) 
 def search_tavily(query: str, limit: int) -> list[dict[str, Any]]:
     key = read_runtime_secret("TAVILY_API_KEY")
     if not key:
-        return []
+        return ProviderRows(state="unavailable")
     try:
         data = _http_json_post("https://api.tavily.com/search", {"api_key": key, "query": query, "max_results": limit}, {})
         return clean_rows(data.get("results") or [], query=query, source="tier0:tavily")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def search_brave(query: str, limit: int) -> list[dict[str, Any]]:
     key = read_runtime_secret("BRAVE_API_KEY")
     if not key:
-        return []
+        return ProviderRows(state="unavailable")
     try:
         qs = urllib.parse.urlencode({"q": query, "count": min(limit, 20)})
         data = _http_json_get(f"https://api.search.brave.com/res/v1/web/search?{qs}", {"X-Subscription-Token": key})
         items = ((data.get("web") or {}).get("results") or []) if isinstance(data, dict) else []
         return clean_rows(items, query=query, source="tier0:brave")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def search_serper(query: str, limit: int) -> list[dict[str, Any]]:
     key = read_runtime_secret("SERPER_API_KEY")
     if not key:
-        return []
+        return ProviderRows(state="unavailable")
     try:
         data = _http_json_post("https://google.serper.dev/search", {"q": query, "num": min(limit, 20)}, {"X-API-KEY": key})
         return clean_rows(data.get("organic") or [], query=query, source="tier0:serper")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def search_bocha(query: str, limit: int) -> list[dict[str, Any]]:
     key = read_runtime_secret("BOCHA_API_KEY")
     if not key:
-        return []
+        return ProviderRows(state="unavailable")
     try:
         data = _http_json_post("https://api.bochaai.com/v1/web-search", {"query": query, "count": min(limit, 20), "summary": True}, {"Authorization": f"Bearer {key}"})
         items = (((data.get("data") or {}).get("webPages") or {}).get("value") or []) if isinstance(data, dict) else []
         return clean_rows(items, query=query, source="tier0:bocha")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def search_perplexity(query: str, limit: int) -> list[dict[str, Any]]:
     key = read_runtime_secret("PERPLEXITY_API_KEY")
     if not key:
-        return []
+        return ProviderRows(state="unavailable")
     try:
         data = _http_json_post(
             "https://api.perplexity.ai/search",
@@ -190,21 +206,21 @@ def search_perplexity(query: str, limit: int) -> list[dict[str, Any]]:
             {"Authorization": f"Bearer {key}"},
         )
         return clean_rows(data.get("results") or [], query=query, source="tier0:perplexity")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def search_jina(query: str, limit: int) -> list[dict[str, Any]]:
     key = read_runtime_secret("JINA_API_KEY")
     if not key:
-        return []
+        return ProviderRows(state="unavailable")
     try:
         qs = urllib.parse.urlencode({"q": query})
         data = _http_json_get(f"https://s.jina.ai/?{qs}", {"Authorization": f"Bearer {key}"})
         items = (data.get("data") or []) if isinstance(data, dict) else []
         return clean_rows(items[:limit], query=query, source="tier0:jina")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def available_tier0_providers() -> list[tuple[str, Any]]:
@@ -227,8 +243,8 @@ def search_ddgs(query: str, limit: int) -> list[dict[str, Any]]:
 
         raw = list(DDGS().text(query, max_results=max(1, min(limit, 20))))
         return clean_rows(raw, query=query, source="ddgs")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def _safe_cli_query(query: str) -> str:
@@ -241,7 +257,7 @@ def search_openserp(query: str, limit: int, engine: str = "bing", cancel_event: 
     """Invoke `openserp.exe` directly and parse its JSON object `{"results": [...]}` properly (fixes greedy regex bug)."""
     exe = find_bin("openserp.exe", "openserp")
     if not exe or exe.lower().endswith((".cmd", ".bat")):
-        return []
+        return ProviderRows(state="unavailable")
     try:
         rc, out_b, _ = run_cmd(
             [exe, "search", engine, _safe_cli_query(query), "--limit", str(limit), "--log_level", "error"],
@@ -249,9 +265,9 @@ def search_openserp(query: str, limit: int, engine: str = "bing", cancel_event: 
             cancel_event=cancel_event,
         )
         if rc != 0:
-            return []
+            return ProviderRows(state="failed")
         txt = out_b.decode("utf-8", errors="replace").strip()
-        items: list[dict[str, Any]] = []
+        items = None
         try:
             obj = json.loads(txt)
             if isinstance(obj, dict) and isinstance(obj.get("results"), list):
@@ -265,9 +281,11 @@ def search_openserp(query: str, limit: int, engine: str = "bing", cancel_event: 
                 obj = json.loads(txt[start:])
                 if isinstance(obj, dict) and isinstance(obj.get("results"), list):
                     items = [x for x in obj["results"] if isinstance(x, dict)]
+        if items is None:
+            return ProviderRows(state="invalid_response")
         return clean_rows(items, query=query, source=f"openserp:{engine}")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def _mcporter_cmd() -> list[str] | None:
@@ -290,7 +308,7 @@ def search_mcporter(
     """Invoke `mcporter` directly via `node cli.js` (no `.cmd` RCE!) and pass Exa's required `objective` parameter."""
     base = _mcporter_cmd()
     if not base:
-        return []
+        return ProviderRows(state="unavailable")
     try:
         if "open-websearch" in tool:
             payload: dict[str, Any] = {"query": query, "limit": limit}
@@ -304,7 +322,7 @@ def search_mcporter(
             payload = {"query": query, "numResults": limit}
         rc, out_b, _ = run_cmd([*base, "call", tool, "--args", json.dumps(payload, ensure_ascii=False)], timeout=22.0, cancel_event=cancel_event)
         if rc != 0:
-            return []
+            return ProviderRows(state="failed")
         txt = out_b.decode("utf-8", errors="replace").strip()
         rows: list[dict[str, Any]] = []
         try:
@@ -312,6 +330,8 @@ def search_mcporter(
             items = obj.get("results") if isinstance(obj, dict) else obj
             if isinstance(items, list):
                 rows = [x for x in items if isinstance(x, dict)]
+            else:
+                return ProviderRows(state="invalid_response")
         except ValueError:
             # Exa often formats results as structured markdown blocks (`Title: ...`, `URL: https://...`, `Text: ...`)
             cur_title = ""
@@ -325,9 +345,11 @@ def search_mcporter(
                     cur_title = ""
                     if len(rows) >= limit:
                         break
+            if not rows:
+                return ProviderRows(state="invalid_response")
         return clean_rows(rows, query=query, source=f"mcporter:{tool}")
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def fetch_via_exa(urls: list[str], *, max_chars: int = 4000) -> str:
@@ -346,7 +368,7 @@ def fetch_via_exa(urls: list[str], *, max_chars: int = 4000) -> str:
 def search_github(query: str, limit: int, cancel_event: threading.Event | None = None, *, source: str = "gh_cli") -> list[dict[str, Any]]:
     exe = find_bin("gh.exe", "gh")
     if not exe or exe.lower().endswith((".cmd", ".bat")):
-        return []
+        return ProviderRows(state="unavailable")
     try:
         # gh quotes each argument separately. Keep user phrases together, but
         # do not turn every multi-term search into an exact phrase.
@@ -371,7 +393,7 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
                    "fullName,url,description,stargazersCount,isFork", *extra, "--", *terms]
             rc, out_b, _ = run_cmd(cmd, timeout=remaining, cancel_event=cancel_event)
             if rc != 0:
-                return []
+                return ProviderRows(state="failed")
             hits = json.loads(out_b.decode("utf-8", "replace"))
             rows = [{"title": r.get("fullName", ""), "url": r.get("url", ""),
                      "snippet": f"[stars:{r.get('stargazersCount', 0)}] {r.get('description') or ''}"}
@@ -386,8 +408,8 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
             return cleaned
 
         primary = search()
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
     if (source != "gh_cli" or limit <= 0 or any(
             t in {"AND", "OR", "NOT"} or not re.fullmatch(r"\w[\w.\-]*", t) for t in terms) or '"' in query):
         return primary
@@ -399,9 +421,9 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         try:
             expanded = search("--match", "name,description,readme")
         except Exception:
-            expanded = []  # Optional recall must not erase a successful search.
+            expanded = ProviderRows(state="failed")
         if not primary:
-            primary = expanded[:limit]
+            primary = expanded[:limit] if expanded else expanded
             name = name or repository_hint(terms, expanded)
         exact.extend(r for r in expanded if name and repository_matches(r["url"], name))
     if name:
@@ -424,7 +446,7 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
     merged = {}
     for row in [*front, *primary, *exact]:
         merged.setdefault(row["url"], row)
-    return list(merged.values())[:limit]
+    return list(merged.values())[:limit] if merged else primary
 
 
 def repository_matches(url: str, name: str) -> bool:
@@ -474,10 +496,10 @@ def search_arxiv(query: str, limit: int = 10, *, timeout: float = 12.0, cancel_e
             probe_rsc=False,
         )
         if not pg.ok() or (cancel_event is not None and cancel_event.is_set()):
-            return []
+            return ProviderRows(state="restricted" if pg.status in (401, 403, 429) else "failed")
         return parse_arxiv_atom(pg.markdown, query=q)
-    except Exception:
-        return []
+    except Exception as exc:
+        return ProviderRows.failure(exc)
 
 
 def parse_arxiv_atom(raw_xml: str, *, query: str) -> list[dict[str, Any]]:
@@ -506,11 +528,11 @@ def parse_arxiv_atom(raw_xml: str, *, query: str) -> list[dict[str, Any]]:
 def search_tailnet_searxng(query: str, limit: int) -> list[dict[str, Any]]:
     base = resolve_tailnet_endpoint("WSC_TAILNET_SEARXNG_URL")
     if not base:
-        return []
+        return ProviderRows(state="unavailable")
     qs = urllib.parse.urlencode({"q": query, "format": "json"})
     data = tailnet_get_json(f"{base}/search?{qs}", timeout=12.0)
-    if not data:
-        return []
+    if not data or not isinstance(data.get("results"), list):
+        return ProviderRows(state="failed")
     return clean_rows((data.get("results") or [])[:limit], query=query, source="tailnet:searxng")
 
 
