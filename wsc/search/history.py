@@ -44,6 +44,10 @@ def prepare(query, platform, target, sources, track, recall):
 
 def _points(evidence):
     seen = set()
+    if note := evidence.get("decision_note"):
+        for key, role in (("context", "additional"), ("qualification", "qualification")):
+            p = note[key]
+            yield p["url"], role, note["subject"], p
     for item in [*evidence.get("options", ()), evidence.get("applicability", {}), *evidence.get("manuals", ())]:
         for role in ("qualification", "capability"):
             if role in item:

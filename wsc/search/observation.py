@@ -16,7 +16,7 @@ from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
 from wsc.search.qualifications import (
-    aligned_items, compare_statements, comparison_subjects, other_scenario, side_by_side, statements,
+    aligned_items, compare_statements, comparison_subjects, decision_note, other_scenario, side_by_side, statements,
 )
 from wsc.search.sections import section_topic, topic_terms
 
@@ -480,6 +480,12 @@ class Observation:
             if any("qualification" in row and not row["qualification"]["topic_matches"] for row in rows):
                 gaps.append("option_topic_unverified")
         comparison = {} if self.subjects else compare_statements(self.statements, self.question)
+        if (not version and not self.subjects and not self.target and not self.catalogue
+                and self.platform in {"web", "supplied"}):
+            for page in self.originals.values():
+                if note := decision_note(page, self.question):
+                    evidence["decision_note"] = note
+                    break
         if comparison or (self.probe and not self.subjects):
             evidence["applicability"] = {"followup": self.probe, **comparison}
             if not comparison:

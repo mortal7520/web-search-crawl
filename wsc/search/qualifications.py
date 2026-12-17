@@ -10,7 +10,7 @@ from markdown_it import MarkdownIt
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.brief import _terms
-from wsc.search.sections import list_definitions, siblings, topic_terms
+from wsc.search.sections import _visible, list_definitions, siblings, topic_terms
 
 # Only explicit language qualifies. In particular "does not block" can be an
 # advantage. Negation alone does not tell us whether a claim is challenged.
@@ -284,6 +284,93 @@ def other_scenario(text: str, point: dict, subjects: tuple[str, ...]) -> dict | 
                     "heading": old, "other_heading": new, "shared": sorted(common),
                     "start": a, "end": b, "excerpt": text[a:b]}
     return None
+
+
+_NOTICE = re.compile(r"^(?:warning|caution|important|警告|重要|注意事项)[:：]?$", re.I)
+_RESTRICT = re.compile(r"\b(?:never|only|avoid|not|unsafe|lose|lost|risk)\b|切勿|不要|避免|丢失|风险", re.I)
+
+
+def _decision_axis(body):
+    """Choose a question to check. Do not answer it on behalf of the reader."""
+    if re.search(r"\b(?:untrusted|you trust|trusted sources?)\b|不受信任|可信来源", body, re.I):
+        return "source_trust"
+    if ((_LIMIT.search(body) and re.search(r"\b(?:all|every)\b|全部|所有", body, re.I))
+            or re.search(r"\b(?:partial|incomplete)\b|不完整", body, re.I)):
+        return "completeness"
+    if _CONDITION.search(body):
+        return "prerequisite"
+    return "precaution"
+
+
+def decision_note(page: dict, question: str) -> dict | None:
+    """Pair an operation with a publisher's nearby explicit warning, never a truth label."""
+    text = page["markdown"][:96000]
+    if not re.search(r"(?im)^[ *]*(?:warning|caution|important|警告|重要|注意事项)[*:： \r]*$", text):
+        return None
+    wanted = topic_terms(question) - _STOP
+    if not wanted or re.search(r"\d+(?:\.\d+)+|(?<!\w)v\d+\b|最新版|(?:^|\s)(?:-|NOT\s|OR\s)", question, re.I):
+        return None
+    names = set(re.findall(r"\b[a-z_]\w*\.[a-z_]\w*\b", re.sub(r"site:\S+", "", question.lower()), re.ASCII))
+    parser = MarkdownIt("commonmark")
+    offsets = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", text)), len(text)]
+    blocks = [t for t in parser.disable("inline").parse(text) if t.map and t.level == 0]
+    inline = MarkdownIt("commonmark")
+    heading, context, best = set(), [], None
+
+    def point(block):
+        a, b = (offsets[n] for n in block.map)
+        raw = text[a:b].rstrip()
+        if not raw or len(raw) > 900 or scrub_credentials(raw) != raw or a+len(raw) == 96000:
+            return None
+        visible = " ".join(_visible(inline, raw).split()).strip("*")
+        if not visible:
+            return None
+        return dict(url=page["url"], start=a, end=a+len(raw), excerpt=raw, visible=visible)
+
+    for i, block in enumerate(blocks[:-1]):
+        row = point(block) if block.type in {"heading_open", "paragraph_open"} else None
+        if block.type == "heading_open":
+            heading = wanted.intersection(_terms(row["visible"])) if row else set()
+            context = []
+            continue
+        if not row:
+            context = []
+            continue
+        if not _NOTICE.fullmatch(row["visible"]):
+            context.append(row)
+            continue
+        previous, context = context[-4:], []
+        if not heading or not previous or blocks[i+1].type != "paragraph_open":
+            continue
+        warning = point(blocks[i+1])
+        if not warning or len(warning["visible"]) < 12:
+            continue
+        body = warning["visible"]
+        if not (_RESTRICT.search(body) or _LIMIT.search(body) or _CONDITION.search(body)):
+            continue
+        for lead in reversed(previous):
+            if row["start"]-lead["start"] > 2000 or len(lead["visible"]) < 15:
+                continue
+            shared = heading.intersection(_terms(lead["visible"]), _terms(body))
+            if names and not names.issubset(set(re.findall(
+                    r"\b[a-z_]\w*\.[a-z_]\w*\b", (lead["visible"]+" "+body).lower(), re.ASCII))):
+                continue
+            # A Sphinx definition gives an explicit local subject even if
+            # the warning refers to the action without repeating its name.
+            definition = re.match(r"^([A-Za-z_]\w*)\.(\w+)\(", lead["visible"])
+            if definition and "[¶](#" in lead["excerpt"]:
+                if definition[1].casefold() not in heading:
+                    break
+                shared.add(definition[1].casefold())
+            if not shared:
+                continue
+            score = (len(wanted.intersection(_terms(body))), len(shared), len(wanted.intersection(_terms(lead["visible"]))))
+            if best is None or score > best[0]:
+                best = score, dict(subject=max(sorted(shared), key=len), context=lead, qualification=warning,
+                                   marker=row, signal=_decision_axis(body))
+            if definition:
+                break
+    return best[1] if best else None
 
 
 def limitation_query(query: str, observations: list[dict], subjects: tuple[str, ...] = ()) -> str:

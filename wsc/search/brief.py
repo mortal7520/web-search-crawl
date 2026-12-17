@@ -203,6 +203,18 @@ def render_brief(result: dict[str, Any]) -> str:
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
     if tracking:
         lines += ["", *_history_lines(tracking)]
+    if note := evidence.get("decision_note"):
+        subject = _clean(note["subject"])
+        action = {
+            "source_trust": "材料来自哪里，你能确认它可信吗？来源未核实前，不能只凭功能说明决定直接处理。",
+            "completeness": "你要求完整保留或覆盖吗？若有一项也不能漏，先逐项核对遗漏范围，再决定是否只用这个方案。",
+            "prerequisite": "你的使用环境满足原文列出的前提吗？条件未核实前，先保留替代方案。",
+            "precaution": "先核对下列警告是否适用于你的场景，再决定是否采用。",
+        }[note["signal"]]
+        lines += ["", f"采用 {subject} 前值得核实的事", action]
+        for key, label in (("context", "原文场景"), ("qualification", "原文提醒")):
+            p = note[key]
+            lines.append(f"[{by_url[p['url']]}] {label}  字符 {p['start']}–{p['end']}  {_clean(p['visible'])}")
     if skipped := evidence.get("unmatched_reads"):
         lines.append(f"另有 {len(skipped)} 次读取在抽样正文中匹配不足两个主题词，保留在 fetched 中。")
     if coverage := evidence.get("coverage"):
