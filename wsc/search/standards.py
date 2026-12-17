@@ -1,8 +1,10 @@
 """Locate a single, explicitly numbered section in an RFC Editor text edition."""
 from __future__ import annotations
 
+import csv
 import re
 from dataclasses import dataclass
+from http import HTTPStatus
 
 from wsc.kernel.net_guard import scrub_credentials
 
@@ -10,12 +12,50 @@ _NUMBER = r"[1-9][0-9]{0,4}(?:\.[0-9]{1,4}){0,7}"
 _REQUEST = re.compile(rf"RFC[ -]?([1-9][0-9]{{0,4}})\s*(?:§\s*|section\s+|第\s*)({_NUMBER})(?:\s*节)?"
                       r"(?=\s|[?？。,:，：]|$)", re.I | re.ASCII)
 _HEADING = re.compile(rf"^({_NUMBER}|Appendix [A-Z](?:\.[0-9]+)*)\.[ \t]+(\S[^\r\n]*)", re.M)
+REGISTRY = "https://www.iana.org/assignments/http-status-codes/http-status-codes-1.csv"
+
+
+def status_hint(query):
+    """Use the local HTTP vocabulary for routing only. Never search the registry with user text."""
+    if (len(query) > 300 or not re.search(r"(?i)(?<![a-z])https?(?![a-z])|网页|服务器|响应|状态码|接口|浏览器", query)
+            or re.search(r'(?i:RFC)|://|:\S|["“”]|(?:^|\s)-|\b(?:OR|NOT|AND)\b|比较|区别|对比', query)):
+        return None
+    codes = set(re.findall(r"(?<![0-9])([1-5][0-9]{2})(?![0-9])", query))
+    if codes and not re.search(r"(?i)(?:https?|status|状态码|响应码|错误码)\s*[:：]?\s*[1-5][0-9]{2}(?![.\d])", query):
+        return None
+    labels = {str(item.value) for item in HTTPStatus if " " in item.phrase and re.search(
+        r"(?<![a-z0-9])" + re.escape(item.phrase) + r"(?![a-z0-9])", query, re.I)}
+    found = codes | labels
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def resolve_status(page, code):
+    """Accept only a unique IANA row and a numeric RFC reference, never a URL from a cell."""
+    text = page["markdown"]
+    if len(text) > 65536 or not text.startswith("Value,Description,Reference"):
+        return None
+    rows = list(re.finditer(rf"^{code},[^\r\n]*", text, re.M))
+    if len(rows) != 1:
+        return None
+    row, = rows
+    try:
+        _, label, ref = next(csv.reader([row[0]], strict=True))
+    except (ValueError, csv.Error):
+        return None
+    m = re.fullmatch(rf"\[RFC ([1-9][0-9]{{0,4}})(?:, Section ({_NUMBER}))?\]", ref)
+    if not m or not re.fullmatch(r"[A-Za-z][A-Za-z -]{1,72}", label):
+        return None
+    proof = dict(url=REGISTRY, start=row.start(), end=row.end(), excerpt=row[0],
+                 archive_ref=page.get("body_sha") or page["meta"].get("archive_ref", ""))
+    return Standard(m[1], m[2] or "", code, label), proof
 
 
 @dataclass(frozen=True)
 class Standard:
     number: str
     section: str
+    code: str = ""
+    label: str = ""
 
     @property
     def url(self):
@@ -26,13 +66,20 @@ class Standard:
         if not header or header[1] != self.number:
             return {"error": "unverified_document"}
         headings = list(_HEADING.finditer(text))
-        matches = [m for m in headings if m[1] == self.section]
+        matches = [m for m in headings if not self.section or m[1] == self.section]
+        if self.code:
+            title = re.compile(rf"(?:The )?{self.code} (?:{re.escape(self.label)}|\({re.escape(self.label)}\))(?: Status Code)?", re.I)
+            matches = [m for m in matches if title.fullmatch(m[2].strip())]
+            # A top-level definition may be repeated in Security Considerations.
+            roots = [m for m in matches if "." not in m[1]]
+            if roots:
+                matches = roots
         if len(matches) != 1:
             return {"error": "unverified_section"}
         heading, = matches
         start = heading.start()
         end = next((m.start() for m in headings if m.start() > start and
-                    not m[1].startswith(self.section + ".")), len(text))
+                    not m[1].startswith(heading[1] + ".")), len(text))
         body = text[heading.end():end].rstrip()
         if not body.strip():
             return {"error": "empty_section"}

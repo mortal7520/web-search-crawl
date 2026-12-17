@@ -479,9 +479,18 @@ def deep_research(
 
     catalogue = {}
     work = locator = ""
-    standard = (standards.requested_section(q) if platform == "web" and not target and not version
-                and not sites and int(schema_version) == 2 and limit > 0 and fetch_budget
-                and is_module_enabled("search_oss") else None)
+    eligible = (platform == "web" and not target and not version and not sites and int(schema_version) == 2
+                and limit > 0 and fetch_budget and is_module_enabled("search_oss"))
+    standard = standards.requested_section(q) if eligible else None
+    registry = None
+    if eligible and not standard and min(limit, fetch_budget) >= 2 and (code := standards.status_hint(q)):
+        index = _read_candidate(standards.REGISTRY, timeout, (), "", "web", fresh=bool(track), exact=True)
+        index["input_url"] = standards.REGISTRY
+        all_pages.append(index)
+        if _usable(index) and (entry := standards.resolve_status(index, code)):
+            standard, registry = entry
+        else:
+            registry = {"url": standards.REGISTRY, "error": "unverified_reference"}
     if (not standard and fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
             and not target and not sites and not version and (title_query or "《" in q)
             and is_module_enabled("search_oss")):
@@ -586,6 +595,8 @@ def deep_research(
                     task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
                 fresh.append(url)
         cap = fetch_budget if ridx == 1 else min(fetch_budget, max(1, fetch_budget // 2))
+        if ridx == 1 and registry:
+            cap -= 1
         if ridx == 2 and catalogue.get("records"):
             # Reuse only unspent first-round reads within both original ceilings.
             cap = min(fetch_budget, cap + fetch_budget - len(all_pages))
@@ -650,7 +661,7 @@ def deep_research(
             "reused": reuse,
             "pending_sources": sres.get("pending_sources", []),
             "stop_reason": sres.get("stop_reason", ""),
-            "fetched": len(fetched),
+            "fetched": len(fetched) + int(ridx == 1 and bool(registry)),
         })
         if standard or version or (target and (not fetch_budget or task.matches)):
             break
@@ -706,6 +717,10 @@ def deep_research(
 
     any_round_ok = any(r["ok"] for r in round_logs)
     evidence = task.summary(version, fetch_budget, round_logs) if int(schema_version) > 1 else {}
+    if registry:
+        evidence["registry"] = registry
+        if "error" in registry:
+            evidence["gaps"].append("unverified_reference")
     if standard:
         if not task.originals:
             evidence["gaps"].append("section_unverified")
