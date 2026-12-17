@@ -146,3 +146,71 @@ def test_same_closed_request_on_all_entrances(routes, capsys, cap):
         assert result["evidence"]["unread"] == urls[cap:]
         assert result["rounds"][0]["read_limit"] == cap
         assert [row["url"] for row in result["citations"]] == urls[:cap]
+
+
+DOCUMENT = "https://survey.example/reports/ICE-LOG/"
+NOTE = "https://survey.example/news"
+QUESTION = "site:survey.example ICE-LOG albedo salinity"
+
+
+@pytest.mark.parametrize("case", ["ok", "denied", "wrong_title", "redirect", "links", "split"])
+def test_criteria_use_one_verified_landing(monkeypatch, case):
+    from wsc.search.brief import render_brief
+
+    asked = []
+    other = "https://survey.example/older/ICE-LOG/"
+    text = "x" * 6100 + "\nAn albedo measurement.\nReported salinity in summer."
+
+    def search(q, **kw):
+        asked.append(q)
+        urls = [NOTE] if len(asked) == 1 else [DOCUMENT, other] if case == "split" else [DOCUMENT]
+        return dict(ok=True, results=[dict(url=u, title="ICE-LOG", snippet="albedo salinity") for u in urls])
+
+    def read(u, **kw):
+        assert kw["respect_robots"]
+        if u == NOTE:
+            return Page(url=u, status=200, title="ICE-LOG", markdown="The summary mentions albedo and salinity.")
+        if case == "denied":
+            return Page(url=u, status=403, error="denied", markdown=text)
+        final = NOTE if case == "redirect" else u
+        body = text
+        if case == "links":
+            body = "See [albedo report](https://survey.example/salinity)."
+        if case == "split":
+            body = "An albedo measurement." if u == DOCUMENT else "Reported salinity in summer."
+        return Page(url=u, status=200, title="ICE-LOG-v2" if case == "wrong_title" else "ICE-LOG: Data",
+                    markdown=body, meta={"final_url": final})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research(QUESTION)
+    e = d["evidence"]
+    assert asked == [QUESTION, "site:survey.example ICE-LOG"]
+    assert "document_label" in d["rounds"][0]["pending_checks"]
+    assert "title_unconfirmed" not in e["gaps"]
+    if case == "ok":
+        assert e["halt"] == "document_terms_located"
+        assert not d["rounds"][-1]["pending_checks"]
+        for check in e["assessment"]["checks"][1:]:
+            point, = check["points"]
+            assert point["url"] == DOCUMENT and point["start"] > 6000
+            assert point["excerpt"] == text[point["start"]:point["end"]]
+        assert "同一页" in render_brief(d)
+    else:
+        assert e["assessment"]["status"] in {"candidate", "unresolved"}
+        assert d["rounds"][-1]["pending_checks"] and "尚未" in render_brief(d)
+        assert "document_terms_located" != e["halt"]
+
+
+def test_sufficient_observation_stops_without_spending_second_round(monkeypatch):
+    queries = []
+    def search(q, **kw):
+        queries.append(q)
+        return dict(ok=True, results=[dict(url=NOTE), dict(url=DOCUMENT)])
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, title="ICE-LOG",
+                                                         markdown="The albedo and salinity results."))
+    d = dr.deep_research(QUESTION, rounds=3, max_fetch=1)
+    assert queries == [QUESTION] and d["citations"][0]["url"] == DOCUMENT
+    assert d["evidence"]["halt"] == "document_terms_located"
+    assert d["evidence"]["unread"] == [NOTE]

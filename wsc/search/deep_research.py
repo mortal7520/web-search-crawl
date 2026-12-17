@@ -487,11 +487,19 @@ def deep_research(
         platform, n_rounds, title_query = "supplied", 1, ""
         fetch_budget = min(len(sources) if max_fetch is None else fetch_budget, max(0, limit))
 
+    document, terms = "", ()
+    if sites and not target and platform == "web" and int(schema_version) == 2 and not find:
+        reduced = _document_query(q)
+        if reduced != q:
+            document = next(w for w in reduced.split() if not w.lower().startswith("site:"))
+            terms = tuple(dict.fromkeys(w for w in q.split() if w.isalpha()))
+            if not (0 < len(terms) <= 12 and all(len(w) <= 64 for w in terms)):
+                document, terms = "", ()
     req = ResearchRequest(question=query.strip(), platform=platform, target=target, sites=tuple(sites),
                           limit=limit, rounds=n_rounds, budget=fetch_budget, timeout=timeout,
                           version=version, sources=tuple(sources or ()), schema_version=int(schema_version),
                           track=track, recall=recall, find=find, column=column, paper_title=title,
-                          title_query=title_query)
+                          title_query=title_query, document=document, terms=terms)
     return _execute(req, paper_reader)
 
 
@@ -613,6 +621,8 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
                                                    if isinstance(u, str) and _in_scope(u, scope)
                                                    and (not host or directory.manual(u, host))]}
                 task.offer(hit, cur_query, rank, ridx)
+                if req.document and plan.document_path(url):
+                    task.discovery[url]["document_hint"] = True
                 if host and sres.get("stop_reason") == "reference_index":
                     task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
                 fresh.append(url)
@@ -683,6 +693,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
             "pending_sources": sres.get("pending_sources", []),
             "stop_reason": sres.get("stop_reason", ""),
         }, hits, [index, *fetched] if ridx == 1 and registry else fetched)
+        plan.checkpoint()
     any_round_ok = any(r["ok"] for r in task.rounds)
     evidence = task.summary(version, fetch_budget) if int(schema_version) > 1 else {}
     if evidence:
@@ -735,7 +746,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
             evidence["gaps"].append("pdf_partial")
     if evidence:
         evidence["assessment"] = plan.assess(evidence)
-        if req.find:
+        if req.find or req.document:
             task.rounds[-1]["progress"] = evidence["assessment"]["status"]
     tracking = {}
     if track:

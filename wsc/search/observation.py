@@ -66,6 +66,7 @@ class Observation:
         self.readings: list[dict] = []
         self.failures: list[dict] = []
         self.last_hits: list[dict] = []
+        self.checks: list[dict] = []
         self.catalogue = catalogue or {}
         self.subjects = (comparison_subjects(query) if not target and platform in {"web", "supplied"}
                          and not catalogue else ())
@@ -261,7 +262,7 @@ class Observation:
                 self.discovery[url]["reason"] = reason
 
         if not self.matches:
-            exacts = [u for u in pending if u in self.targets]
+            exacts = [u for u in pending if u in self.targets or self.discovery[u].get("document_hint")]
             exact = next((u for u in exacts if candidate_key(u) in self.links), None)
             if not exact and exacts:
                 exact = exacts[0]

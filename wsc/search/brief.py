@@ -204,9 +204,20 @@ def render_brief(result: dict[str, Any]) -> str:
     if assessment := evidence.get("assessment"):
         labels = {"unresolved": "尚未核到所求内容。", "candidate": "找到候选，仍需核实是否为所求对象。",
                   "passages": "找到可回查的原文片段，尚未确认全部条件。",
+                  "document_terms_located": "同一页的地址和标题符合文档标识，已在该页定位所列文字。",
                   "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
                   "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
         lines.append(labels[assessment["status"]])
+        for check in assessment.get("checks", ()):
+            if check["kind"] == "document_label":
+                refs = " ".join(f"[{by_url[u]}]" for u in check["urls"])
+                lines.append(f"文档标识  {_clean(check['label'])}  {refs or '尚未在地址和标题中同时核到'}")
+            elif check["kind"] == "literal":
+                for point in check["points"]:
+                    lines.append(f"[{by_url[point['url']]}] {_clean(check['term'])}  字符 "
+                                 f"{point['start']}–{point['end']}  {_clean(point['excerpt'])}")
+                if not check["points"]:
+                    lines.append(f"指定文档内尚未核到  {_clean(check['term'])}")
     if tracking:
         lines += ["", *_history_lines(tracking)]
     if note := evidence.get("decision_note"):
@@ -417,6 +428,8 @@ def render_brief(result: dict[str, Any]) -> str:
                 lines.append(f"    [{by_url[h['from']]}] 字符 {h['start']} 的章节「{_clean(h['title'])}」"
                              "与此目录条目同题，未据此判定结论一致。")
     gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
+            "document_label_missing": "仅凭相关页面不能确认已找到指定文档。",
+            "document_terms_missing": "尚未在同一份文档里核到所列文字。",
             "no_matching_passage": "已读网页未能定位匹配片段。",
             "read_failures": "部分或全部来源读取失败，不能据此排除相关内容。",
             "source_pool_partial": "未读完指定来源，结论只覆盖本次已读部分。",

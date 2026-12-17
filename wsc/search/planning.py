@@ -5,8 +5,10 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from wsc.search import directory
+from wsc.search.aliases import locate_title
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.providers import is_cjk_query, repository_matches
@@ -47,6 +49,8 @@ class ResearchRequest:
     column: str = "full"
     paper_title: tuple[str, str | None] | None = None
     title_query: str = ""
+    document: str = ""
+    terms: tuple[str, ...] = ()
 
     @property
     def legacy(self):
@@ -64,6 +68,74 @@ class ResearchPlan:
     registry: bool = False
     allow_directory: bool = True
 
+    def document_path(self, url: str) -> bool:
+        label = self.request.document.casefold()
+        if not label:
+            return False
+        try:
+            path = unquote(urlsplit(url).path).rstrip("/").rsplit("/", 1)[-1]
+        except ValueError:
+            return False
+        return path.casefold() in {label, label + ".html", label + ".htm"}
+
+    def checkpoint(self) -> None:
+        """Publish the same checks to planning and delivery before previews are truncated."""
+        if self.request.legacy:
+            return
+        task = self.task
+        task.checks = self._checks()
+        task.rounds[-1]["pending_checks"] = [
+            c.get("term", c["kind"]) for c in task.checks if c["state"] != "observed"
+        ]
+
+    def _checks(self) -> list[dict]:
+        """Record exactly what was observed. A satisfied check does not verify the entire answer."""
+        req, task = self.request, self.task
+        checks = []
+
+        def check(kind, urls, *, candidate=False, **detail):
+            state = ("candidate" if candidate else "observed") if urls else "missing"
+            checks.append(dict(kind=kind, state=state, urls=list(urls), **detail))
+
+        if req.sources:
+            for source in req.sources:
+                route = task.landings.get(candidate_key(source))
+                check("source", [route["url"]] if route and route["input_url"] == source else [],
+                      input_url=source)
+        if req.target:
+            check("target", task.matches, candidate=req.platform != "github" or "/" not in req.target)
+        if self.standard_url:
+            check("section", [p["url"] for p in task.passages if not p.get("partial")])
+        elif self.version or req.find:
+            check("version", task.matches)
+            if req.find:
+                check("pdf_passage", [p["url"] for p in task.originals.values() if p["url"] not in task.matches
+                                      and task.discovery.get(p["url"], {}).get("sources") == ["arxiv_pdf"]])
+        elif req.document:
+            # Require the landed address AND a title label. A mention, a provider
+            # snippet, or a link to another document does not establish identity.
+            label = req.document
+            pages = []
+            for page in task.originals.values():
+                title = (page.get("title") or "").strip()
+                if (self.document_path(page["url"])
+                        and re.match(rf"{re.escape(label)}(?:$|[\s:：|])", title, re.I)):
+                    pages.append(page)
+            check("document_label", [p["url"] for p in pages], label=label)
+            # Never join half an answer from one landing to half from another.
+            best = []
+            for page in pages:
+                found = [(term, locate_title(page["markdown"], term)) for term in req.terms]
+                points = [dict(term=term, url=page["url"], **point) for term, point in found if point]
+                if len(points) > len(best):
+                    best = points
+            for term in req.terms:
+                points = [point for point in best if point["term"] == term]
+                check("literal", [p["url"] for p in points], term=term, points=points)
+        elif not req.target:
+            check("passage", [p["url"] for p in task.passages])
+        return checks
+
     def assess(self, evidence: dict) -> dict:
         """What did the run establish? Neither transport success nor a halt proves a match."""
         task = self.task
@@ -72,20 +144,31 @@ class ResearchPlan:
             gaps.append("read_failures")
         if self.request.sources and task.remaining():
             gaps.append("source_pool_partial")
+        checks = task.checks
         status = task.progress()
+        observed = {c["kind"] for c in checks if c["state"] == "observed"}
         if self.request.find:
-            status = "passage_located" if evidence.get("pdf", {}).get("ok") else "unresolved"
+            status = "passage_located" if "pdf_passage" in observed else "unresolved"
         elif self.standard_url or self.version or task.target:
             if not evidence["direct"]:
                 status = "unresolved"
-            elif self.standard_url and "section_partial" not in gaps:
+            elif "section" in observed:
                 status = "section_located"
-            elif self.version:
+            elif "version" in observed:
                 status = "version_located"
-            elif task.target and "identity_unverified" not in gaps:
+            elif "target" in observed:
                 status = "address_located"
             else:
                 status = "candidate"
+        elif self.request.document:
+            if checks[0]["state"] == "missing":
+                gaps.append("document_label_missing")
+                status = "unresolved"
+            elif any(c["state"] == "missing" for c in checks):
+                gaps.append("document_terms_missing")
+                status = "candidate"
+            else:
+                status = "document_terms_located"
         elif evidence.get("catalogue", {}).get("records"):
             status = "candidate"
         elif status == "unresolved" and task.originals:
@@ -93,8 +176,9 @@ class ResearchPlan:
         req = self.request
         required = ("pdf_passage" if req.find else "section" if self.standard_url else
                     "version" if self.version else "target" if req.target else
+                    "document_terms" if req.document else
                     "supplied_sources" if req.sources else "relevant_passages")
-        return {"status": status, "required": required, "platform": req.platform, "target": req.target,
+        return {"status": status, "checks": checks, "required": required, "platform": req.platform, "target": req.target,
                 "reads": len(task.readings), "failed_reads": len(task.failures),
                 "sites": list(self.request.sites), "source_count": len(self.request.sources),
                 "version": self.version, "round_limit": self.request.rounds,
@@ -128,8 +212,10 @@ class ResearchPlan:
             return halt("identifier_checked")
         if platform == "supplied":
             return halt("closed_pool")
-        if target and task.matches:
+        if target and task.matches and not logs[-1].get("pending_checks"):
             return halt("target_matched")
+        if self.request.document and not logs[-1]["pending_checks"]:
+            return halt("document_terms_located")
         if not self.request.budget or self.request.limit <= 0:
             return halt("no_read_budget")
         if count >= self.request.rounds:
@@ -148,6 +234,10 @@ class ResearchPlan:
                 return Decision("remaining", query, cap, self.request.sites)
             return Decision(action, query, cap, self.request.sites, **kwargs)
 
+        if self.request.document:
+            if any(self.document_path(u) for u in task.remaining()):
+                return Decision("remaining", q, cap, self.request.sites)
+            return search("document", _document_query(q))
         if target:
             query = logs[-1]["query"]
             if count == 1 and re.fullmatch(r"[\w][\w. ]*", q):
