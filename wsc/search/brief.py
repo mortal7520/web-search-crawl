@@ -111,6 +111,19 @@ def render_brief(result: dict[str, Any]) -> str:
     for turn in result["rounds"][1:]:
         if not turn["reused"]:
             lines.append(f"补查词  {_clean(turn['query'])}")
+    if evidence.get("alternate_titles"):
+        lines += ["", "跨语言线索（同一百科的语种链接，未独立核实）"]
+        for alias in evidence["alternate_titles"]:
+            lines.append(f"[{by_url[alias['from']]}] {alias['language']}  {_clean(alias['title'])}")
+        if not evidence["title_mentions"]:
+            lines.append("已读的其他页面中未定位到这个译名。")
+        for mention in evidence["title_mentions"]:
+            lines.append(f"[{by_url[mention['url']]}] 同名原文 {mention['start']}–{mention['end']}  {_clean(mention['excerpt'])}")
+        if evidence["differences"]:
+            lines += ["", "同名记录的字段差异（可能是不同对象或版本）"]
+            for diff in evidence["differences"]:
+                values = (f"[{by_url[v['url']]}] {_clean(v['value'])}" for v in diff["records"])
+                lines.append(f"{_clean(diff['title'])} · {_clean(diff['field'])}  " + "  /  ".join(values))
     if evidence["direct"]:
         basis = {"verified_version": "版本已核实", "repository_name": "仓库名相符", "title_only": "标题相符"}
         lines += ["", "目标核对"]

@@ -82,7 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--schema-version", type=int, default=2)
     pr.add_argument("--target", default="", help="Named target to look up separately if a plain query misses it")
     pr.add_argument("--platform", choices=("web", "github"), default="web")
-    pr.add_argument("--brief", action="store_true", help="Read a concise source brief with passage locations (v2)")
+    pr.add_argument("--brief", action="store_true", help="Read source passages, alternate titles and gaps (v2)")
 
     pd = sub.add_parser("doc", help="Convert PDF/Image/Office/Media via pdf_oxide / RTX GPU OCR / isolated Docling / markitdown / yt-dlp")
     pd.add_argument("target")

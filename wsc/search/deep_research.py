@@ -16,6 +16,7 @@ from typing import Any
 from wsc.fetch.router import fetch
 from wsc.kernel.cache import get_search_cache, set_search_cache
 from wsc.kernel.registry import is_module_enabled
+from wsc.search.aliases import language_titles
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import fuse_and_deduplicate, preserve_title, rerank
@@ -281,11 +282,14 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
     return query
 
 
-def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str) -> dict[str, Any]:
+def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str,
+                    question: str = "") -> dict[str, Any]:
     """Perform one bounded read. A link, failed redirect or partial body cannot be evidence."""
-    page = (_read_version(version, timeout) if version
-            else fetch(url, engine="http" if platform == "github" else "auto",
-                       timeout=timeout, respect_robots=True).to_dict())
+    if version:
+        return _read_version(version, timeout)
+    raw = fetch(url, engine="http" if platform == "github" else "auto",
+                timeout=timeout, respect_robots=True)
+    page = raw.to_dict()
     if not page.get("error") and 300 <= int(page.get("status") or 0) < 400:
         page["error"] = "unresolved_redirect"
     if _usable(page):
@@ -297,6 +301,8 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
             page["error"] = "unverified_final_url"
         else:
             page["url"] = final or page["url"]
+            if question and final and (names := language_titles(final, getattr(raw, "html", ""), question)):
+                page["language_titles"] = names
     return page
 
 
@@ -336,6 +342,9 @@ def deep_research(
     cur_query = f"{target} {q}" if target and target.casefold() not in q.casefold() else q
     last_search_err = ""
     sites = target_sites(q)
+    title_query = q if (int(schema_version) > 1 and platform == "web" and not target and not sites
+                        and re.fullmatch(r"[^\W_][\w '’·]{1,95}", q)
+                        and not re.search(r"\b(?:AND|OR|NOT)\b", q)) else ""
     if platform == "github":
         if any(not matches_site(site, ("github.com",)) for site in sites):
             return {"ok": False, "error": "conflicting_site", "schema_version": schema_version}
@@ -358,6 +367,12 @@ def deep_research(
         if not s_ok and s_err:
             last_search_err = s_err
         hits = list(sres.get("results") or []) if s_ok else []
+        if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
+            # A provider can ignore phrase matching. Keep the original pool
+            # available rather than spending a read on an unrelated page.
+            alias = task.aliases[0]["title"].casefold()
+            hits = [h for h in hits if alias in
+                    f"{h.get('title', '')} {h.get('snippet', '')} {urllib.parse.unquote(h.get('url') or '')}".casefold()]
         all_search_hits.extend(hits)
         fresh = []
         for rank, hit in enumerate(hits, 1):
@@ -383,7 +398,9 @@ def deep_research(
                 if not to_fetch:
                     break
                 allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
-                pages = ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform), to_fetch)
+                pages = list(ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform, title_query), to_fetch))
+                if title_query:
+                    task.register_titles([page for page in pages if _usable(page)])
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested
@@ -420,6 +437,8 @@ def deep_research(
                 # as operators. Narrow only a plain question to the supplied name.
                 if ridx == 1 and re.fullmatch(r"[\w][\w. ]*", q):
                     cur_query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
+            elif ridx == 1 and task.aliases:
+                cur_query = f'"{task.aliases[0]["title"]}"'
             elif ridx == 1 and not hits and s_ok and fetch_budget and limit > 0 and platform == "web":
                 cur_query = _document_query(q)
             else:
