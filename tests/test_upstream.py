@@ -30,6 +30,7 @@ def gh(monkeypatch):
 
     monkeypatch.setattr(providers, "find_bin", lambda *args: "gh.exe")
     monkeypatch.setattr(providers, "run_cmd", run)
+    monkeypatch.setattr(dr, "search_ddgs", lambda *args, **kw: [])
     monkeypatch.setattr(dr, "rerank", lambda q, rows, **kw: (rows[::-1], "reverse"))
     return calls, replies
 
@@ -92,3 +93,53 @@ def test_linked_namesake_requires_second_hit_and_read(gh, monkeypatch, indexed):
         assert "上游身份待核" in render_brief(data)
     else:
         assert not data["evidence"]["discoveries"] and "同名候选" not in render_brief(data)
+
+
+@pytest.mark.parametrize("primary", [["fork/InkMill"], [WRAPPER, "alt/inkmill-app"]])
+def test_non_fork_alternatives_survive_full_primary(gh, primary):
+    calls, replies = gh
+    replies[:] = [primary, [ROOT, "other/InkMill"]]
+    rows = providers.search_github(QUERY, 2)
+    assert len(calls) == 2
+    assert [r["title"] for r in rows] == [ROOT, "other/InkMill"]
+    assert all(r["repo_match"] == "name" for r in rows)
+
+
+def test_readme_can_reveal_the_project_family(gh):
+    _, replies = gh
+    replies[:] = [[], ["someone/docling-ui", "team/docling"]]
+    rows = providers.search_github("Docling document conversion", 1)
+    assert rows[0]["title"] == "team/docling" and rows[0]["repo_match"] == "name"
+
+
+def test_old_link_is_not_proof_of_a_transfer(gh, monkeypatch):
+    _, replies = gh
+    replies[1] = []
+    replies.append(["other/InkMill", ROOT, "authors/inkmill-library"])
+    old = BASE + "former/InkMill"
+
+    def read(url, **kw):
+        assert url in (BASE + WRAPPER, BASE + ROOT)
+        if url.endswith(WRAPPER):
+            return Page(url=url, status=200, markdown=f"Paper model uses [InkMill]({old})",
+                        links=[old], meta={"final_url": url})
+        return Page(url=url, status=200, markdown="InkMill supports paper conversion", meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    data = dr.deep_research(QUERY, platform="github", max_fetch=1)
+    assert [c["url"] for c in data["citations"]] == [BASE + WRAPPER, BASE + ROOT]
+    assert not data["evidence"]["direct"] and not data["evidence"]["discoveries"]
+    assert old in render_brief(data) and "地址关系未核实" in render_brief(data)
+
+
+def test_do_not_drop_a_version_to_follow_a_link(gh, monkeypatch):
+    calls, replies = gh
+    replies[1] = []
+
+    def read(url, **kw):
+        return Page(url=url, status=200, markdown="See the InkMill paper converter",
+                    links=[BASE + ROOT], meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    dr.deep_research(QUERY + " v2.1", platform="github", max_fetch=1)
+    assert all("v2.1" in cmd for cmd, _ in calls)

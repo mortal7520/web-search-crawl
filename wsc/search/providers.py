@@ -395,22 +395,26 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
     # A project-shaped token or repeated family of names is a lead, never proof of authorship.
     name = repository_hint(terms, primary)
     exact = [r for r in primary if name and repository_matches(r["url"], name)]
-    if len(terms) > 1 and (not primary or (name and not exact)):
+    if len(terms) > 1 and (not primary or (name and not any(not r.get("is_fork") for r in exact))):
         try:
             expanded = search("--match", "name,description,readme")
         except Exception:
             expanded = []  # Optional recall must not erase a successful search.
-        exact = [r for r in expanded if name and repository_matches(r["url"], name)]
         if not primary:
             primary = expanded[:limit]
+            name = name or repository_hint(terms, expanded)
+        exact.extend(r for r in expanded if name and repository_matches(r["url"], name))
     if name:
         for row in primary:
             row["repository_hint"] = name
         for row in exact:
             row.update(repository_hint=name, repo_match="name")
     # Preserve alternate owners; let the normal ranker choose between them.
-    front = [r for r in exact if not r.get("is_fork")][:1]
-    return list({r["url"]: r for r in [*front, *primary, *exact]}.values())[:limit]
+    front = [r for r in exact if not r.get("is_fork")]
+    merged = {}
+    for row in [*front, *primary, *exact]:
+        merged.setdefault(row["url"], row)
+    return list(merged.values())[:limit]
 
 
 def repository_matches(url: str, name: str) -> bool:

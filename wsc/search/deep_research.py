@@ -51,7 +51,7 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    version = "v7" if plat == "github" else "v6"
+    version = "v8" if plat == "github" else "v6"
     raw = f"{version}|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -326,6 +326,30 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
     return page
 
 
+def _linked_projects(hits: list[dict], name: str, references: list[str]) -> list[dict]:
+    """Only promote search results. Keep changed-owner hypotheses out of confirmed links."""
+    candidates = [h for h in hits if h.get("source") == "gh_cli" and repository_matches(h["url"], name)]
+    linked = [{**h, "repo_match": "linked_name", "repository_hint": name}
+              for h in candidates if candidate_key(h["url"]) in references]
+    if linked:
+        return linked
+    # A project may have moved. Look for a single candidate whose owner also
+    # publishes a related project in this same search. Never infer a redirect.
+    family = []
+    for hit in candidates:
+        if hit.get("is_fork"):
+            continue
+        prefix = hit["url"].rstrip("/").casefold()
+        if any(other.get("source") == "gh_cli" and not other.get("is_fork")
+               and other["url"].casefold().startswith(tuple(prefix + sep for sep in "-_."))
+               for other in hits):
+            family.append(hit)
+    if len(family) != 1:
+        return []
+    return [{**family[0], "repo_match": "same_owner_family", "repository_hint": name,
+             "unresolved_links": references[:3]}]
+
+
 def deep_research(
     query: str,
     *,
@@ -401,6 +425,7 @@ def deep_research(
         cur_query = catalogue["phrase"]
 
     linked_name = ""
+    references: list[str] = []
     for ridx in range(1, n_rounds + 1):
         reuse = any(r["query"] == cur_query for r in round_logs)
         if sources is not None:
@@ -422,11 +447,7 @@ def deep_research(
             last_search_err = s_err
         hits = list(sres.get("results") or []) if s_ok else []
         if linked_name and not reuse:
-            # An observed link alone cannot introduce a URL. Require a second
-            # hit from GitHub and only admit the referenced repository.
-            hits = [{**h, "repo_match": "linked_name", "repository_hint": linked_name}
-                    for h in hits if h.get("source") == "gh_cli" and repository_matches(h["url"], linked_name)
-                    and candidate_key(h["url"]) in task.links]
+            hits = _linked_projects(hits, linked_name, references)
         if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
             # A provider can ignore phrase matching. Keep the original pool
             # available rather than spending a read on an unrelated page.
@@ -501,18 +522,19 @@ def deep_research(
                 if ridx == 1 and re.fullmatch(r"[\w][\w. ]*", q):
                     cur_query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
             elif platform == "github" and (linked_name or (hits and hits[0].get("repository_hint"))):
-                # Never send a term from the page. Reuse the original pool unless
-                # an already read project points to a missing, named repository.
+                # Only use the user's term. Do not strip version numbers or
+                # qualifiers to look up a bare name. A page cannot add a URL.
                 name = linked_name or hits[0]["repository_hint"]
+                linked_name = ""
+                cur_query = q
                 if (ridx == 1 and fetch_budget and name in q.split()
                         and re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]{2,99}", name)
-                        and any(repository_matches(u, name) and u not in task.seen
-                                and u not in task.discovery for u in task.links)):
-                    linked_name = name
-                    cur_query = f"{name} in:name"
-                else:
-                    linked_name = ""
-                    cur_query = q
+                        and all(t == name or t.isalpha() for t in q.split())
+                        and not any(repository_matches(u, name) for u in task.discovery)):
+                    references = [u for u in task.links if repository_matches(u, name)]
+                    if references:
+                        linked_name = name
+                        cur_query = f"{name} in:name"
             elif (catalogue.get("criteria") or catalogue.get("phrase") or catalogue.get("more")
                   or len(catalogue.get("records", ())) > 1):
                 # An unrelated title can turn an artwork into a book or a
