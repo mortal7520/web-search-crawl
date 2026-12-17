@@ -153,6 +153,11 @@ class Observation:
                 start = max(text.rfind("\n", 0, pos) + 1, pos - 240)
                 end = text.find("\n", pos)
                 end = min(end if end >= 0 else len(text), pos + len(link) + 120)
+                # A standalone navigation link or linked logo establishes a
+                # route, not a passage explaining the relationship.
+                line = text[start:end].strip()
+                if line == link or (line.startswith("[") and line.endswith("](" + link + ")")):
+                    continue
                 self.context[url, dest] = {"start": start, "end": end,
                                            "excerpt": scrub_credentials(text[start:end])}
 

@@ -114,7 +114,8 @@ def test_ordinary_question_replans_from_body_within_one_round(monkeypatch, revis
             "https://archive.example/data?v=A", "https://archive.example/data?v=a"]
     rows = [dict(url=u, source="index") for u in urls]
     cited = urls[2 if revision == "A" else 3]
-    source = "摘要" * 3200 + "\n[原始观测](" + cited + ")，仅适用于低潮。"
+    logo = "[![Publisher](https://news.example/logo)](" + urls[1] + ")\n"
+    source = logo + "摘要" * 3200 + "\n[原始观测](" + cited + ")，仅适用于低潮。"
     calls = []
 
     def read(url, **kw):
