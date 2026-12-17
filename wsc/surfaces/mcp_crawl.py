@@ -189,6 +189,8 @@ def crawl_doc(target: str, deep: bool = False, ocr: bool = False, max_chars: int
     """Convert documents or media. Use find for a case-sensitive local PDF phrase (first 50 pages or one 1-based page, column full/left/right)."""
     from wsc.store.docs_media import convert_document, fetch_media_meta
 
+    if target.lower().startswith("file:"):
+        return _j({"ok": False, "error": "blocked_path: use a local path inside the allowed roots"})
     if target.startswith(("http://", "https://")):
         if find is not None or page is not None or column != "full":
             return _j({"ok": False, "error": "find_requires_local_pdf_text_layer"})

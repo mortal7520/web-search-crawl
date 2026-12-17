@@ -1,5 +1,6 @@
 """Evidence bounds, access checks, and temporary, original two-column fixtures."""
 
+import hashlib
 import json
 from unittest.mock import MagicMock
 
@@ -32,6 +33,7 @@ def test_partial_coverage_and_empty_text_never_claim_absence():
     pages = [_sheet(" ")] * 50 + [_sheet("needle")]
     result = locate(pages, "needle", None, "full")
     assert result["truncated"] and result["processed_pages"] == 50
+    assert result["empty_pages"] == list(range(1, 51))
     assert not result["ok"] and result["error"] == "no_extractable_text"
     assert locate(pages, "needle", 51, "full")["matches"][0]["page"] == 51
     for number in (0, -1, 52):
@@ -42,21 +44,63 @@ def test_partial_coverage_and_empty_text_never_claim_absence():
         locate(pages, " ", 1, "full")
 
 
-def test_lookup_does_not_open_remote_or_out_of_root_files(monkeypatch, tmp_path):
+def test_excerpt_bounds_and_digest_cover_the_selected_text():
+    raw = "前" * 107 + "Needle" + "后" * 400
+    result = locate([_sheet(raw)], "Needle", None, "full")
+    hit, = result["matches"]
+    assert (hit["excerpt_start"], hit["excerpt_end"]) == (107 - 96, 113 + 384)
+    assert result["markdown"].split("\n", 1)[1] == raw[11:497]
+    assert hit["text_sha256"] == hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    assert result["empty_pages"] == []
+
+
+@pytest.fixture
+def two_pages(tmp_path):
+    import pdf_oxide
+
+    path = tmp_path / "two sheets.pdf"
+    (pdf_oxide.DocumentBuilder()
+        .page(600, 740).at(30, 580).text("Old form. Do not cite.")
+        .at(330, 580).text("New form. Use sheet 19.").done()
+        .page(600, 740).at(30, 560).text("New form. Use sheet 23.").done()
+        .save(str(path)))
+    return path
+
+
+def test_lookup_does_not_open_remote_or_out_of_root_files(monkeypatch, tmp_path, two_pages, capsys):
     from wsc.surfaces.cli import main
 
-    monkeypatch.setenv("WSC_DOC_ROOTS", str(tmp_path / "allowed"))
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    monkeypatch.setenv("WSC_DOC_ROOTS", str(allowed))
     monkeypatch.setattr(docs_media, "run_cmd", lambda *a, **kw: pytest.fail("unexpected process"))
     monkeypatch.setattr(docs_media, "fetch_media_meta", lambda *a, **kw: pytest.fail("unexpected network"))
-    blocked = tmp_path / "outside.pdf"
-    blocked.touch()
-    assert "blocked_path" in json.loads(crawl_doc(str(blocked), find="x"))["error"]
+    for target in (str(two_pages), str(allowed / ".." / two_pages.name), two_pages.as_uri()):
+        assert "blocked_path" in json.loads(crawl_doc(target, find="x"))["error"]
     url = "https://example.org/question.pdf"
-    assert not json.loads(crawl_doc(url, find="x"))["ok"]
+    expected = "find_requires_local_pdf_text_layer"
+    assert json.loads(crawl_doc(url, find="x"))["error"] == expected
     assert main(["doc", url, "--find", "x"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == expected
     for kw in ({"find": ""}, {"find": " "}, {"page": 0}, {"find": "long" * 70},
-               {"find": "x", "column": "both"}, {"find": "x", "ocr": True}, {"find": "x", "deep": True}):
-        assert not docs_media.convert_document(blocked, **kw)["ok"]
+               {"find": "x", "column": "both"}):
+        assert docs_media.convert_document(two_pages, **kw)["error"] == "invalid_pdf_lookup"
+    for mode in ("ocr", "deep"):
+        assert docs_media.convert_document(two_pages, find="x", **{mode: True})["error"] == expected
+
+
+def test_lookup_resolves_symlink_before_root_check(monkeypatch, tmp_path, two_pages):
+    root = tmp_path / "allowed"
+    root.mkdir()
+    link = root / "alias.pdf"
+    try:
+        link.symlink_to(two_pages)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating symbolic links requires a Windows privilege")
+        raise
+    monkeypatch.setenv("WSC_DOC_ROOTS", str(root))
+    assert "blocked_path" in json.loads(crawl_doc(str(link), find="x"))["error"]
 
 
 def test_worker_timeout_never_falls_back_to_unbounded_conversion(monkeypatch, tmp_path):
@@ -71,19 +115,12 @@ def test_worker_timeout_never_falls_back_to_unbounded_conversion(monkeypatch, tm
     assert not result["ok"] and result["error"] == "pdf_lookup_timeout"
 
 
-def test_cli_and_mcp_search_two_page_pdf(tmp_path, monkeypatch, capsys):
+def test_cli_and_mcp_search_two_page_pdf(tmp_path, monkeypatch, capsys, two_pages):
     from wsc.surfaces.cli import main
 
     pytest.importorskip("pypdfium2")
-    import pdf_oxide
-
     monkeypatch.setenv("WSC_DOC_ROOTS", str(tmp_path))
-    path = tmp_path / "two sheets.pdf"
-    (pdf_oxide.DocumentBuilder()
-        .page(600, 740).at(30, 580).text("Old form. Do not cite.")
-        .at(330, 580).text("New form. Use sheet 19.").done()
-        .page(600, 740).at(30, 560).text("New form. Use sheet 23.").done()
-        .save(str(path)))
+    path = two_pages
     assert main(["doc", str(path), "--find", "New form", "--column", "right", "--page", "1"]) == 0
     cli = json.loads(capsys.readouterr().out)
     mcp = json.loads(crawl_doc(str(path), find="New form", column="right", page=1))
