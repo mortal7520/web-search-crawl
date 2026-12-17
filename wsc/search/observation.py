@@ -160,13 +160,21 @@ class Observation:
         # A preferred display URL may refer to a different edition. Keep a
         # directly relevant cited passage ahead of such a hint.
         references = {key for _, key in self.context}
-        terms = set(_terms(self.question[:512]))
-        relevant = {key for (_, key), ctx in self.context.items()
-                    if terms.intersection(_terms(ctx["excerpt"]))}
+        subject = self.question[:512]
+        if self.probe:
+            subject = re.sub(r"(?i)(?:^|\s)site:\S+", " ", subject)
+        terms = set(_terms(subject))
+        relevant = {}
+        for (_, key), ctx in self.context.items():
+            count = len(terms.intersection(_terms(ctx["excerpt"])))
+            if count:
+                relevant[key] = max(count, relevant.get(key, 0))
 
         def linked_to(keys):
-            return next((u for u in pending if candidate_key(u) not in self.seen
-                         and candidate_key(u) in keys), None)
+            candidates = (u for u in pending if candidate_key(u) not in self.seen and candidate_key(u) in keys)
+            if self.probe and keys is relevant:
+                return max(candidates, key=lambda u: relevant[candidate_key(u)], default=None)
+            return next(candidates, None)
 
         if self.origins and len(chosen) < cap and self.platform == "web" and not self.target:
             upstream = preferred(self.origins, pending, self.seen)

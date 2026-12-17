@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from bisect import bisect_right
 from contextlib import closing
 
 from markdown_it import MarkdownIt
@@ -17,7 +18,7 @@ _LIMIT = re.compile(
     r"|cannot|can't|unsupported|not (?:available|supported|compatible|allowed|suitable)"
     r"|only (?:works?|supports?|available|applies)|incompatible|must not)\b"
     r"|不支持|无法|不能|不可用|不适用|不兼容|仅支持|仅适用于|不得|只能", re.I)
-_CONTRAST = re.compile(r"\b(?:whereas|but) [^.!?]{1,100}\b(?:does|do|is|are) not[.!?]?$", re.I)
+_CONTRAST = re.compile(r"\b(?:whereas|but) [^.!?]{1,100}\b(?:does|do|is|are) not(?: yet| currently| today)?[.!?]?$", re.I)
 _CONDITION = re.compile(r"\b(?:requires?|must|unless|except when|only if)\b|必须|需要|除非|仅当", re.I)
 _CAPABILITY = re.compile(
     r"\b(?:supports?|(?:are|is) available (?:on|for)|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
@@ -58,11 +59,24 @@ def _matches(terms: set[str], sentences: list[tuple]) -> list[set[str]]:
     return matched
 
 
+def _non_prose(text: str) -> tuple[list[int], list[int]]:
+    """Offsets of headings and code. Block parsing does not render or execute markup."""
+    lines = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", text)), len(text)]
+    starts, ends = [], []
+    for block in MarkdownIt("commonmark").disable("inline").parse(text):
+        if block.type in {"heading_open", "fence", "code_block", "html_block"} and block.map:
+            starts.append(lines[block.map[0]])
+            ends.append(lines[block.map[1]])
+    return starts, ends
+
+
 def statements(text: str, query: str) -> dict:
     """Shortlist relevant passages per role and page with original text offsets."""
     terms, ids = _subject(query)
     if not terms:
         return {}
+    text = text[:96000] if len(text) <= 96000 else text[:96000].rpartition("\n")[0]
+    starts, ends = _non_prose(text)
     choices: dict[str, list] = {}
     sentences = []
     parser = None
@@ -71,6 +85,9 @@ def statements(text: str, query: str) -> dict:
         a, b = start, boundary.start()
         start = boundary.end()
         if not 12 <= b - a <= 600:
+            continue
+        last = bisect_right(starts, b - 1) - 1
+        if last >= 0 and ends[last] > a:
             continue
         raw = text[a:b]
         visible = " ".join(raw.split())
@@ -94,7 +111,7 @@ def statements(text: str, query: str) -> dict:
             continue
         sentences.append((a, b, visible, role, strength))
     for (a, b, _, role, strength), matched in zip(sentences, _matches(terms, sentences), strict=True):
-        if len(matched) < 2 and not (matched & ids and (strength == 3 or len(terms) == 1)):
+        if len(matched) < 2 and not (matched & ids and (role == "qualification" or len(terms) == 1)):
             continue
         if scrub_credentials(text[a:b]) != text[a:b]:
             continue
@@ -140,9 +157,10 @@ def compare_statements(observations: list[dict], query: str) -> dict:
                 continue
             # A direct comparison or a requirement with an explicit downside
             # conveys more than a bare prerequisite. Only use visible prose.
-            score = (limit["signal"] == "contrast", limit["signal"] == "exclusion",
-                     len(common), len(claim["matched"]), local)
+            score = (len(common) >= 3, limit["signal"] == "contrast", len(common),
+                     limit["signal"] == "exclusion", len(claim["matched"]), local)
             if score > best:
                 best = score
-                result = {"capability": claim, "qualification": limit, "shared_terms": sorted(common)}
+                result = {"capability": claim, "qualification": limit, "shared_terms": sorted(common),
+                          "identifier_only": len(common) == 1}
     return result

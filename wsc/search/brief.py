@@ -175,6 +175,8 @@ def render_brief(result: dict[str, Any]) -> str:
             lines.append(f"[{by_url[part['url']]}] {label}  字符 {part['start']}–{part['end']}  {_clean(part['excerpt'])}")
         if check["capability"]["url"] == check["qualification"]["url"]:
             lines.append("两段出自同一页面。")
+        if check.get("identifier_only"):
+            lines.append("只有一个名称或编号重合，请核对这条限制是否适用于所问功能。")
     if evidence.get("source_traces"):
         lines += ["", "页面标注的出处（不能据此断定首发或作者）"]
         names = {"isBasedOn": "依据材料", "dc.source": "来源", "codeRepository": "源码库",

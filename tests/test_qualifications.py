@@ -198,3 +198,38 @@ def test_direct_comparison_outweighs_a_tangential_limit(routes):
     result = dr.deep_research("site:sample.example tape drivers mobile backup")["evidence"]["applicability"]
     assert result["qualification"]["url"] == TWO
     assert "mobile" in result["shared_terms"]
+
+
+def test_code_and_heading_are_not_capability_witnesses():
+    assert not statements("### Support for LUMA parallel exports\n\n```js\n// LUMA cannot use parallel exports.\n```", Q)
+    assert "qualification" in statements("LUMA supports parallel exports, whereas mobile does not yet.", Q)
+
+
+def test_nearby_identifier_only_requires_disclosure(routes):
+    _, _, pages = routes
+    pages[ONE] = CLAIM + " LUMA requires Linux."
+    result = dr.deep_research(Q, rounds=1)
+    assert result["evidence"]["applicability"]["identifier_only"]
+    assert "只有一个名称" in render_brief(result)
+
+
+def test_probe_prioritizes_a_reference_containing_the_requested_condition(monkeypatch):
+    extra = "https://sample.example/extra"
+    links = [extra, TWO]
+    calls = []
+
+    def fetch(url, **kw):
+        calls.append(url)
+        if url == ONE:
+            return Page(url=url, status=200, links=links, markdown=(
+                CLAIM + f"\nSee [LUMA]({extra}) news.\nFor [LUMA parallel exports]({TWO}) see modes."))
+        return Page(url=url, status=200, markdown=LIMIT)
+
+    def search(q, **kw):
+        return {"ok": True, "results": [{"url": u} for u in ([ONE] if q == Q else links)]}
+
+    monkeypatch.setattr(dr, "fetch", fetch)
+    monkeypatch.setattr(dr, "federated_search", search)
+    r = dr.deep_research(Q, max_fetch=1)
+    assert calls == [ONE, TWO]
+    assert r["evidence"]["applicability"]["qualification"]["url"] == TWO
