@@ -11,7 +11,7 @@ from wsc.search import directory
 from wsc.search.aliases import compare_titles, identifiers, locate_title
 from wsc.search.brief import _terms, passage
 from wsc.search.bridges import method_link, operation_profile
-from wsc.search.comparison import compare_sources
+from wsc.search.comparison import cited_candidate, compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
@@ -104,6 +104,7 @@ class Observation:
             self.focus = plain[1].strip()
             self.topic = topic_terms(self.focus)
         self.hints: dict[str, set[str]] = {}
+        self.previews: dict[str, tuple[str, str]] = {}
         self.excerpts: dict[str, set[str]] = {}
         self.probes: dict[str, list[str]] = {}
         self.context: dict[tuple[str, str], dict[str, Any]] = {}
@@ -149,6 +150,12 @@ class Observation:
         if len(self.topic) > 1:
             sample = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"
             self.hints[url] = self.topic.intersection(_terms(sample[:2048]))
+            snippet = str(hit.get("snippet") or "")
+            title = str(hit.get("title") or "").strip()
+            if title and len(title) <= 512:
+                self.previews[url] = (title, " ".join(snippet.split()) if 48 <= len(snippet) <= 2048 else "")
+            else:
+                self.previews.pop(url, None)
         if hit.get("directory"):
             self.discovery[url].update(directory=hit["directory"], entry=hit["entry"])
         if self.platform == "github" and hit.get("repo_match"):
@@ -270,6 +277,30 @@ class Observation:
                 best, score = (url, sorted(gain)), rank
         return best
 
+    def _different_preview(self, first, pending):
+        """One last read. Keep every candidate, including apparent copies."""
+        if first not in self.previews or first in self.targets or first in self.records:
+            return
+        title, snippet = self.previews[first]
+        if (len(snippet) < 48 or len(self.hints[first]) < 2 or "…" in snippet or "..." in snippet
+                or re.match(r"https?://(?:arxiv\.org|doi\.org|www\.rfc-editor\.org)/", first, re.I)):
+            return
+        pages = list(self.originals.values())
+        same_title = [p for p in pages if (p.get("title") or self.previews.get(p.get("input_url"), ("", ""))[0]) == title]
+        if not same_title:
+            return
+        bodies = {p["url"]: " ".join(p["markdown"][:96000].split()) for p in pages}
+        source = next((p["url"] for p in same_title if snippet in bodies[p["url"]]), None)
+        if not source:
+            return
+        for url in pending:
+            if url not in self.previews or candidate_key(url) in self.seen:
+                continue
+            other = self.previews[url][1]
+            if (len(other) >= 48 and self.hints[first] <= self.topic.intersection(_terms(other))
+                    and all(other not in text for text in bodies.values())):
+                return url, source
+
     def batches(self, fresh: list[str], cap: int):
         """Keep the last choice open only when there is competition for it."""
         reserve = int(cap > 1 and (bool(self.reserve) or len(self.remaining()) > cap))
@@ -352,6 +383,12 @@ class Observation:
                 if claim["kind"] != "canonical" or not linked_to(relevant):
                     take(u, "declared_source")
                     self.discovery[u].update(linked_from=claim["from"], declaration=claim["kind"])
+        if reserved and not chosen and self.topic:
+            candidates = (u for u in pending if len(self.hints.get(u, ())) >= 2)
+            if cited := cited_candidate(list(self.originals.values()), candidates):
+                url, identifier, sources = cited
+                take(url, "shared_reference")
+                self.discovery[url].update(identifier=identifier, cited_by=sources)
         linked = (linked_to(self.linked_evidence(missing)) if missing
                   else linked_to(relevant) or linked_to(references))
         if not missing and not linked and not self.context:
@@ -375,12 +412,17 @@ class Observation:
                 break
             if candidate_key(url) in self.seen:
                 continue
-            if len(chosen) + 1 == cap and providers:
-                alternative = next((u for u in pending if candidate_key(u) not in self.seen
-                                    and set(self.discovery[u]["sources"]) - providers), None)
-                if alternative and alternative != url:
-                    take(alternative, "additional_provider")
-                    break
+            if len(chosen) + 1 == cap:
+                alternative = providers and next((u for u in pending if candidate_key(u) not in self.seen
+                                                 and set(self.discovery[u]["sources"]) - providers), None)
+                first = alternative or url
+                if reserved and (option := self._different_preview(first, pending)):
+                    other, source = option
+                    take(other, "different_preview")
+                    self.discovery[other].update(repeated_rank=self.discovery[first]["rank"], repeated_in=source)
+                else:
+                    take(first, "additional_provider" if first != url else "")
+                break
             take(url)
         return chosen
 

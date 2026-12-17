@@ -567,6 +567,12 @@ def _references(citations, by_url):
         for c in citations:
             lines.append(f"[{c['index']}] {_clean(c['url'])}")
             route = c.get("discovery") or {}
+            if route.get("reason") == "different_preview":
+                lines.append(f"    第 {route['repeated_rank']} 条的摘要已见于 [{by_url[route['repeated_in']]}]，"
+                             f"先读第 {route['rank']} 条核对新线索。未读页仍可能有修订。")
+            if route.get("reason") == "shared_reference":
+                refs = " ".join(f"[{by_url[u]}]" for u in route["cited_by"])
+                lines.append(f"    {refs} 都提到 {_clean(route['identifier'])}，优先回查第 {route['rank']} 条。")
             if route.get("sought"):
                 lines.append(f"    检索第 {route['rank']} 条，按标题或摘要提示选读，核对 " +
                              "、".join(map(_clean, route["sought"])))

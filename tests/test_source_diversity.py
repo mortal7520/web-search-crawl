@@ -12,6 +12,64 @@ TITLE = "原始记录"
 SOURCE = "https://publisher.example.org/doc"
 
 
+@pytest.mark.parametrize("mode", ["repeat", "revision", "short", "error", "noise", "new_title", "negation"])
+def test_last_read_uses_body_not_provider_votes(monkeypatch, mode):
+    a, b, c = [f"https://{host}.example.org/report" for host in ("local", "mirror", "survey")]
+    title = "Marsh nesting survey"
+    text = "The marsh nesting survey recorded 114 pairs of birds at the eastern shore."
+    other = "A marsh nesting survey excluded flooded areas and revised the count to 91."
+    hints = {"revision": text.replace("114", "115"), "short": title, "negation": text.replace("recorded", "did not record")}
+    hits = [dict(url=a, title=title, source="first"),
+            dict(url=b, title=title if mode != "new_title" else title+" update", source="second",
+                 snippet=hints.get(mode, text)),
+            dict(url=c, title=title, source="first", snippet=other if mode != "noise" else "not relevant")]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **k: dict(ok=True, results=hits))
+
+    def read(url, **kw):
+        if mode == "error" and url == a:
+            return Page(url=url, status=451, error="robots")
+        return Page(url=url, status=200, markdown=other if url == c else text, meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research("marsh nesting survey", max_fetch=2, rounds=1)
+    assert [p["input_url"] for p in result["fetched"]] == [a, c if mode == "repeat" else b]
+    if mode == "repeat":
+        from wsc.search.brief import render_brief
+        assert b in result["evidence"]["unread"] and "未读页仍可能有修订" in render_brief(result)
+
+
+@pytest.mark.parametrize("mode", ["match", "other_version", "copy", "lookalike", "unrelated", "exact_title"])
+def test_late_shared_citation_selects_only_exact_candidate(monkeypatch, mode):
+    urls = [f"https://news.example.org/r/{n}" for n in range(3)]
+    url = "https://arxiv.org/abs/2305.01234v1"
+    if mode == "lookalike":
+        url = url.replace("arxiv.org", "arxiv.org.fake")
+    title = "marsh nesting survey"
+    hits = [dict(url=u, title=title + " findings", source="single") for u in urls+[url]]
+    if mode == "unrelated":
+        hits[-1]["title"] = "noise"
+    if mode == "exact_title":
+        hits[2]["title"] = title
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **k: dict(ok=True, results=hits))
+
+    def read(u, **opts):
+        text = "Survey, see arXiv:2305.01234v1"
+        if u == urls[1] and mode != "copy":
+            text = ("Survey.\n" * 13500 + "Report [paper](https://arxiv.org/abs/2305.01234v1)")
+            if mode == "other_version":
+                text = text.replace("v1", "v2")
+        return Page(url=u, status=200, markdown=text, meta={"final_url": u})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research(title, max_fetch=3, rounds=1)
+    if mode == "exact_title":
+        assert result["fetched"][0]["input_url"] == urls[2]
+        return
+    assert result["fetched"][-1]["input_url"] == (url if mode == "match" else urls[2])
+    if mode == "match":
+        assert result["citations"][-1]["discovery"]["reason"] == "shared_reference"
+
+
 def test_overlapping_votes_give_pending_source_a_chance(monkeypatch):
     # Let the publisher answer only after both other batches reached the collector.
     ready = threading.Event()

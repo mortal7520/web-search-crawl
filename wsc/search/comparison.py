@@ -16,17 +16,29 @@ _REFERENCE = re.compile(
     r"|https://www\.rfc-editor\.org/rfc/rfc([1-9][0-9]{0,4})(?:\.html)?#section-)"
     r"([1-9][0-9]{0,4}(?:\.[0-9]{1,4}){0,7})(?!\w|\.\d)"
     r"|\b(?:doi:\s*|https://doi\.org/)(10\.[0-9]{4,9}/[-._;/a-z0-9]{1,128})(?=$|[\s\])>,])"
-    r"|\barxiv:\s*([0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}(?:v[1-9][0-9]{0,4})?)(?!\w)")
+    r"|(?:\barxiv:\s*|https://arxiv\.org/abs/)([0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}"
+    r"(?:v[1-9][0-9]{0,4})?)(?=$|[\s\])>,*]|\.(?:\s|$))")
 
 
-def shared_references(pages, groups):
+def _reference_matches(text):
+    # Bibliographies often start after the article body. Keep absolute offsets
+    # and include boundary context so cutting a window cannot invent a shorter ID.
+    head = 96_000
+    for match in islice(_REFERENCE.finditer(text, 0, head + 256), 96):
+        if match.start() < head:
+            yield match
+    if len(text) > head:
+        start = max(head, len(text) - 128_000)
+        yield from islice(_REFERENCE.finditer(text, start), 96)
+
+
+def _mentions(pages, groups):
     """Literal references in distinct extracts. Never infer copying or follow an address."""
     references = {}
-    by_url = {page.get("url"): i for i, page in enumerate(pages, 1)}
     for group in groups:
         i = group["citations"][0]
         text = pages[i-1]["markdown"]
-        for match in islice(_REFERENCE.finditer(text[:96000]), 96):
+        for match in _reference_matches(text):
             if match[4]:
                 key = ("doi", match[4].rstrip(".").lower())
             elif match[5]:
@@ -35,6 +47,29 @@ def shared_references(pages, groups):
                 key = ("RFC", match[1] or match[2], match[3])
             references.setdefault(key, {}).setdefault(i, dict(citation=i, start=match.start(), end=match.end(),
                                                              excerpt=scrub_credentials(match[0])))
+    return references
+
+
+def cited_candidate(pages, candidates):
+    """Choose only an existing result. A mention cannot authorize a new destination."""
+    paths = {}
+    for url in candidates:
+        if url.startswith("https://arxiv.org/abs/"):
+            paths[url] = ("arXiv", url.removeprefix("https://arxiv.org/abs/"))
+        elif url.startswith("https://doi.org/"):
+            paths[url] = ("doi", url.removeprefix("https://doi.org/").lower())
+    if not paths or len(pages) < 2:
+        return None
+    references = _mentions(pages, _groups(pages))
+    for url, key in paths.items():
+        points = references.get(key, {})
+        if len(points) >= 2:
+            return url, " ".join(key), [pages[i-1]["url"] for i in points]
+
+
+def shared_references(pages, groups):
+    references = _mentions(pages, groups)
+    by_url = {page.get("url"): i for i, page in enumerate(pages, 1)}
     rows = []
     for key, points in references.items():
         if len(points) < 2:
@@ -183,16 +218,20 @@ def _coverage(pages: list[dict], terms: list[str], groups: list[dict]) -> list[d
     return [{"terms": words, "citations": list(ids)} for ids, words in coverage.items()]
 
 
-def compare_sources(pages: list[dict], terms: list[str]) -> dict:
-    """Group byte-identical extracts. Compare only representatives, in citation order."""
-    terms = list(dict.fromkeys(t.casefold() for t in terms[:32] if t))
+def _groups(pages):
     by_hash = {}
     for index, page in enumerate(pages, 1):
         text = page["markdown"]
         key = hashlib.sha256(text.encode("utf8", "surrogatepass")).hexdigest()
         by_hash.setdefault(key, []).append(index)
-    groups = [{"citations": ids, "sha256": key, "chars": len(pages[ids[0]-1]["markdown"])}
-              for key, ids in by_hash.items()]
+    return [{"citations": ids, "sha256": key, "chars": len(pages[ids[0]-1]["markdown"])}
+            for key, ids in by_hash.items()]
+
+
+def compare_sources(pages: list[dict], terms: list[str]) -> dict:
+    """Group byte-identical extracts. Compare only representatives, in citation order."""
+    terms = list(dict.fromkeys(t.casefold() for t in terms[:32] if t))
+    groups = _groups(pages)
     pairs = []
     skipped = [g["citations"][0] for g in groups[_MAX_TEXTS:]]
     clipped = []
