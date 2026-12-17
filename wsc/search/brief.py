@@ -688,7 +688,7 @@ def _research_lines(report):
     inputs = report["reads"]["inputs"]
     if any("same_as" in item or item["state"] != "cited" for item in inputs):
         for item in inputs:
-            result = {"failed": "读取失败", "unread": "未读", "unmatched": "未匹配"}.get(item["state"])
+            result = {"failed": "读取失败", "unread": "未读", "metadata": "仅元数据"}.get(item["state"], "未匹配")
             if item["state"] == "cited":
                 result = f"见来源 [{item['citation']}]"
             if "same_as" in item:

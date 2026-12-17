@@ -158,7 +158,8 @@ class EvidenceGraph:
                 index = len(receipts) + 1
                 remaining = None if spec.read_ceiling is None else spec.read_ceiling - index
                 row = dict(attempt=index, round=turn["round"], action=turn["action"],
-                           input_url=scrub_credentials(source), status=page.get("status"),
+                           input_url=scrub_credentials(source), url=scrub_credentials(page["url"]),
+                           status=page.get("status"),
                            rank=route.get("rank"), providers=list(route.get("sources", ())),
                            reason=route.get("reason", "rank" if route else "reserved"),
                            remaining_total=remaining)
@@ -177,7 +178,7 @@ class EvidenceGraph:
         for n, url in enumerate(spec.sources, 1):
             key = candidate_key(url)
             attempt = first.get(key)
-            item = dict(index=n, url=url, state="unread")
+            item = dict(index=n, url=scrub_credentials(url), state="unread")
             previous = origins.setdefault(key, n)
             if previous != n:
                 item["same_as"] = previous

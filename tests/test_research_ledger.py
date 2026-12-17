@@ -5,7 +5,9 @@ import json
 import pytest
 
 from wsc.kernel.models import Page
-from wsc.search.brief import render_brief
+from wsc.search.brief import _research_lines, render_brief
+from wsc.search.observation import EvidenceGraph
+from wsc.search.planning import TaskSpec
 from wsc.surfaces.mcp_search import research
 
 dr = importlib.import_module("wsc.search.deep_research")
@@ -56,4 +58,20 @@ def test_distinct_requests_can_share_a_landing_but_never_a_read(monkeypatch):
     assert [x["input_url"] for x in rows] == [A, B]
     assert [x["citation"] for x in rows] == [1, 1]
     assert len(r["citations"]) == 1 and r["citations"][0]["url"] == C
-    assert all(x["providers"] == ["provider"] for x in rows)
+    assert all(x["providers"] == ["provider"] and x["url"] == C for x in rows)
+
+
+def test_internal_ledger_also_scrubs_sources_and_distinguishes_metadata():
+    # Public validation rejects these before any network access. Even callers
+    # building a TaskSpec directly must never print userinfo as a receipt.
+    source = "https://example:test-only@source.example/ref"
+    assert dr.deep_research("look up", sources=[source])["error"] == "invalid_source"
+    graph = EvidenceGraph("look up")
+    graph.finish_round(dict(action="record", round=1), [],
+                       [dict(url=source, status=200, verified_metadata=True)])
+    spec = TaskSpec("look up", "supplied", "", (), 2, 1, 2, 1., sources=(source, source))
+    ledger = graph.read_ledger(spec)
+    assert "test-only" not in json.dumps(ledger)
+    lines = _research_lines(dict(reads=ledger, cognition={"tiers": ["tier0"]}, anchors=[],
+                                 entailment="unverified_without_model", claims=[], findings=[]))
+    assert sum("仅元数据" in line for line in lines) == 2
