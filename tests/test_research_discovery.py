@@ -104,6 +104,7 @@ def test_three_way_and_scope_boundary(web, monkeypatch, tmp_path):
     dict(angles=["site:other.test"]), dict(angles=["OR"]), dict(angles=["-exclude"]),
     dict(angles=["other/name"]), dict(angles=["a", "b", "c"]), dict(angles=[48]),
     dict(angles=[ALT], sources=[ROOT]), dict(angles=[ALT], schema_version=1), dict(angles=[ALT], target="name"),
+    dict(angles=[], schema_version=1),
     dict(angles=[ALT], platform="github"), dict(angles=[ALT], purpose="locate"), dict(angles=[ALT], rounds=1),
 ])
 def test_public_phrases_cannot_change_request_scope(web, opts):

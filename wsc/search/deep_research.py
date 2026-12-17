@@ -534,7 +534,7 @@ def deep_research(
         return {"ok": False, "error": "invalid_public_angle", "schema_version": schema_version}
     public = tuple(dict.fromkeys(" ".join(a.split()) for a in angles or ()))
     requested = tuple(dict.fromkeys(n.strip() for n in needs or ()))
-    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or needs is not None or public
+    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or needs is not None or angles is not None
                                      or cognition and cognition.hosted):
         return {"ok": False, "error": "research_controls_require_v2", "schema_version": schema_version}
 
@@ -638,7 +638,8 @@ def deep_research(
     symbol = subject if (required_text and not target and platform in {"web", "supplied"}
                          and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", subject)) else ""
     if public:
-        if (platform != "web" or purpose == "locate" or target or version or find or terms or n_rounds < 2
+        if (platform != "web" or purpose == "locate" or target or version or find or terms
+                or required_text or symbol or n_rounds < 2
                 or standards.requested_section(q) or standards.status_hint(q) or origin_topic(q)
                 or ManualEntry.parse(subject)):
             return {"ok": False, "error": "invalid_angle_scope", "schema_version": schema_version}

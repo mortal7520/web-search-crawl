@@ -13,7 +13,7 @@ from wsc.search.aliases import locate_title, shared_excerpt, signature_excerpt
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.papers import proposal
-from wsc.search.providers import is_cjk_query, repository_matches, web_project_name
+from wsc.search.providers import is_cjk_query, repository_matches, target_sites, web_project_name
 from wsc.search.qualifications import limitation_query
 from wsc.search.sections import main_heading
 
@@ -136,10 +136,13 @@ class ResearchPlan:
         """Only the original public topic, never an observed title or a private checklist."""
         req, t = self.request, self.task
         if (req.platform != "web" or req.purpose == "locate" or req.rounds < 2 or req.legacy
-                or req.manual or req.target or req.terms or self.version or self.standard_url
+                or req.manual or req.target or req.terms or req.required_text or req.symbol or req.find
+                or req.sources or req.version or self.version or self.standard_url
                 or self.work or self.origin_topic or t.catalogue or t.writer_comparison):
             return ""
-        q = t.question
+        q = req.search_query or t.question
+        if req.sites and req.sites != target_sites(q):
+            return ""
         if req.angles:
             return next((f"{q} {a}" for a in req.angles
                          if not any(log["query"] == f"{q} {a}" for log in t.rounds)), "")
