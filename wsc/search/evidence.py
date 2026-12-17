@@ -255,6 +255,7 @@ class ResearchResult:
                  "observed_secondary" if any(c["state"] == "observed_secondary" for c in claims) else
                  "candidate" if graph.anchors or graph.artifacts else "missing")
         return dict(task=task_view(self.spec), frontier=graph.frontier.snapshot(),
+                    reads=graph.read_ledger(self.spec),
                     cognition=self.cognition.report(), state=state,
                     entailment="per_claim" if assessed else UNVERIFIED,
                     artifacts=list(graph.artifacts.values()), anchors=list(graph.anchors.values()),

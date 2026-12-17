@@ -145,6 +145,49 @@ class EvidenceGraph:
         self.rounds.append(dict(log, fetched=len(pages), failed=failed, progress=self.progress(), passages=len(self.passages),
                                 cited=len(self.originals), unread=len(self.remaining())))
 
+    def read_ledger(self, spec):
+        """Join the ordered attempts to the citation graph without rereading anything."""
+        citations = {candidate_key(a["url"]): i for i, a in self.artifacts.items()}
+        receipts, first = [], {}
+        failed = 0
+        for turn in self.rounds:
+            for _ in range(turn["fetched"]):
+                page = self.readings[len(receipts)]
+                source = page.get("input_url") or page["url"]
+                route = self.discovery.get(source, {})
+                index = len(receipts) + 1
+                remaining = None if spec.read_ceiling is None else spec.read_ceiling - index
+                row = dict(attempt=index, round=turn["round"], action=turn["action"],
+                           input_url=scrub_credentials(source), status=page.get("status"),
+                           rank=route.get("rank"), providers=list(route.get("sources", ())),
+                           reason=route.get("reason", "rank" if route else "reserved"),
+                           remaining_total=remaining)
+                if page.get("verified_metadata"):
+                    row["state"] = "metadata"
+                elif not _usable(page):
+                    failed += 1
+                    row.update(state="failed", failure=failed)
+                elif citation := citations.get(candidate_key(page["url"])):
+                    row.update(state="cited", citation=citation)
+                else:
+                    row["state"] = "unmatched"
+                receipts.append(row)
+                first.setdefault(candidate_key(source), row)
+        inputs, origins = [], {}
+        for n, url in enumerate(spec.sources, 1):
+            key = candidate_key(url)
+            attempt = first.get(key)
+            item = dict(index=n, url=url, state="unread")
+            previous = origins.setdefault(key, n)
+            if previous != n:
+                item["same_as"] = previous
+            if attempt:
+                item.update(attempt=attempt["attempt"], state=attempt["state"])
+                if "citation" in attempt:
+                    item["citation"] = attempt["citation"]
+            inputs.append(item)
+        return dict(attempts=receipts, inputs=inputs)
+
     def _matches(self, url: str, title: str) -> bool:
         if self.target and self.platform == "github":
             # An owner/repo is more specific than a repository name. Neither

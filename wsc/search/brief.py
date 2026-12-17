@@ -685,6 +685,15 @@ def _research_lines(report):
     status = ("语义支持未核实" if report["entailment"] == "unverified_without_model"
               else "语义判断见各条依据")
     lines = [f"{tiers}  {len(report['anchors'])} 处原文定位，{status}。"]
+    inputs = report["reads"]["inputs"]
+    if any("same_as" in item or item["state"] != "cited" for item in inputs):
+        for item in inputs:
+            result = {"failed": "读取失败", "unread": "未读", "unmatched": "未匹配"}.get(item["state"])
+            if item["state"] == "cited":
+                result = f"见来源 [{item['citation']}]"
+            if "same_as" in item:
+                result = f"与输入 {item['same_as']} 同址，" + result
+            lines.append(f"输入 {item['index']}  {result}  {_clean(item['url'])}")
     claims = {c["claim_id"]: c for c in report["claims"]}
     for c in claims.values():
         label = {"supported": "支持", "contradicted": "反驳"}.get(c["entailment"], "未核实")
