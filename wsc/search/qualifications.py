@@ -65,6 +65,11 @@ def _non_prose(text: str) -> tuple[list[int], list[int]]:
     starts, ends = [], []
     for block in MarkdownIt("commonmark").disable("inline").parse(text):
         if block.type in {"heading_open", "fence", "code_block", "html_block"} and block.map:
+            if block.type == "html_block" and re.fullmatch(
+                    r"<(details|div|p)>[^<>]+</\1>\s*", block.content, re.I):
+                # Preserve plain prose with a single, attribute-free wrapper.
+                # Never interpret arbitrary markup or scripts as evidence.
+                continue
             starts.append(lines[block.map[0]])
             ends.append(lines[block.map[1]])
     return starts, ends
@@ -75,13 +80,16 @@ def statements(text: str, query: str) -> dict:
     terms, ids = _subject(query)
     if not terms:
         return {}
-    text = text[:96000] if len(text) <= 96000 else text[:96000].rpartition("\n")[0]
+    truncated = len(text) > 96000
+    text = text[:96000]
     starts, ends = _non_prose(text)
     choices: dict[str, list] = {}
     sentences = []
     parser = None
     start = 0
-    for boundary in _SENTENCE.finditer(text + "\n\n"):
+    # At a hard cut, keep complete sentences only. A long one-line
+    # document still has usable text before the last sentence boundary.
+    for boundary in _SENTENCE.finditer(text if truncated else text + "\n\n"):
         a, b = start, boundary.start()
         start = boundary.end()
         if not 12 <= b - a <= 600:
@@ -91,21 +99,33 @@ def statements(text: str, query: str) -> dict:
             continue
         raw = text[a:b]
         visible = " ".join(raw.split())
+        prose = visible
         if "](" in visible:
             parser = parser or MarkdownIt("commonmark")
-            visible = " ".join(t.content for t in parser.parseInline(visible)[0].children or ()
-                               if t.type in {"text", "code_inline"})
-            visible = " ".join(visible.split())
-        if _CONTRAST.search(visible) or (_LIMIT.search(visible) and _CONDITION.search(visible)):
+            labels, words = [], []
+            inside = False
+            for token in parser.parseInline(visible)[0].children or ():
+                if token.type in {"link_open", "link_close"}:
+                    inside = token.type == "link_open"
+                    if inside:
+                        words.append("…")
+                elif token.type in {"text", "code_inline"}:
+                    labels.append(token.content)
+                    if not inside:
+                        words.append(token.content)
+            visible = " ".join(" ".join(labels).split())
+            # A link can name a feature. Require the assertion outside it.
+            prose = " ".join(" ".join(words).split())
+        if _CONTRAST.search(prose) or (_LIMIT.search(prose) and _CONDITION.search(prose)):
             role, strength = "qualification", 3
-        elif _LIMIT.search(visible):
+        elif _LIMIT.search(prose):
             role, strength = "qualification", 2
-        elif _CONDITION.search(visible):
+        elif _CONDITION.search(prose):
             if re.search(r"\b(?:not|never|no|[\w]+n['’]t) (?:require|need)|不需要|不必|无需|并非必须", visible, re.I):
                 continue
             role, strength = "qualification", 1
-        elif (feature := _CAPABILITY.search(visible)) and not re.search(
-                r"\b(?:no|not|never|\w+n['’]t)\b|[未不无]", visible[:feature.start()], re.I):
+        elif (feature := _CAPABILITY.search(prose)) and not re.search(
+                r"\b(?:no|not|never|\w+n['’]t)\b|[未不无]", prose[:feature.start()], re.I):
             role, strength = "capability", 0
         else:
             continue

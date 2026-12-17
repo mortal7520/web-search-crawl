@@ -233,3 +233,19 @@ def test_probe_prioritizes_a_reference_containing_the_requested_condition(monkey
     r = dr.deep_research(Q, max_fetch=1)
     assert calls == [ONE, TWO]
     assert r["evidence"]["applicability"]["qualification"]["url"] == TWO
+
+
+def test_long_single_line_and_folded_prose():
+    text = CLAIM + " " + LIMIT
+    assert "qualification" in statements(text + " boilerplate" * 9000, Q)
+    assert "qualification" in statements("<details>\n" + text + "\n</details>", Q)
+    assert not statements("<script>\n" + text + "\n</script>", Q)
+    assert not statements("<div title='LUMA supports parallel exports.'></div>", Q)
+
+
+def test_an_anchor_is_not_a_claim():
+    assert not statements("See [Subprocess Support on Windows](guide.html) for details.",
+                          "Windows subprocess")
+    assert "capability" in statements("[LUMA](intro.html) supports parallel exports.", Q)
+    line = "[A](a) supports parallel exports, whereas [B](b) does not."
+    assert statements(line, Q)["qualification"][0]["signal"] == "contrast"
