@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
-from wsc.search.aliases import locate_title, record_fields
+from wsc.search.aliases import compare_titles
 from wsc.search.brief import passage
 from wsc.search.fusion import candidate_key, requested_title
 
@@ -34,8 +34,6 @@ class Observation:
         self.title = requested_title(target or query)
         self.question = query
         self.aliases: list[dict[str, str]] = []
-        self.mentions: list[dict[str, Any]] = []
-        self.records: dict[str, dict] = {}
         self.passages: list[dict[str, Any]] = []
         self.passage_error = ""
         self.target = target
@@ -131,13 +129,6 @@ class Observation:
             take(url)
         return chosen
 
-    def register_titles(self, pages: list[dict[str, Any]]) -> None:
-        """Collect names from the whole wave before scanning any page in it."""
-        for page in pages:
-            for name in page.get("language_titles", ()):
-                if name not in self.aliases:
-                    self.aliases.append(name)
-
     def observe(self, page: dict[str, Any], version: str = "") -> None:
         """Called only for readable, in-scope pages."""
         url = page["url"]
@@ -146,11 +137,7 @@ class Observation:
         if key in self.originals:
             return
         self.originals[key] = page
-        for alias in self.aliases:
-            if url != alias["from"] and (proof := locate_title(page["markdown"], alias["title"])):
-                self.mentions.append({"url": url, "title": alias["title"], "from": alias["from"], **proof})
-                self.records[url] = record_fields(page["markdown"])
-                break
+        self.aliases.extend(page.get("language_titles", ()))
         selected = passage(page["markdown"], self.question)
         if selected and "error" in selected:
             self.passage_error = selected["error"]
@@ -246,15 +233,5 @@ class Observation:
         evidence["discoveries"] = discoveries
         evidence["passages"] = self.passages
         if self.aliases:
-            evidence["alternate_titles"] = self.aliases
-            evidence["title_mentions"] = self.mentions
-            # Compare records only when the same title was located in both.
-            groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-            for hit in self.mentions:
-                for label, field in self.records[hit["url"]].items():
-                    groups.setdefault((hit["title"], label), []).append({"url": hit["url"], **field})
-            evidence["differences"] = [
-                {"title": title, "field": label, "records": records}
-                for (title, label), records in groups.items() if len({r["value"] for r in records}) > 1
-            ][:6]
+            evidence.update(compare_titles(self.aliases, list(self.originals.values())))
         return evidence

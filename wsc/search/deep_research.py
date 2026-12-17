@@ -48,7 +48,7 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    raw = f"v5|{q}|{plat}|{int(limit)}|{','.join(engines)}"
+    raw = f"v6|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -123,7 +123,9 @@ def federated_search(
     if "exa" in engines:
         task_map["mcporter:exa"] = lambda: search_mcporter(q, limit, "exa.web_search_exa", cancel_event=cancel_ev)
     if "openserp" in engines:
-        task_map["openserp"] = lambda: search_openserp(q, limit, cancel_event=cancel_ev)
+        # Use one existing OpenSERP route, not a second copy of the same query.
+        engine = "baidu" if re.search(r"[\u3400-\u9fff]", q) else "bing"
+        task_map["openserp"] = lambda: search_openserp(q, limit, engine=engine, cancel_event=cancel_ev)
     if "tailnet" in engines:
         task_map["tailnet"] = lambda: search_tailnet_searxng(q, limit)
     if "firstparty" in engines:
@@ -285,11 +287,13 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
 def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str,
                     question: str = "") -> dict[str, Any]:
     """Perform one bounded read. A link, failed redirect or partial body cannot be evidence."""
+    raw = None
     if version:
-        return _read_version(version, timeout)
-    raw = fetch(url, engine="http" if platform == "github" else "auto",
-                timeout=timeout, respect_robots=True)
-    page = raw.to_dict()
+        page = _read_version(version, timeout)
+    else:
+        raw = fetch(url, engine="http" if platform == "github" else "auto",
+                    timeout=timeout, respect_robots=True)
+        page = raw.to_dict()
     if not page.get("error") and 300 <= int(page.get("status") or 0) < 400:
         page["error"] = "unresolved_redirect"
     if _usable(page):
@@ -398,16 +402,12 @@ def deep_research(
                 if not to_fetch:
                     break
                 allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
-                pages = list(ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform, title_query), to_fetch))
-                if title_query:
-                    task.register_titles([page for page in pages if _usable(page)])
+                pages = ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform, title_query), to_fetch)
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested
                         if _usable(page):
                             task.observe(page, version)
-                    body = page.get("markdown") or ""
-                    page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
                     fetched.append(page)
                 # Do not start another wave after exhausting the original
                 # timeout. The unchosen sources remain visible as unread.
@@ -445,6 +445,10 @@ def deep_research(
                 cur_query = _derive_followup_query(q, fetched)
 
     any_round_ok = any(r["ok"] for r in round_logs)
+    evidence = task.summary(version, fetch_budget, round_logs) if int(schema_version) > 1 else {}
+    for page in all_pages:
+        body = page.get("markdown") or ""
+        page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
 
     if int(schema_version) <= 1:
         out_v1: dict[str, Any] = {
@@ -483,7 +487,7 @@ def deep_research(
         "schema_version": 2,
         "query": q,
         "rounds": round_logs,
-        "evidence": task.summary(version, fetch_budget, round_logs),
+        "evidence": evidence,
         "citations": citations,
         "failed_fetches": failed_fetches,
         "fetched": all_pages,

@@ -70,3 +70,27 @@ def test_alternate_names_do_not_override_sites_or_turn_blocked_material_into_pro
         result = dr.deep_research(query)
         assert not result["evidence"].get("alternate_titles")
         assert len(result["citations"]) == int(status == 200)
+
+
+def test_late_title_checks_full_earlier_records_and_ignores_translations(monkeypatch):
+    rows = [dict(url=u) for u in [*RECORDS, PAGE, VIA]]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=rows))
+
+    def fetch(url, **kw):
+        text = f"https://example.org/label-#{ALIAS}\n" + "x" * 6500 + f"\n{ALIAS}\n- **Number:** A{rows.index(dict(url=url))}  \r\n"
+        return Page(url=url, status=200, markdown=text, html=HTML if url == PAGE else "", meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", fetch)
+    e = dr.deep_research("Blue river", rounds=1)["evidence"]
+    assert [m["url"] for m in e["title_mentions"]] == RECORDS
+    assert all(m["start"] > 6000 for m in e["title_mentions"])
+    for field in e["differences"][0]["records"]:
+        assert fetch(field["url"]).markdown[field["start"]:field["end"]] == field["value"]
+
+
+@pytest.mark.parametrize("q,expected", [("故宫博物院 千里江山图", "baidu"), ("Tidal survey", "bing")])
+def test_openserp_reuses_one_route(monkeypatch, q, expected):
+    calls = []
+    monkeypatch.setattr(dr, "search_openserp", lambda text, limit, engine, cancel_event: calls.append((text, engine)) or [])
+    dr.federated_search(q, engines=("openserp",), cache_ttl=0)
+    assert calls == [(q, expected)]

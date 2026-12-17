@@ -49,8 +49,14 @@ def language_titles(url: str, html: str, question: str) -> list[dict[str, str]]:
 
 def locate_title(text: str, title: str) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
+    links = iter(re.finditer(r"(?:https?://|www\.)[^\s<>]+|\]\([^)\n]*\)", text, re.I))
+    link = next(links, None)
     for match in re.finditer(re.escape(title), text, re.I):
         pos, end = match.span()
+        while link and link.end() <= pos:
+            link = next(links, None)
+        if link and link.start() < end:
+            continue
         if pos and (text[pos - 1] in "/=" or (title[0].isascii() and text[pos - 1].isalnum())):
             continue
         if end < len(text) and title[-1].isascii() and text[end].isalnum():
@@ -72,5 +78,29 @@ def record_fields(text: str) -> dict[str, dict]:
             continue
         if label in fields:
             repeated.add(label)
-        fields[label] = {"value": scrub_credentials(value), "start": match.start(2), "end": match.end(2)}
+        start = match.start(2) + len(match[2]) - len(match[2].lstrip())
+        fields[label] = {"value": scrub_credentials(value), "start": start, "end": start + len(value)}
     return {k: v for k, v in fields.items() if k not in repeated}
+
+
+def compare_titles(leads: list[dict[str, str]], pages: list[dict]) -> dict:
+    """Compare non-encyclopedia records after all permitted reads, in either arrival order."""
+    mentions = []
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for page in pages:
+        url = page["url"]
+        host = (urlsplit(url).hostname or "").rstrip(".")
+        if host == "wikipedia.org" or host.endswith(".wikipedia.org"):
+            continue
+        for name in leads:
+            title = name["title"]
+            if proof := locate_title(page["markdown"], title):
+                mentions.append({"url": url, "title": title, "from": name["from"], **proof})
+                for label, field in record_fields(page["markdown"]).items():
+                    groups.setdefault((title, label), []).append({"url": url, **field})
+                break
+    differences = [
+        {"title": title, "field": label, "records": records}
+        for (title, label), records in groups.items() if len({r["value"] for r in records}) > 1
+    ][:6]
+    return {"alternate_titles": leads, "title_mentions": mentions, "differences": differences}
