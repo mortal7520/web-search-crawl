@@ -101,6 +101,9 @@ def test_compare_each_shared_alias_once_without_url_fragments():
     assert locate_title("[ref](https://example.org/a_(2))(South)", "South")
     assert locate_title("[x](</a#Alias>)", "Alias") is None
     assert locate_title("[x](  </a#Alias>)", "Alias") is None
+    assert locate_title("[ref]()藍川", "藍川")
+    assert locate_title("[x](\n/a#Alias)", "Alias") is None
+    assert locate_title("[x](\r\n</a#Alias>)", "Alias") is None
     assert locate_title("[x](https://example.org/a_(1)#Alias)", "Alias") is None
     leads = [dict(title=name, **{"from": PAGE}) for name in ("North", "South", "SOUTH")]
     first = "North and South\n**Number:** 1"

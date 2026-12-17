@@ -51,12 +51,14 @@ def language_titles(url: str, html: str, question: str) -> list[dict[str, str]]:
 def _destinations(text: str):
     # Keep offsets in the original Markdown. A closing ')' can be followed
     # directly by visible text in languages that do not separate words.
-    marker = re.compile(r"\]\([ \t]*|https?://|www\.", re.I)
+    marker = re.compile(r"\]\([ \t\r\n]*|https?://|www\.", re.I)
     token = re.compile(r"[^\s<>]*")
     pos = 0
     while link := marker.search(text, pos):
         pos = link.end()
         if link[0].startswith("]"):
+            if text.startswith(")", pos):  # empty destination
+                continue
             dest = parseLinkDestination(text, pos, len(text))
             if dest.ok:
                 pos = dest.pos
