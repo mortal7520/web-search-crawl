@@ -291,7 +291,7 @@ class Observation:
             take(url)
         return chosen
 
-    def observe(self, page: dict[str, Any], version: str = "") -> None:
+    def observe(self, page: dict[str, Any], version: str = "", *, section: dict | None = None) -> None:
         """Called only for readable, in-scope pages."""
         url = page["url"]
         key = candidate_key(url)
@@ -312,6 +312,9 @@ class Observation:
         self.landings.setdefault(key, route)
         self.landings[candidate_key(requested)] = route
         if original is not page:
+            return
+        if section:
+            self.passages.append({"url": url, **section})
             return
         for claim in declarations:
             self.origins[url, claim["key"]] = {"from": url, **claim}

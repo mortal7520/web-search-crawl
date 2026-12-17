@@ -323,6 +323,7 @@ def render_brief(result: dict[str, Any]) -> str:
             lines.append(f"[{c['index']}] {route}同名候选 {_clean(c['input_url'])}{flag}，上游身份待核。")
     if evidence["direct"]:
         basis = {"verified_version": "已核实摘要页版本（未读取 PDF 全文）", "repository_name": "仓库名相符", "title_only": "标题相符"}
+        basis["rfc_section"] = "已核对 RFC 原文编号和章节"
         lines += ["", "目标核对"]
         for hit in evidence["direct"]:
             lines.append(f"[{by_url[hit['url']]}] {basis[hit['basis']]}  {_clean(hit['url'])}")
@@ -373,6 +374,8 @@ def render_brief(result: dict[str, Any]) -> str:
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
             "topic_unverified": "部分网页未核实主题，未作引用",
+            "section_unverified": "没有核实指定标准和章节，详见读取记录",
+            "section_partial": "仅展示该节开头，后续条件和例外仍需查阅原文",
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
             "title_not_resolved": "本机没有可核的题名译法",
             "missing_option_conditions": "比较条件不齐，不能据此认定两者可以互换。",

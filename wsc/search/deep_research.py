@@ -17,7 +17,7 @@ from wsc.fetch.router import fetch
 from wsc.kernel.cache import get_search_cache, set_search_cache
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
-from wsc.search import directory
+from wsc.search import directory, standards
 from wsc.search.aliases import language_titles, work_locator
 from wsc.search.criteria import work_request
 from wsc.search.bandit import BanditRouter
@@ -479,7 +479,10 @@ def deep_research(
 
     catalogue = {}
     work = locator = ""
-    if (fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
+    standard = (standards.requested_section(q) if platform == "web" and not target and not version
+                and not sites and int(schema_version) == 2 and limit > 0 and fetch_budget
+                and is_module_enabled("search_oss") else None)
+    if (not standard and fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
             and not target and not sites and not version and (title_query or "《" in q)
             and is_module_enabled("search_oss")):
         from wsc.search.catalogue import lookup
@@ -508,6 +511,9 @@ def deep_research(
         if sources is not None:
             sres = {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
                     "results": [{"url": u, "source": "supplied"} for u in sources]}
+        elif standard:
+            sres = {"ok": True, "sources": ["rfc_editor"], "stop_reason": "identifier",
+                    "results": [{"url": standard.url, "source": "rfc_editor", "kind": "locator"}]}
         elif version:
             # An identifier is a locator until its landing is verified.
             paper = {"url": f"https://arxiv.org/abs/{version}", "source": "arxiv", "kind": "locator"}
@@ -607,11 +613,17 @@ def deep_research(
                                                            version, platform, title_query,
                                                            provenance=int(schema_version) > 1,
                                                            work=work if url == locator else "",
-                                                           fresh=bool(track), exact=bool(host and url in fresh)), to_fetch)
+                                                           fresh=bool(track), exact=bool(standard or host and url in fresh)), to_fetch)
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested
-                        if _usable(page):
+                        if standard and _usable(page):
+                            point = standard.locate(page["markdown"])
+                            if "error" in point:
+                                page["error"] = point["error"]
+                            else:
+                                task.observe(page, section=point)
+                        elif _usable(page):
                             task.observe(page, version)
                     fetched.append(page)
                 # Do not start another wave after exhausting the original
@@ -640,7 +652,7 @@ def deep_research(
             "stop_reason": sres.get("stop_reason", ""),
             "fetched": len(fetched),
         })
-        if version or (target and (not fetch_budget or task.matches)):
+        if standard or version or (target and (not fetch_budget or task.matches)):
             break
         if ridx < n_rounds:
             if target:
@@ -694,6 +706,13 @@ def deep_research(
 
     any_round_ok = any(r["ok"] for r in round_logs)
     evidence = task.summary(version, fetch_budget, round_logs) if int(schema_version) > 1 else {}
+    if standard:
+        if not task.originals:
+            evidence["gaps"].append("section_unverified")
+        else:
+            evidence["direct"] = [{"url": standard.url, "basis": "rfc_section"}]
+            if task.passages[0]["partial"]:
+                evidence["gaps"].append("section_partial")
     if sources is not None and len(sources) > 1 and len(task.originals) < 2:
         evidence["gaps"].append("insufficient_comparable_sources")
     if locator and task.aliases:
@@ -768,7 +787,9 @@ def deep_research(
         "fetched": all_pages,
         "search_hits": all_search_hits[: limit * 2],
     }
-    if sources is not None and not citations:
+    if standard and not citations:
+        out_v2.update(ok=False, error="section_unverified")
+    elif sources is not None and not citations:
         out_v2.update(ok=False, error="no_readable_sources")
     elif task.unmatched and not citations:
         out_v2.update(ok=False, error="topic_unverified")
