@@ -32,6 +32,7 @@ def test_detached_catalogue_does_not_consult_index_or_use_publisher_aliases(monk
     monkeypatch.setenv("WSC_DISABLE_MODULES", "research_catalogue")
     monkeypatch.setattr(catalogue, "work_request", lambda *a: pytest.fail("disabled catalogue parsing"))
     assert catalogue.lookup("Cold Sky", 1) == {}
+    monkeypatch.setattr(dr, "work_locator", lambda *a: pytest.fail("disabled publisher locator"))
     monkeypatch.setattr(catalogue, "lookup", lambda *a: pytest.fail("disabled catalogue lookup"))
     calls = []
     monkeypatch.setattr(dr, "federated_search", lambda q, **k: calls.append(q) or {"ok": True, "results": []})
@@ -39,3 +40,15 @@ def test_detached_catalogue_does_not_consult_index_or_use_publisher_aliases(monk
     assert calls == ["《寒空》，只要油画"]
     assert "catalogue" not in result["evidence"]
     assert directory.select_index("Python asyncio")
+
+
+def test_previous_criteria_calls_match_connector():
+    from wsc.search import criteria
+    sample = {"date": "1937", "artist": "S. M."}
+    baseline = dict(sample)
+    terms = {"year": "1937"}
+    catalogue.evaluate(baseline, terms, set(), str.casefold)
+    criteria.evaluate(sample, terms, set(), str.casefold)
+    assert sample == baseline
+    assert criteria.work_request("《寒空》") == catalogue.work_request("《寒空》")
+    assert criteria._year("1937") == catalogue._year("1937")

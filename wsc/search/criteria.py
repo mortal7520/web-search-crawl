@@ -106,3 +106,8 @@ def work_request(text: str) -> dict[str, str]:
 def _year(value: str) -> str:
     from wsc.search.catalogue import _year as parse
     return parse(value)
+
+
+def evaluate(row: dict, terms: dict, artists: set[str], key) -> None:
+    from wsc.search.catalogue import evaluate as check
+    check(row, terms, artists, key)
