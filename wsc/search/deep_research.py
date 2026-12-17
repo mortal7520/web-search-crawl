@@ -10,7 +10,6 @@ import re
 import threading
 import time
 import urllib.parse
-from difflib import SequenceMatcher
 from typing import Any
 
 from wsc.fetch.router import fetch
@@ -25,7 +24,7 @@ from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, arxiv_version, verify_version
 from wsc.search.provenance import declarations
-from wsc.search.qualifications import limitation_query
+from wsc.search.planning import Decision, ResearchPlan, _derive_followup_query, _document_query, _usable
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
@@ -266,12 +265,6 @@ def _collect(
     return grouped, fused if fused is not None else fuse_and_deduplicate(grouped), pending_sources, stop
 
 
-def _usable(page: dict[str, Any]) -> bool:
-    return (not page.get("error") and 200 <= int(page.get("status") or 0) < 300
-            and bool((page.get("markdown") or "").strip())
-            and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
-
-
 def _read_version(version: str, timeout: float, *, fresh: bool = False) -> dict[str, Any]:
     url = f"https://arxiv.org/abs/{version}"
     page = fetch(url, engine="http", respect_robots=True, timeout=timeout, use_cache=not fresh).to_dict()
@@ -280,49 +273,6 @@ def _read_version(version: str, timeout: float, *, fresh: bool = False) -> dict[
     elif not verify_version(page, version, url):
         page["error"] = "unverified_version"
     return page
-
-
-def _document_query(query: str) -> str:
-    """Locate a named document first when its detailed question produced no hits."""
-    parts = query.split()
-    keep = []
-    identifiers = 0
-    for part in parts:
-        if re.fullmatch(r"site:[\w.-]+", part, re.I):
-            keep.append(part)
-        elif re.fullmatch(r"[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+", part):
-            identifiers += 1
-            keep.append(part)
-        elif not part.isalpha() or part.isupper():
-            # Never drop operators, literal phrases, exclusions or versions.
-            return query
-    return " ".join(keep) if identifiers == 1 and len(keep) < len(parts) else query
-
-
-def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> str:
-    """Refine with a short title fragment from a readable source."""
-    for pg in fetched_pages:
-        if not _usable(pg):
-            continue
-        title = re.sub(re.escape(query), " ", pg.get("title") or "", flags=re.I)
-        words = re.findall(r"[^\W_]{2,}", title[:256])
-        extra = []
-        for term in words:
-            if is_cjk_query(term) and len(term) > 8:
-                # Prefer a phrase that also occurs in the body to a title cut
-                # at an arbitrary character or an entire unsegmented headline.
-                match = SequenceMatcher(None, term, pg["markdown"][:6000], autojunk=False).find_longest_match()
-                if not 2 <= match.size <= 12:
-                    continue
-                term = term[match.a:match.a + match.size]
-            if len(term) > 32 or term.casefold() in query.casefold() or term.isnumeric() or term.upper() in {"AND", "OR", "NOT"}:
-                continue
-            extra.append(term)
-            if is_cjk_query(term) or len(extra) >= 5:
-                break
-        if extra:
-            return f"{query} {' '.join(extra)}"
-    return query
 
 
 def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str,
@@ -376,7 +326,7 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
     return page
 
 
-def _linked_projects(hits: list[dict], name: str, references: list[str]) -> list[dict]:
+def _linked_projects(hits: list[dict], name: str, references: tuple[str, ...]) -> list[dict]:
     """Only promote search results. Keep changed-owner hypotheses out of confirmed links."""
     candidates = [h for h in hits if h.get("source") == "gh_cli" and repository_matches(h["url"], name)]
     linked = [{**h, "repo_match": "linked_name", "repository_hint": name}
@@ -397,7 +347,65 @@ def _linked_projects(hits: list[dict], name: str, references: list[str]) -> list
     if len(family) != 1:
         return []
     return [{**family[0], "repo_match": "same_owner_family", "repository_hint": name,
-             "unresolved_links": references[:3]}]
+             "unresolved_links": list(references[:3])}]
+
+
+def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
+    """Execute exactly one authorised discovery route. Unknown actions fail closed."""
+    scope, host = step.sites, step.host
+    q, limit = plan.task.question, plan.limit
+    if step.action == "supplied":
+        return {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
+                "results": [{"url": u, "source": "supplied"} for u in plan.sources]}
+    elif step.action == "standard":
+        return {"ok": True, "sources": ["rfc_editor"], "stop_reason": "identifier",
+                "results": [{"url": plan.standard_url, "source": "rfc_editor", "kind": "locator"}]}
+    elif step.action == "version":
+        # An identifier is a locator until its landing is verified.
+        paper = {"url": f"https://arxiv.org/abs/{plan.version}", "source": "arxiv", "kind": "locator"}
+        return {"ok": True, "sources": ["arxiv"], "results": [paper], "stop_reason": "identifier"}
+    elif step.action == "locator":
+        # One fixed lookup inside the existing second round. No page can
+        # nominate a URL, no translation is sent to a provider.
+        return {"ok": True, "sources": ["wikipedia"], "stop_reason": "work_locator",
+                "results": [{"url": plan.locator, "source": "wikipedia", "kind": "locator"}]}
+    elif step.action == "paired_indexes":
+        # Two fixed catalogs share the ordinary search deadline. Give
+        # each a slot even when the other returns many similar entries.
+        missing = list(scope)
+        cancel = threading.Event()
+        jobs = {h: (lambda h=h, other=other: directory.companion_document(h, other, q, cancel))
+                for h, other in (missing, missing[::-1])}
+        groups, _, pending, _ = _collect(jobs, missing, scope, "", limit, cancel)
+        docs = [hit for h in missing for hit in groups.get(h, ())]
+        return {"ok": True, "results": docs, "sources": list(groups), "pending_sources": pending,
+                "directory_status": "matched" if docs else "no_usable_match",
+                "stop_reason": "paired_indexes"}
+    elif step.action == "reference_index":
+        # Substitute a single publisher index for the whole follow-up.
+        # No page-provided terms, URLs or fragments go to a search service.
+        try:
+            docs = directory.cited_documents(host, step.refs, limit, step.heading)
+            return {"ok": True, "results": docs, "sources": [directory.SOURCE],
+                    "directory_status": "matched" if docs else "no_usable_match",
+                    "stop_reason": "reference_index"}
+        except Exception:
+            return {"ok": False, "error": "directory_unavailable", "stop_reason": "reference_index"}
+    elif step.action == "remaining":
+        # Exhaust untried sources within this round's budget, without
+        # repeating a search or counting the same hits a second time.
+        return {"ok": True, "stop_reason": "reused"}
+    elif step.action in {"discover", "document", "alias", "focus", "target", "upstream",
+                         "original", "manual", "conditions", "title_context"}:
+        # Only the initial general search can use the title directory.
+        # A cited-document lookup above replaces a whole search round.
+        opts = {}
+        if fresh:
+            opts["cache_ttl"] = 0
+        if (step.action != "discover" or not plan.budget or plan.task.target or plan.legacy or step.query != q):
+            opts["engines"] = _BASE_ENGINES
+        return federated_search(step.query, platform=plan.task.platform, limit=limit, **opts)
+    raise ValueError("unknown discovery action")
 
 
 def deep_research(
@@ -435,7 +443,6 @@ def deep_research(
     round_logs: list[dict[str, Any]] = []
     all_pages: list[dict[str, Any]] = []
     all_search_hits: list[dict[str, Any]] = []
-    cur_query = f"{target} {q}" if target and target.casefold() not in q.casefold() else q
     last_search_err = ""
     sites = target_sites(q)
     title_query = q if (int(schema_version) > 1 and platform == "web" and not target and not sites
@@ -501,80 +508,30 @@ def deep_research(
             work = work_request(q).get("title", "")
             locator = work_locator(work)
     task = Observation(q, target=target, platform=platform, catalogue=catalogue)
-    if task.focus and int(schema_version) > 1 and fetch_budget and not version:
-        cur_query = task.focus
-    if catalogue.get("phrase"):
-        # Only regroup words the user already provided. Never send catalogue
-        # text or an identifier learned from the record to a provider.
-        cur_query = catalogue["phrase"]
-
-    linked_name = ""
-    references: list[str] = []
-    missing: list[str] = []
-    for ridx in range(1, n_rounds + 1):
-        host = missing[0] if ridx == 2 and missing else ""
-        pair = bool(host and cur_query == q)
-        scope = tuple(missing) if pair else (host,) if host else sites
-        refs, heading = task.manual_leads(host) if host and not pair else ({}, None)
-        reuse = any(r["query"] == cur_query for r in round_logs)
-        if sources is not None:
-            sres = {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
-                    "results": [{"url": u, "source": "supplied"} for u in sources]}
-        elif standard:
-            sres = {"ok": True, "sources": ["rfc_editor"], "stop_reason": "identifier",
-                    "results": [{"url": standard.url, "source": "rfc_editor", "kind": "locator"}]}
-        elif version:
-            # An identifier is a locator until its landing is verified.
-            paper = {"url": f"https://arxiv.org/abs/{version}", "source": "arxiv", "kind": "locator"}
-            sres = {"ok": True, "sources": ["arxiv"], "results": [paper], "stop_reason": "identifier"}
-        elif ridx == 2 and locator and candidate_key(locator) not in task.seen:
-            # One fixed lookup inside the existing second round. No page can
-            # nominate a URL, no translation is sent to a provider.
-            reuse = False
-            sres = {"ok": True, "sources": ["wikipedia"], "stop_reason": "work_locator",
-                    "results": [{"url": locator, "source": "wikipedia", "kind": "locator"}]}
-        elif pair:
-            # Two fixed catalogs share the ordinary search deadline. Give
-            # each a slot even when the other returns many similar entries.
-            cancel = threading.Event()
-            jobs = {h: (lambda h=h, other=other: directory.companion_document(h, other, q, cancel))
-                    for h, other in (missing, missing[::-1])}
-            groups, _, pending, _ = _collect(jobs, missing, scope, "", limit, cancel)
-            docs = [hit for h in missing for hit in groups.get(h, ())]
-            sres = {"ok": True, "results": docs, "sources": list(groups), "pending_sources": pending,
-                    "directory_status": "matched" if docs else "no_usable_match",
-                    "stop_reason": "paired_indexes"}
-            reuse = False
-        elif refs or heading:
-            # Substitute a single publisher index for the whole follow-up.
-            # No page-provided terms, URLs or fragments go to a search service.
-            try:
-                docs = directory.cited_documents(host, refs, limit, heading)
-                sres = {"ok": True, "results": docs, "sources": [directory.SOURCE],
-                        "directory_status": "matched" if docs else "no_usable_match",
-                        "stop_reason": "reference_index"}
-            except Exception:
-                sres = {"ok": False, "error": "directory_unavailable", "stop_reason": "reference_index"}
-        elif reuse:
-            # Exhaust untried sources within this round's budget, without
-            # repeating a search or counting the same hits a second time.
-            sres = {"ok": True, "stop_reason": "reused"}
-        else:
-            # Only the initial general search can use the title directory.
-            # A cited-document lookup above replaces a whole search round.
-            opts = {}
-            if track:
-                opts["cache_ttl"] = 0
-            if ridx > 1 or not fetch_budget or target or int(schema_version) <= 1 or cur_query != q:
-                opts["engines"] = _BASE_ENGINES
-            sres = federated_search(cur_query, platform=platform, limit=limit, **opts)
+    plan = ResearchPlan(task, sites, limit, n_rounds, fetch_budget, timeout, version=version,
+                        standard_url=standard.url if standard else "", sources=tuple(sources or ()),
+                        locator=locator, work=work, registry=bool(registry),
+                        legacy=int(schema_version) <= 1, allow_directory=is_module_enabled("search_oss"))
+    hits: list[dict] = []
+    fetched: list[dict] = []
+    while True:
+        step = plan.decide(round_logs, hits, fetched)
+        if step.stop:
+            break
+        ridx, cur_query, cap = len(round_logs) + 1, step.query, step.read_limit
+        scope, host = step.sites, step.host
+        pair = step.action == "paired_indexes"
+        reuse = step.action == "remaining"
+        if host or step.action == "conditions":
+            task.probe = cur_query
+        sres = _discover(plan, step, fresh=bool(track))
         s_ok = bool(sres.get("ok"))
         s_err = str(sres.get("error") or "")
         if not s_ok and s_err:
             last_search_err = s_err
         hits = list(sres.get("results") or []) if s_ok else []
-        if linked_name and not reuse:
-            hits = _linked_projects(hits, linked_name, references)
+        if step.linked_name:
+            hits = _linked_projects(hits, step.linked_name, step.references)
         if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
             # A provider can ignore phrase matching. Keep the original pool
             # available rather than spending a read on an unrelated page.
@@ -594,29 +551,18 @@ def deep_research(
                 if host and sres.get("stop_reason") == "reference_index":
                     task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
                 fresh.append(url)
-        cap = fetch_budget if ridx == 1 else min(fetch_budget, max(1, fetch_budget // 2))
-        if ridx == 1 and registry:
-            cap -= 1
-        if ridx == 2 and catalogue.get("records"):
-            # Reuse only unspent first-round reads within both original ceilings.
-            cap = min(fetch_budget, cap + fetch_budget - len(all_pages))
-        if target and ridx > 1 and not task.matches:
-            # Do not spend the remaining budget reading unrelated namesakes.
-            cap = min(cap, 1)
         hit_count = len(task.remaining()) if reuse else len(hits)
-        if reuse and (not cap or not hit_count):
-            break
-        fetched: list[dict[str, Any]] = []
-        if sources is not None or pair:
+        fetched = []
+        if step.action == "supplied" or pair:
             batches = [task.plan(fresh, cap)]
         else:
             batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + plan.timeout
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             for to_fetch in batches:
                 if not to_fetch:
                     break
-                allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
+                allowance = plan.timeout if not fetched else max(0.0, deadline - time.monotonic())
                 def read_scope(url):
                     return next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
 
@@ -652,6 +598,8 @@ def deep_research(
             last_search_err = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
         round_logs.append({
             "round": ridx,
+            "action": step.action,
+            "read_limit": step.read_limit + int(ridx == 1 and bool(registry)),
             "query": cur_query,
             "ok": s_ok,
             "error": s_err,
@@ -663,60 +611,10 @@ def deep_research(
             "stop_reason": sres.get("stop_reason", ""),
             "fetched": len(fetched) + int(ridx == 1 and bool(registry)),
         })
-        if standard or version or (target and (not fetch_budget or task.matches)):
-            break
-        if ridx < n_rounds:
-            if target:
-                # Never remove filters or send terms from an untrusted page
-                # as operators. Narrow only a plain question to the supplied name.
-                if ridx == 1 and re.fullmatch(r"[\w][\w. ]*", q):
-                    cur_query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
-            elif platform == "github" and (linked_name or (hits and hits[0].get("repository_hint"))):
-                # Only use the user's term. Do not strip version numbers or
-                # qualifiers to look up a bare name. A page cannot add a URL.
-                name = linked_name or hits[0]["repository_hint"]
-                linked_name = ""
-                cur_query = q
-                if (ridx == 1 and fetch_budget and name in q.split()
-                        and re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]{2,99}", name)
-                        and all(t == name or t.isalpha() for t in q.split())):
-                    # Compare individual GitHub routes. A different owner may
-                    # be the missing upstream even if a namesake was read.
-                    known = {u.rstrip("/").casefold() for u in (*task.discovery, *task.seen)
-                             if repository_matches(u, name)}
-                    # A navigation link can look like owner/repo. Require a
-                    # contextual reference before spending another search.
-                    references = list(dict.fromkeys(
-                        u for _, u in task.context if repository_matches(u, name)
-                        and u.rstrip("/").casefold() not in known))
-                    if references:
-                        linked_name = name
-                        cur_query = f"{name} in:name"
-            elif (work or catalogue.get("criteria") or catalogue.get("phrase") or catalogue.get("more")
-                  or len(catalogue.get("records", ())) > 1):
-                # An unrelated title can turn an artwork into a book or a
-                # product. Fall back to the user's exact words instead.
-                cur_query = q
-            elif ridx == 1 and task.aliases:
-                cur_query = f'"{task.aliases[0]["title"]}"'
-            elif (ridx == 1 and task.publishers and fetch_budget and limit > 0 and s_ok
-                  and is_module_enabled("search_oss") and (missing := task.missing_manuals())):
-                task.probe = cur_query = (q if directory.paired_indexes(missing) and limit >= 2 and fetch_budget >= 4
-                                          else f"site:{missing[0]} {q}")
-            elif task.focus:
-                cur_query = task.focus if task.originals else q
-            elif ridx == 1 and not hits and s_ok and fetch_budget and limit > 0 and platform == "web":
-                cur_query = _document_query(q)
-            elif (ridx == 1 and platform == "web" and fetch_budget and limit > 0
-                  and (probe := limitation_query(q, task.statements, task.subjects))):
-                task.probe = cur_query = probe
-            elif task.subjects:
-                cur_query = q
-            else:
-                cur_query = _derive_followup_query(q, fetched)
-
     any_round_ok = any(r["ok"] for r in round_logs)
     evidence = task.summary(version, fetch_budget, round_logs) if int(schema_version) > 1 else {}
+    if evidence:
+        evidence["halt"] = step.stop
     if registry:
         evidence["registry"] = registry
         if "error" in registry:
