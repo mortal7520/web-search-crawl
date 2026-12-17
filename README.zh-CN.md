@@ -51,6 +51,8 @@ wsc-py read https://example.org/ --engine http --no-cache --respect-robots --jso
 
 ## 系统架构
 
+[项目目标与研究流程](docs/architecture.zh-CN.md)说明怎样找到指定原件、判断下一步读什么，以及如何从每条引文回查。下图展示代码依赖。
+
 ```mermaid
 flowchart TD
     L5["L5 Surfaces 接入面: Go CLI (wsc) / wsc.surfaces.{cli, mcp_crawl, mcp_search, mcp_proxy.mjs, bench}"]

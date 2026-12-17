@@ -51,6 +51,8 @@ Selected fields from a run at [36e82e7](https://github.com/mortal7520/web-search
 
 ## Architecture
 
+[Project goals and research workflow (中文)](docs/architecture.zh-CN.md) describes how the system selects the next source, checks a requested version and traces a citation. The diagram below shows code dependencies.
+
 ```mermaid
 flowchart TD
     L5["L5 Surfaces: Go CLI (wsc) / wsc.surfaces.{cli, mcp_crawl, mcp_search, mcp_proxy.mjs, bench}"]
