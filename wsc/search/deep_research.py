@@ -352,6 +352,12 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
         page = raw.to_dict()
     if not page.get("error") and 300 <= int(page.get("status") or 0) < 400:
         page["error"] = "unresolved_redirect"
+    if provenance and _usable(page) and re.fullmatch(
+            r"\s*(?:#+\s*)?redirecting[.…]*\s+\[click here if you are not redirected\.?\]"
+            r"\([^\n]+\)\s*", page["markdown"], re.I):
+        # A static site's placeholder can return HTTP 200. No permission
+        # to follow its link or treat the notice as the destination.
+        page["error"] = "unresolved_redirect"
     if _usable(page):
         final = (page.get("meta") or {}).get("final_url")
         if not _in_scope(page["url"], sites) or (final and not _in_scope(final, sites)):

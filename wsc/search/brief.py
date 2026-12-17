@@ -163,6 +163,17 @@ def render_brief(result: dict[str, Any]) -> str:
     lines = [_clean(result["query"]), "",
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
     check = evidence.get("applicability")
+    if evidence.get("options"):
+        lines += ["", "分项核对（按原文提到的名称归组，适用场景待核）"]
+        for row in evidence["options"]:
+            lines.append(_clean(row["subject"]))
+            for role, label in (("qualification", "条件线索"), ("capability", "功能线索")):
+                if part := row.get(role):
+                    hint = label if part["topic_matches"] else "仅名称重合，条件待核"
+                    lines.append(f"  [{by_url[part['url']]}] {hint}  字符 {part['start']}–{part['end']}  "
+                                 f"{_clean(part['excerpt'])}")
+            if not row.get("qualification"):
+                lines.append("  未定位到该项的限制或前提。")
     if check and "qualification" in check:
         lines += ["", "适用条件核对（原文线索，需核实是否同一版本和场景）"]
         for key, label in (("capability", "能力描述"), ("qualification", "限制或前提")):
@@ -273,6 +284,8 @@ def render_brief(result: dict[str, Any]) -> str:
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
             "title_not_resolved": "本机没有可核的题名译法",
+            "missing_option_conditions": "比较条件不齐，不能据此认定两者可以互换。",
+            "option_topic_unverified": "部分原句只匹配了名称，尚未核实与用途的关系。",
             "insufficient_comparable_sources": "可用正文不足两处，无法跨页比较",
             "unverified_catalogue_records": "另有同名记录缺少核对条件所需的证据",
             "no_catalogue_record": "该目录没有同名记录",
@@ -287,5 +300,7 @@ def render_brief(result: dict[str, Any]) -> str:
         lines.extend(gaps.get(g, g) for g in evidence["gaps"] if not any(e["reason"] == g for e in errors))
         for p in failed:
             reason = "未能核对作品题名" if p["error"] == "unverified_work_title" else p["error"]
+            if reason == "unresolved_redirect":
+                reason = "只收到跳转提示，未读取落点"
             lines.append(f"{_clean(p['input_url'])}  {p['status']} {_clean(reason)}")
     return "\n".join(lines)

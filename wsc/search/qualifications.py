@@ -26,6 +26,24 @@ _CAPABILITY = re.compile(
 _STOP = set("the and for with from has have does can are how what this that only supports support "
             "work works use using will you limitations 支持 可以 能否 是否 什么 如何 使用".split())
 _SENTENCE = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|\n[ \t]*\n")
+_BOUND = re.compile(
+    r"\b(?:can only|only (?:one|a single)|"
+    r"(?:but|and) (?:all )?within (?:that |a )?single|at most|limited to|no \w+ can)\b|最多|至多|仅限|只能", re.I)
+_LATIN = r"[A-Za-z][A-Za-z0-9]{1,39}"
+_NAME = rf"(?:{_LATIN}|[\u3400-\u9fff]{{2,16}})"
+
+
+def comparison_subjects(query: str) -> tuple[str, ...]:
+    """Explicit pairs only. Do not guess names from snippets, site filters or domains."""
+    text = re.sub(r"(?:^|\s)site:\S+", " ", query[:512], flags=re.I)
+    pairs = re.findall(rf"(?<![\w.-])({_NAME})\s+(?i:vs\.?|versus|[与和跟])\s+({_NAME})(?![\w.-])", text)
+    if not pairs:
+        # Without spaces, 和 may itself be part of a Chinese name.
+        pairs = re.findall(rf"(?<![A-Za-z0-9_.-])({_LATIN})\s*[与和跟]\s*({_LATIN})(?![A-Za-z0-9_.-])", text)
+    if len(pairs) != 1:
+        return ()
+    a, b = pairs[0]
+    return (a, b) if a.casefold() != b.casefold() else ()
 
 
 def _subject(query: str) -> tuple[set[str], set[str]]:
@@ -75,7 +93,7 @@ def _non_prose(text: str) -> tuple[list[int], list[int]]:
     return starts, ends
 
 
-def statements(text: str, query: str) -> dict:
+def statements(text: str, query: str, *, subjects: tuple[str, ...] = ()) -> dict:
     """Shortlist relevant passages per role and page with original text offsets."""
     terms, ids = _subject(query)
     if not terms:
@@ -84,6 +102,9 @@ def statements(text: str, query: str) -> dict:
     text = text[:96000]
     starts, ends = _non_prose(text)
     choices: dict[str, list] = {}
+    focus = terms - ids - {"vs", "versus"} - {t for n in subjects for t in _terms(n)}
+    if subjects:
+        focus -= {t.casefold() for t in re.findall(r"[A-Z]{2,}[A-Za-z0-9]*", query[:512])}
     sentences = []
     parser = None
     start = 0
@@ -126,7 +147,9 @@ def statements(text: str, query: str) -> dict:
                     or _CONDITION.search(prose) or _LIMIT.search(prose) or _CONTRAST.search(prose)):
                 continue
             visible = " ".join("".join(words).split())
-        if _CONTRAST.search(visible) or (_LIMIT.search(visible) and _CONDITION.search(visible)):
+        if subjects and _BOUND.search(visible):
+            role, strength = "qualification", 4
+        elif _CONTRAST.search(visible) or (_LIMIT.search(visible) and _CONDITION.search(visible)):
             role, strength = "qualification", 3
         elif _LIMIT.search(visible):
             role, strength = "qualification", 2
@@ -140,19 +163,57 @@ def statements(text: str, query: str) -> dict:
         else:
             continue
         sentences.append((a, b, visible, role, strength))
-    for (a, b, _, role, strength), matched in zip(sentences, _matches(terms, sentences), strict=True):
-        if len(matched) < 2 and not (matched & ids and (role == "qualification" or len(terms) == 1)):
+    for (a, b, visible, role, strength), matched in zip(sentences, _matches(terms, sentences), strict=True):
+        if subjects:
+            # Stemming and URLs cannot identify a subject. A sentence naming
+            # both options cannot safely be divided into individual claims.
+            names = [n for n in subjects if re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])",
+                re.sub(r"https?://\S+", "", visible), re.I)]
+            if len(names) != 1:
+                continue
+        elif len(matched) < 2 and not (matched & ids and (role == "qualification" or len(terms) == 1)):
             continue
         if scrub_credentials(text[a:b]) != text[a:b]:
             continue
         # Keep alternative contexts until the other half of the comparison
         # is known. Do not collapse a broad rule into one special case.
         point = {"start": a, "end": b, "excerpt": text[a:b], "matched": sorted(matched),
-                 "signal": ("capability", "condition", "exclusion", "contrast")[strength]}
+                 "signal": ("capability", "condition", "exclusion", "contrast", "boundary")[strength]}
+        if subjects:
+            point["subject"] = names[0]
+            point["topic_matches"] = sorted(matched & focus)
+            if role == "capability" and not point["topic_matches"]:
+                continue
         score = (strength, len(matched), bool(matched & ids))
         choices.setdefault(role, []).append((score, point))
+    if subjects:
+        return {role: _best_per_subject(p for _, p in rows) for role, rows in choices.items()}
     return {role: [p for _, p in sorted(rows, key=lambda item: item[0], reverse=True)[:6]]
             for role, rows in choices.items()}
+
+
+def _best_per_subject(points) -> list[dict]:
+    def score(p):
+        return (bool(p["topic_matches"]), p["signal"] == "boundary",
+                len(p["topic_matches"]), p["signal"] != "condition")
+
+    best = {}
+    for p in points:
+        name = p["subject"]
+        if name not in best or score(p) > score(best[name]):
+            best[name] = p
+    return list(best.values())
+
+
+def side_by_side(observations: list[dict], subjects: tuple[str, ...]) -> list[dict]:
+    """Keep passages local to one subject. Even a strong lexical match is a lead."""
+    rows = {name: {"subject": name} for name in subjects}
+    for role in ("qualification", "capability"):
+        candidates = ({"url": page["url"], **p} for page in observations for p in page.get(role, ()))
+        for best in _best_per_subject(candidates):
+            rows[best["subject"]][role] = best
+    return list(rows.values())
 
 
 def limitation_query(query: str, observations: list[dict]) -> str:

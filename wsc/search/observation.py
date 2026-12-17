@@ -13,7 +13,7 @@ from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
-from wsc.search.qualifications import compare_statements, statements
+from wsc.search.qualifications import compare_statements, comparison_subjects, side_by_side, statements
 
 
 def arxiv_version(query: str) -> str:
@@ -52,6 +52,8 @@ class Observation:
         self.title = requested_title(target or query)
         self.question = query
         self.catalogue = catalogue or {}
+        self.subjects = (comparison_subjects(query) if not target and platform in {"web", "supplied"}
+                         and not catalogue else ())
         self.deferred: set[str] = set()
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
@@ -247,7 +249,7 @@ class Observation:
                     start = chapter["start"]
                     body = body[start:chapter["end"]]
                     break
-            if found := statements(body, self.question):
+            if found := statements(body, self.question, subjects=self.subjects):
                 for points in found.values():
                     for point in points:
                         point["start"] += start
@@ -349,8 +351,15 @@ class Observation:
                                 "basis": "page_link", **proof})
         evidence["discoveries"] = discoveries
         evidence["passages"] = self.passages
-        comparison = compare_statements(self.statements, self.question)
-        if comparison or self.probe:
+        if self.subjects:
+            rows = side_by_side(self.statements, self.subjects)
+            evidence["options"] = rows
+            if not all("qualification" in row for row in rows):
+                gaps.append("missing_option_conditions")
+            if any("qualification" in row and not row["qualification"]["topic_matches"] for row in rows):
+                gaps.append("option_topic_unverified")
+        comparison = {} if self.subjects else compare_statements(self.statements, self.question)
+        if comparison or (self.probe and not self.subjects):
             evidence["applicability"] = {"followup": self.probe, **comparison}
             if not comparison:
                 gaps.append("qualification_unverified")
