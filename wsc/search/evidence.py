@@ -11,6 +11,7 @@ from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.aliases import locate_title
 from wsc.search.brief import passage
 from wsc.search.cognition import Cognition, ProposedClaim, UNVERIFIED
+from wsc.search.comparison import source_relations
 from wsc.search.criteria import literal_spans
 from wsc.search.providers import _domain
 
@@ -130,24 +131,28 @@ class ResearchResult:
                         if point := locate_title(pages[url][1]["markdown"], term, exact=True):
                             points.append((url, "criterion", term, point))
         positions, mentions, related = {}, {}, {}
-        for url, role, subject, point in points:
-            if url not in pages:
-                continue
-            i, page = pages[url]
-            item = _anchor(page, point, i, role)
+        texts = {i: p for i, p in pages.values()}
+
+        def bind(i, role, point):
+            item = _anchor(texts[i], point, i, role)
             if not item:
-                continue
+                return
             pos = (i, item["start"], item["end"])
             if pos not in positions:
                 if "locator" in point:
                     item["locator"] = point["locator"]
                 key = positions[pos] = f"A{len(self.graph.anchors) + 1}"
                 self.graph.anchors[key] = dict(anchor_id=key, **item)
+            return positions[pos]
+
+        for url, role, subject, point in points:
+            if url not in pages or not (key := bind(pages[url][0], role, point)):
+                continue
             if role in ("related", "criterion"):
                 refs = related if role == "related" else mentions
                 keys = refs.setdefault(subject, [])
-                if positions[pos] not in keys:
-                    keys.append(positions[pos])
+                if key not in keys:
+                    keys.append(key)
         allowed = {i for url, (i, _) in pages.items() if url in supported}
         for term in self.spec.needs:
             # With a hard target, check only already-scoped passages, never
@@ -161,6 +166,9 @@ class ResearchResult:
                                       state="located" if exact else "related" if refs else "missing",
                                       scope="read_text" if term in self.graph.conditions else "selected_passages",
                                       anchors=refs, entailment=UNVERIFIED))
+        # Provenance is additional context, never evidence for a hard target.
+        claim_anchors = set(self.graph.anchors)
+        self.graph.relations = list(source_relations(self.evidence, {u: p[0] for u, p in pages.items()}, bind))
         groups = self.evidence.get("source_comparison", {}).get("groups", ())
         digests = {i: g["sha256"] for g in groups for i in g["citations"]}
         for url, (i, page) in pages.items():
@@ -169,6 +177,7 @@ class ResearchResult:
                                            status=page.get("status"), archive_ref=page.get("body_sha")
                                            or (page.get("meta") or {}).get("archive_ref", ""),
                                            chars=len(page["markdown"]), input_url=page.get("input_url", url))
+        return claim_anchors
 
     def _bind(self, proposal, batch):
         point = batch.get(proposal["anchor_id"])
@@ -270,22 +279,27 @@ class ResearchResult:
             return False
         if hosts[0].split(".")[-2:] == hosts[1].split(".")[-2:]:
             return False
-        urls = {left["url"], right["url"]}
+        # Alignments index the first member of each identical text group.
+        # A mirror must not evade a shared reference by using a later citation.
+        digests = {left["text_sha256"], right["text_sha256"]}
+        urls = {item["url"] for item in self.graph.artifacts.values() if item["text_sha256"] in digests}
         if any(t.get("from") in urls for t in self.evidence.get("source_traces", ())):
             return False
         comparison = self.evidence.get("source_comparison", {})
-        if not comparison or {i, j}.intersection([*comparison.get("partial", ()), *comparison.get("not_aligned", ())]):
+        pair = {g["citations"][0] for g in comparison.get("groups", ()) if g["sha256"] in digests}
+        if len(pair) != 2 or pair.intersection([*comparison.get("partial", ()), *comparison.get("not_aligned", ())]):
             return False
-        if any({i, j} <= {m["citation"] for m in ref["mentions"]}
+        if any(pair <= {m["citation"] for m in ref["mentions"]}
                for ref in comparison.get("shared_references", ())):
             return False
-        return not any({i, j} <= set(x["citations"]) for x in comparison.get("overlaps", ()))
+        return not any(pair <= set(x["citations"]) for x in comparison.get("overlaps", ()))
 
     def evaluate(self):
-        self._locate()
+        eligible = self._locate()
         spec = task_view(self.spec)
         for item in self.graph.artifacts.values():
-            batch = {k: v for k, v in self.graph.anchors.items() if v["citation"] == item["citation"]}
+            batch = {k: v for k, v in self.graph.anchors.items()
+                     if k in eligible and v["citation"] == item["citation"]}
             if not batch or len(self.graph.claims) >= 24:
                 continue
             shown = {k: {**v, "excerpt": v["excerpt"][:1200]} for k, v in list(batch.items())[:6]}
@@ -299,7 +313,8 @@ class ResearchResult:
         if self.graph.claims:
             draft = yield from self.cognition.ask("synthesize_delta", spec=spec, verified_graph={
                 "artifacts": list(self.graph.artifacts.values()), "proposals": list(self.graph.claims.values()),
-                "gaps": self.evidence["gaps"], "criteria": self.criteria, "basis": "anchors_only"})
+                "gaps": self.evidence["gaps"], "criteria": self.criteria, "basis": "anchors_only",
+                "relations": self.graph.relations, "independence": "unverified"})
             if draft:
                 self._review(draft)
 
@@ -313,6 +328,8 @@ class ResearchResult:
                  "candidate" if graph.anchors or graph.artifacts else "missing")
         return dict(task=task_view(self.spec), frontier=graph.frontier.snapshot(),
                     reads=graph.read_ledger(self.spec), criteria=self.criteria,
+                    relations=graph.relations, independence="unverified",
+                    distinct_texts=len({a["text_sha256"] for a in graph.artifacts.values()}),
                     cognition=self.cognition.report(), state=state,
                     entailment="per_claim" if assessed else UNVERIFIED,
                     artifacts=list(graph.artifacts.values()), anchors=list(graph.anchors.values()),

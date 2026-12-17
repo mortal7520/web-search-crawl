@@ -48,12 +48,21 @@ def test_two_accounts_refer_to_same_normative_section(monkeypatch, mode):
     row, = result["evidence"]["source_comparison"]["shared_references"]
     assert result["evidence"]["assessment"]["reads"] == 3
     assert row["identifier"] == "RFC 4321 3.2"
+    report = result["research"]
+    reference, = [r for r in report["relations"] if r["kind"] == "shared_reference"]
+    anchors = {a["anchor_id"]: a for a in report["anchors"]}
+    assert {result["citations"][i-1]["url"] for i in reference["citations"]} == {a, b}
+    assert [anchors[k]["excerpt"] for k in reference["anchors"]] == [p["excerpt"] for p in row["mentions"]]
+    assert not report["findings"]
     if mode != "ok":
         assert "source" not in row
+        assert "source" not in reference and "qualification" not in reference
         return
     note = row["qualification"]
     assert text[note["start"]:note["end"]] == paragraph == note["excerpt"]
     assert result["citations"][row["source"]["citation"]-1]["url"] == root+".txt"
+    assert anchors[reference["source"]]["citation"] == row["source"]["citation"]
+    assert anchors[reference["qualification"]]["excerpt"] == paragraph
 
 
 def test_edition_route_leaves_explicit_formats_domains_and_mixed_ids_untouched():
@@ -83,6 +92,14 @@ def test_real_search_path_keeps_revisions_and_offsets(monkeypatch):
     assert [g["citations"] for g in result["groups"]] == [[1, 2], [3]]
     pair, = result["overlaps"]
     assert pair["citations"] == [1, 3] and result["independence"] == "unverified"
+    report = data["research"]
+    assert report["distinct_texts"] == 2 and report["independence"] == "unverified"
+    same, change = report["relations"]
+    assert same == dict(kind="same_text", citations=[1, 2])
+    assert change["kind"] == "text_overlap" and change["citations"] == [1, 3]
+    for ref, text in zip(change["difference"], (texts[0], texts[2]), strict=True):
+        point = next(a for a in report["anchors"] if a["anchor_id"] == ref)
+        assert text[point["start"]:point["end"]] == point["excerpt"]
     for i, (a, b), term in zip([0, 2], pair["difference"], ["120", "12"], strict=True):
         assert texts[i][a:b] == term
     view = research("东岸", rounds=1, brief=True)
@@ -208,3 +225,32 @@ def test_exact_read_does_not_open_other_locations(monkeypatch, mode):
     assert calls == ([] if mode == "robots" else [BASE])
     assert (not p.error) == (mode == "alternate")
     assert not router.fetch(BASE, exact_url=True).ok()
+
+
+def test_mirror_cannot_be_a_second_independent_observer_of_the_same_publication(monkeypatch):
+    from wsc.surfaces.mcp_search import research_start, research_step
+
+    urls = ["https://journal.example/field", "https://mirror.invalid/field", "https://daily.example/story"]
+    body = ["Quartz calibration A was accepted. doi:10.1234/alpha"] * 2
+    body += ["Version B for cold weather needs testing. doi:10.1234/alpha"]
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, markdown=body[urls.index(u)], status=200,
+                                                           meta={"final_url": u}))
+    msg = json.loads(research_start("Quartz calibration testing", sources=urls, purpose="compare"))
+    def step(d, proposal=None):
+        return json.loads(research_step(d["research_id"], d["continuation"], proposal))
+    msg = step(msg)
+    for i in range(3):
+        excerpt = msg["request"]["arguments"]["artifact_chunk"]["anchors"][0]
+        assert excerpt["citation"] == i + 1
+        claim = dict(quote=excerpt["excerpt"], statement=excerpt["excerpt"], relation="supports",
+                     anchor_id=excerpt["anchor_id"], inferred=False)
+        msg = step(msg, [claim] if i else [])
+    snapshot = msg["request"]["arguments"]["verified_graph"]
+    assert snapshot["independence"] == "unverified"
+    assert [row["kind"] for row in snapshot["relations"]] == ["same_text", "shared_reference"]
+    reviews = [dict(claim_id=f"C{i}", entailment="supported", applies=True, reason="Mentions procedure.")
+               for i in (1, 2)]
+    finding = dict(kind="independent_delta", main="C1", additional="C2", before="Choose A",
+                   changes_decision="Run a second study before choosing B", independence="Separate titles")
+    r = step(msg, dict(reviews=reviews, findings=[finding]))["result"]["research"]
+    assert not r["findings"] and r["rejected_proposals"] == 1

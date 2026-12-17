@@ -90,6 +90,10 @@ def test_linked_namesake_requires_second_hit_and_read(gh, monkeypatch, indexed):
     assert reads == [BASE + WRAPPER] + ([BASE + ROOT] if indexed else [])
     if indexed:
         assert data["evidence"]["discoveries"][0]["to"] == BASE + ROOT
+        links = [e for e in data["research"]["relations"] if e["kind"] == "links_to"]
+        point = next(a for a in data["research"]["anchors"] if a["anchor_id"] == links[0]["anchor"])
+        assert point["citation"] == links[0]["citations"][0]
+        assert data["citations"][links[0]["citations"][1]-1]["url"] == BASE + ROOT
         assert "上游身份待核" in render_brief(data)
     else:
         assert not data["evidence"]["discoveries"] and "同名候选" not in render_brief(data)

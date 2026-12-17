@@ -263,3 +263,37 @@ def compare_sources(pages: list[dict], terms: list[str]) -> dict:
     return {"groups": groups, "overlaps": pairs, "partial": clipped, "not_aligned": skipped,
             "shared_references": shared_references(pages, groups),
             "independence": "unverified", "query_strings": _coverage(pages, terms, groups) if terms and len(groups) > 1 else []}
+
+
+def source_relations(evidence, citations, bind):
+    """Use the existing alignment, never interpret text groups as independent witnesses."""
+    comparison = evidence.get("source_comparison", {})
+    for group in comparison.get("groups", ()):
+        if len(group["citations"]) > 1:
+            yield dict(kind="same_text", citations=group["citations"])
+    for link in evidence.get("discoveries", ()):
+        i, j = citations.get(link["from"]), citations.get(link["to"])
+        if i and j and i != j and (key := bind(i, "link_context", link)):
+            yield dict(kind="links_to", citations=[i, j], anchor=key)
+    for ref in comparison.get("shared_references", ()):
+        anchors = {m["citation"]: key for m in ref["mentions"]
+                   if (key := bind(m["citation"], "reference", m))}
+        if len(anchors) < 2:
+            continue
+        row = dict(kind="shared_reference", identifier=ref["identifier"],
+                   citations=list(anchors), anchors=list(anchors.values()))
+        if source := ref.get("source"):
+            i = source["citation"]
+            if key := bind(i, "referenced_section", source):
+                row["source"] = key
+                if ref.get("qualification") and (key := bind(i, "qualification", ref["qualification"])):
+                    row["qualification"] = key
+        yield row
+    for pair in comparison.get("overlaps", ()):
+        row = dict(kind="text_overlap", citations=pair["citations"], shared=pair["shared"])
+        if pair.get("contexts") and all(pair["contexts"]):
+            keys = [bind(i, "text_difference", ctx)
+                    for i, ctx in zip(pair["citations"], pair["contexts"], strict=True)]
+            if all(keys):
+                row["difference"] = keys
+        yield row

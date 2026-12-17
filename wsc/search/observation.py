@@ -81,6 +81,7 @@ class EvidenceGraph:
         self.frontier = LeadFrontier()
         self.artifacts: dict[int, dict] = {}
         self.anchors: dict[str, dict] = {}
+        self.relations: list[dict] = []
         self.claims: dict[str, dict] = {}
         self.deferred = self.frontier.deferred
         self.aliases: list[dict[str, str]] = []
