@@ -8,6 +8,10 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from wsc.search import directory, standards
+from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.cognition import Cognition
+from wsc.search.delivery import assess
+from wsc.search.evidence import ResearchResult, task_view
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import _usable
 from wsc.search.papers import first_versions, same_title
@@ -51,12 +55,22 @@ class ResearchRun:
     pdf: dict | None = None
     hits: list[dict] = field(default_factory=list)
     error: str = ""
+    cognition: Cognition = field(default_factory=Cognition)
+    result: ResearchResult | None = None
 
     def execute(self, discover: Callable, read: Callable, paper_reader: Callable | None = None) -> str:
+        """Drive the same steps to completion without a host."""
+        return self.cognition.finish(self.steps(discover, read, paper_reader))
+
+    def steps(self, discover: Callable, read: Callable, paper_reader: Callable | None = None):
         """Advance one observed round at a time. Only the planner can stop the run."""
+        req, task = self.plan.request, self.plan.task
         while True:
             step = self.plan.decide()
             if step.stop:
+                if not req.legacy:
+                    self.result = ResearchResult(req, task, assess(self, step.stop), self.cognition)
+                    yield from self.result.evaluate()
                 return step.stop
             if step.host or step.action == "conditions":
                 self.plan.task.probe = step.query
@@ -66,10 +80,32 @@ class ResearchRun:
             else:
                 result = discover(self.plan, step, fresh=bool(self.plan.request.track))
             hits, fresh = _offer(self, step, result)
+            task.frontier.suggestions.clear()
+            if (not req.legacy and not req.sources and step.read_limit and not self.plan.version
+                    and not self.plan.standard_url and not req.manual and not step.host):
+                menu = task.frontier.menu()
+                if len(menu) > 1:
+                    proposals = yield from self.cognition.ask(
+                        "propose_leads", spec=task_view(req), evidence_summary=self._summary(menu, step))
+                    task.frontier.nominate(proposals or [], menu)
             count = len(self.plan.task.remaining()) if step.action == "remaining" else len(hits)
             fetched, selections = _read_batch(self, step, fresh, bool(result.get("_pool")), read)
             _record(self, step, result, hits, count, fetched, selections, paper_reader)
             self.plan.checkpoint()
+
+    def _summary(self, menu, step):
+        task = self.plan.task
+        hits = {h.get("url"): h for h in self.hits}
+        rows = []
+        for key, url in menu.items():
+            source = hits.get(url, {})
+            rows.append(dict(lead_id=key, url=scrub_credentials(url),
+                             title=scrub_credentials(str(source.get("title", ""))[:180]),
+                             snippet=scrub_credentials(str(source.get("snippet", ""))[:300])))
+        return dict(leads=rows, reads=len(task.readings), failures=len(task.failures),
+                    pending_checks=task.rounds[-1].get("pending_checks", []) if task.rounds else [],
+                    observations=[p["excerpt"][:320] for p in task.passages[-4:]],
+                    allowance=step.read_limit)
 
 
 def _in_scope(url: str, sites: tuple[str, ...]) -> bool:

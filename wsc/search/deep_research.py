@@ -8,6 +8,7 @@ import queue
 import re
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 from wsc.fetch.router import fetch
@@ -19,6 +20,8 @@ from wsc.search.aliases import language_titles, work_locator
 from wsc.search.criteria import request_limits
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
+from wsc.search.cognition import Cognition, PURPOSES
+from wsc.search.evidence import task_view
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, _usable, arxiv_version, verify_version
 from wsc.search.papers import lookup_title, origin_topic, paper_title
@@ -461,11 +464,20 @@ def deep_research(
     find: str | None = None,
     column: str = "full",
     paper_reader: Callable | None = None,
-) -> dict[str, Any]:
+    max_reads: int | None = None,
+    purpose: str | None = None,
+    cognition: Cognition | None = None,
+):
     """Validate one request before any directory, search or document I/O."""
     q = (query or "").strip()
     if not q:
         return {"ok": False, "error": "empty query", "schema_version": schema_version}
+    if max_reads is not None and (type(max_reads) is not int or max_reads < 0):
+        return {"ok": False, "error": "invalid_read_limit"}
+    if purpose is not None and purpose not in PURPOSES:
+        return {"ok": False, "error": "invalid_purpose"}
+    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or cognition and cognition.hosted):
+        return {"ok": False, "error": "research_controls_require_v2"}
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
     default_budget = len(sources) if isinstance(sources, list) else 4
@@ -480,6 +492,8 @@ def deep_research(
             if not matches_site(host, (host,)) or arxiv_version(q):
                 return {"ok": False, "error": "invalid_site_scope", "schema_version": schema_version}
             q = f"site:{host} {q}"
+        if max_reads is not None:
+            ceiling = max_reads if ceiling is None else min(ceiling, max_reads)
         if ceiling is not None:
             fetch_budget = min(fetch_budget, ceiling)
     search_query = q
@@ -562,10 +576,10 @@ def deep_research(
                           required_text=required_text, symbol=symbol,
                           manual=ManualEntry.parse(subject) if (int(schema_version) > 1 and not terms and not target
                                   and platform in {"web", "supplied"} and not find and not version) else None)
-    return _execute(req, paper_reader)
+    return _execute(req, paper_reader, cognition or Cognition(), purpose)
 
 
-def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
+def _execute(req: ResearchRequest, paper_reader: Callable | None, cognition: Cognition, purpose: str | None):
     binding = previous = None
     track, recall = req.track, req.recall
     if track is not None or recall is not None:
@@ -583,9 +597,23 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
         if recall:
             return {"ok": True, "query": req.question, "schema_version": 2, "tracking": history.recalled(recall, previous)}
 
-    run = _prepare(req)
-    halt = run.execute(_discover, _read_candidate, paper_reader)
-    return _deliver(run, halt, binding, previous)
+    def session():
+        scoped = req
+        if not req.legacy:
+            context = task_view(req)
+            question = context.pop("question")
+            context["requested_purpose"] = purpose
+            draft = yield from cognition.ask("compile_intent", raw_query=question, context=context)
+            scoped = replace(req, purpose=purpose or (draft or {}).get("purpose", req.purpose),
+                             needs=tuple((draft or {}).get("needs", ())))
+        # Even identifier/directory lookups start after the first host step.
+        run = _prepare(scoped)
+        run.cognition = cognition
+        halt = yield from run.steps(_discover, _read_candidate, paper_reader)
+        return _deliver(run, halt, binding, previous)
+
+    runner = session()
+    return runner if cognition.hosted else cognition.finish(runner)
 
 
 def _prepare(req: ResearchRequest) -> ResearchRun:

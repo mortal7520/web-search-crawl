@@ -1,21 +1,21 @@
 """Turn a stopped run into the shared library, CLI and MCP result."""
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from wsc.search.runtime import ResearchRun
+if TYPE_CHECKING:
+    from wsc.search.runtime import ResearchRun
 
 
-def deliver(run: ResearchRun, halt: str, binding=None, previous=None) -> dict:
-    """Assemble both output schemas from the stopped plan without fetching more pages."""
+def assess(run: ResearchRun, halt: str) -> dict:
+    """Seal the single evidence projection before any display truncation."""
     plan = run.plan
     task, req = plan.task, plan.request
     q, catalogue = task.question, task.catalogue
     version, locator = plan.version, plan.locator
     standard, registry, proof, pdf = run.standard, run.registry, run.proof, run.pdf
     limit, fetch_budget, schema_version = req.limit, req.budget, req.schema_version
-    target, track, sources = req.target, req.track, req.sources or None
-    any_round_ok = any(r["ok"] for r in task.rounds)
+    target, sources = req.target, req.sources or None
     evidence = task.summary(version, fetch_budget) if int(schema_version) > 1 else {}
     if evidence:
         evidence["halt"] = halt
@@ -80,6 +80,20 @@ def deliver(run: ResearchRun, halt: str, binding=None, previous=None) -> dict:
                 evidence["stop"] = "target_terms_missing"
         if req.find or req.terms or plan.origin_topic or "writer_limits" in evidence:
             task.rounds[-1]["progress"] = evidence["assessment"]["status"]
+    return evidence
+
+
+def deliver(run: ResearchRun, halt: str, binding=None, previous=None) -> dict:
+    """Read the stopped graph only. No discovery, new reads or inference."""
+    plan = run.plan
+    task, req = plan.task, plan.request
+    q = task.question
+    standard, proof, locator = run.standard, run.proof, plan.locator
+    limit, schema_version = req.limit, req.schema_version
+    target, track, sources = req.target, req.track, req.sources or None
+    any_round_ok = any(r["ok"] for r in task.rounds)
+    evidence = run.result.evidence if run.result is not None else assess(run, halt)
+    catalogue = evidence.get("catalogue", {})
     tracking = {}
     if track:
         from wsc.search import history
@@ -88,9 +102,10 @@ def deliver(run: ResearchRun, halt: str, binding=None, previous=None) -> dict:
             tracking = history.record(binding, previous, task.originals, evidence)
         except (ValueError, OSError):
             tracking = {"error": "receipt_write_failed"}
+    previews = []
     for page in task.readings:
         body = page.get("markdown") or ""
-        page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
+        previews.append({**page, "markdown": body[:6000] if body[:6000].strip() else body.lstrip()[:6000]})
 
     if int(schema_version) <= 1:
         out_v1: dict[str, Any] = {
@@ -98,7 +113,7 @@ def deliver(run: ResearchRun, halt: str, binding=None, previous=None) -> dict:
             "schema_version": 1,
             "query": q,
             "search": {"count": len(run.hits), "results": run.hits[:limit]},
-            "fetched": task.readings,
+            "fetched": previews,
         }
         if not any_round_ok:
             out_v1["error"] = run.error or "all search rounds failed"
@@ -126,9 +141,11 @@ def deliver(run: ResearchRun, halt: str, binding=None, previous=None) -> dict:
         "evidence": evidence,
         "citations": citations,
         "failed_fetches": task.failures,
-        "fetched": task.readings,
+        "fetched": previews,
         "search_hits": run.hits[: limit * 2],
     }
+    if run.result is not None:
+        out_v2["research"] = run.result.as_dict()
     if proof and "error" in proof:
         out_v2["paper_lookup"] = proof  # v2 callers predating round accounting
     if standard and not citations:
