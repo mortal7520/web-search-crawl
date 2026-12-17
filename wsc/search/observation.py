@@ -8,7 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.search import directory
-from wsc.search.aliases import compare_titles, identifiers
+from wsc.search.aliases import compare_titles, identifiers, locate_title
 from wsc.search.brief import _terms, passage
 from wsc.search.bridges import method_link, operation_profile
 from wsc.search.comparison import compare_sources
@@ -217,6 +217,11 @@ class Observation:
     def remaining(self) -> list[str]:
         return [u for u in self.discovery if candidate_key(u) not in self.seen and u not in self.deferred]
 
+    def linked_evidence(self, missing: set[str]) -> set[str]:
+        """A menu destination alone says nothing about the missing text."""
+        return {key for (_, key), point in self.context.items()
+                if any(locate_title(point["excerpt"], term, exact=True) for term in missing)}
+
     def manuals(self) -> dict[str, dict]:
         """Keep publisher conditions separate from other, often translated, accounts."""
         verified = {p["url"] for p in self.originals.values()
@@ -343,8 +348,9 @@ class Observation:
                 if claim["kind"] != "canonical" or not linked_to(relevant):
                     take(u, "declared_source")
                     self.discovery[u].update(linked_from=claim["from"], declaration=claim["kind"])
-        linked = linked_to(relevant) or linked_to(references)
-        if not linked and not self.context:
+        linked = (linked_to(self.linked_evidence(missing)) if missing
+                  else linked_to(relevant) or linked_to(references))
+        if not missing and not linked and not self.context:
             linked = next((u for u in pending if candidate_key(u) not in self.seen
                            and candidate_key(u) in self.links), None)
         if linked and len(chosen) < cap:

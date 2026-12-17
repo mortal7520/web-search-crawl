@@ -370,7 +370,8 @@ class ResearchPlan:
                 return Decision("remaining", query, cap, self.request.sites)
             return Decision(action, query, cap, self.request.sites, **kwargs)
 
-        if any(task.discovery[u].get("recovered_by") for u in task.remaining()):
+        if any((origin := task.discovery[u].get("recovered_by"))
+               and (not self.request.required_text or origin != "citation") for u in task.remaining()):
             return Decision("remaining", q, cap, self.request.sites)
         if self.request.document:
             if any(self.document_path(u) for u in task.remaining()):
@@ -457,8 +458,9 @@ class ResearchPlan:
 
     def _has_lead(self, remaining):
         missing = {c["term"] for c in self.task.checks if c["kind"] == "literal" and c["state"] != "observed"}
+        evidence = self.task.linked_evidence(missing)
         return any(missing.intersection(self.task.discovery[u].get("term_hints", ()))
-                   or candidate_key(u) in self.task.links for u in remaining)
+                   or candidate_key(u) in evidence for u in remaining)
 
 
 def _fragment_query(query: str, terms: tuple[str, ...]) -> str:

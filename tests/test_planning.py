@@ -625,7 +625,7 @@ def test_soft_wrap_is_localized_in_original_coordinates(monkeypatch, gap, found)
         assert "跨行核对" in research(q, sources=URLS[:1], brief=True)
 
 
-@pytest.mark.parametrize("outcome", ["hit", "down", "hint"])
+@pytest.mark.parametrize("outcome", ["hit", "down", "hint", "menu"])
 def test_noisy_pool_does_not_prevent_fragment_search_or_lose_fallback(monkeypatch, outcome):
     queries, reads = [], []
     q = "只在 sample.example 查 冬季 偏差 Catalog，正文必须包含“phase”和“shift”，最多读 2 页"
@@ -637,13 +637,15 @@ def test_noisy_pool_does_not_prevent_fragment_search_or_lose_fallback(monkeypatc
                                           for u in URLS[:3]])
         if outcome == "down":
             return dict(ok=False, error="failed")
-        return dict(ok=True, results=[dict(url=URLS[4], snippet="phase shift"),
+        return dict(ok=True, results=[dict(url=URLS[4], snippet="" if outcome == "menu" else "phase shift"),
                                       dict(url="https://other.example/", snippet="phase shift")])
 
     def read(url, **opts):
         reads.append(url)
         assert url in URLS and opts["exact_url"] and opts["respect_robots"]
         body = "unrelated document" if url == URLS[0] else "winter phase shift"
+        if outcome == "menu" and url == URLS[0]:
+            return Page(url=url, status=200, markdown=body, links=[URLS[1]], meta={"final_url": url})
         return Page(url=url, status=200, markdown=body, meta={"final_url": url})
 
     monkeypatch.setattr(dr, "federated_search", search)
@@ -652,7 +654,7 @@ def test_noisy_pool_does_not_prevent_fragment_search_or_lose_fallback(monkeypatc
     assert len(queries) == (1 if outcome == "hint" else 2)
     if outcome != "hint":
         assert queries[-1] == "site:sample.example Catalog phase shift"
-    expected = URLS[4] if outcome == "hit" else URLS[1]
+    expected = URLS[4] if outcome in {"hit", "menu"} else URLS[1]
     assert reads == [URLS[0], expected]
     assert d["evidence"]["assessment"]["supported_by"] == [expected]
     assert d["query"] == q
