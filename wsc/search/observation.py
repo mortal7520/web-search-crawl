@@ -240,9 +240,9 @@ class Observation:
             # Loose topic overlap cannot restrict a whole-document comparison.
             body = page["markdown"]
             start = 0
-            for chapter in (selected or {}).get("section", ()):
+            for chapter in reversed((selected or {}).get("section", ())):
                 title = chapter["title"]
-                if re.fullmatch(r"\w[\w.-]+", title) and re.search(
+                if re.fullmatch(r"\w[\w.-]+(?:\s+v?\d+(?:\.\d+)*)?", title, re.I) and re.search(
                         rf"(?<!\w){re.escape(title)}(?!\w)", self.question, re.I):
                     start = chapter["start"]
                     body = body[start:chapter["end"]]

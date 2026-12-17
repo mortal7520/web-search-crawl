@@ -265,7 +265,7 @@ def render_brief(result: dict[str, Any]) -> str:
             if route.get("directory"):
                 lines.append(f"    官方目录「{_clean(route['entry'])}」  {_clean(route['directory'])}")
     gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
-            "section_identity_mismatch": "章节对象或版本与问题不符，未用它代替目标。",
+            "section_identity_mismatch": "章节对象或版本未能匹配，未用它代替目标。",
             "qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
             "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",

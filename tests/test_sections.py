@@ -65,12 +65,15 @@ def test_comparison_and_extra_stay_inside_requested_section(monkeypatch):
 
 
 def test_generic_heading_cannot_hide_an_explicit_answer():
-    text = "# Storage\n\nAbout our company.\n\n# Notes\n\nA Caldera storage interruption can last a day."
+    text = "# Storage\n\nAbout our company.\n\n# Notes\n\nCaldera storage interruptions can last a day."
     p = passage(text, "Caldera storage interruption")
     assert p["section"][-1]["title"] == "Notes" and "a day" in p["excerpt"]
 
 
-@pytest.mark.parametrize("wanted,other", [("Tira-X", "Tira-Y"), ("Atlas 2.0", "Atlas 1.0")])
+@pytest.mark.parametrize("wanted,other", [
+    ("Tira-X", "Tira-Y"), ("Tira-X", "Tira"), ("Foo.X", "Foo.Y"),
+    ("Atlas 2.0", "Atlas 1.0"), ("Atlas 2.0", "Atlas"), ("Atlas 2", "Atlas 1"),
+])
 def test_wrong_identity_gap_identifies_only_affected_source(monkeypatch, wanted, other):
     pages = {URL: f"## {other}\n\nA thermal cutoff is not supported.",
              URL + "/two": f"## {wanted}\n\nA thermal cutoff is supported."}
@@ -87,6 +90,17 @@ def test_shared_topics_cannot_hide_conditions_elsewhere(monkeypatch):
     monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=body, meta={"final_url": u}))
     r = dr.deep_research("Unix worker threads", sources=[URL])
     assert "processor" in r["evidence"]["applicability"]["qualification"]["excerpt"]
+
+
+@pytest.mark.parametrize("target", ["Caldera", "Atlas 2.0"])
+def test_nested_object_scope(monkeypatch, target):
+    claim = f"{target} supports parallel storage."
+    wrong = "Meridian does not support parallel storage."
+    body = f"# Storage\n\n## {target}\n\n{claim}\n\n## Meridian\n\n{wrong}"
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=body, meta={"final_url": u}))
+    r = dr.deep_research(target + " parallel storage", sources=[URL])
+    assert not r["evidence"].get("applicability") and wrong not in render_brief(r)
+    assert claim in render_brief(r)
 
 
 def test_complementary_paragraphs_and_chinese_boundaries():
