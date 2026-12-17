@@ -128,3 +128,34 @@ def test_no_empty_comparison_when_no_usable_leads(pool):
     result = dr.deep_research(Q, sources=[ONE, TWO])
     assert not result["ok"] and "options" not in result["evidence"]
     assert "missing_option_conditions" in result["evidence"]["gaps"]
+
+
+def test_research_spends_followup_on_missing_subject_without_dropping_site(monkeypatch):
+    queries = []
+    urls = [f"https://docs.example/{i}" for i in range(3)]
+    texts = ["LUMA requires a local worker for parallel imports.",
+             "VELA does not support the audio plugin.", B]
+
+    def search(q, **kwargs):
+        queries.append(q)
+        return {"ok": True, "results": [{"url": u} for u in (urls[:2] if len(queries) == 1 else urls[2:])]}
+
+    def read(url, **opts):
+        return Page(url=url, status=200, markdown=texts[urls.index(url)], meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    q = "site:docs.example " + Q
+    result = dr.deep_research(q, max_fetch=2)
+    assert queries == [q, 'site:docs.example LUMA vs "VELA" parallel imports documentation']
+    assert result["evidence"]["options"][1]["qualification"]["url"] == urls[2]
+    assert len(result["fetched"]) == 3
+
+
+def test_reject_named_but_irrelevant_condition_in_same_language(pool):
+    bodies, _ = pool
+    bodies[ONE] = "甲工具不能将一个新的加密组件链接到程序中。"
+    bodies[TWO] = "乙工具支持多个进程写入，但是必须保证串行写入。"
+    e = dr.deep_research("甲工具 和 乙工具 能让多个进程同时写入吗", sources=[ONE, TWO])["evidence"]
+    assert e["options"][0] == {"subject": "甲工具"}
+    assert e["options"][1]["qualification"]["url"] == TWO

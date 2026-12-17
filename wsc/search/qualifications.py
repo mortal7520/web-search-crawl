@@ -103,7 +103,7 @@ def statements(text: str, query: str, *, subjects: tuple[str, ...] = ()) -> dict
     text = text[:96000]
     starts, ends = _non_prose(text)
     choices: dict[str, list] = {}
-    focus = terms - {"vs", "versus"} - {t for n in subjects for t in _terms(n)}
+    focus = terms - {"vs", "versus", "同时", "多个"} - {t for n in subjects for t in _terms(n)}
     if subjects:
         # A leading mixed-case product can qualify the first name. Keep
         # standalone feature acronyms and version numbers as query terms.
@@ -188,8 +188,13 @@ def statements(text: str, query: str, *, subjects: tuple[str, ...] = ()) -> dict
         if subjects:
             point["subject"] = names[0]
             point["topic_matches"] = sorted(matched & focus)
-            if role == "capability" and not point["topic_matches"]:
-                continue
+            if not point["topic_matches"]:
+                # Only keep a name-only limitation for cross-script reading.
+                # A same-language mention with no topic overlap is noise.
+                han_query = any(re.search(r"[\u3400-\u9fff]", t) for t in focus)
+                han_text = bool(re.search(r"[\u3400-\u9fff]", visible))
+                if role == "capability" or (focus and han_query == han_text):
+                    continue
         score = (strength, len(matched), bool(matched & ids))
         choices.setdefault(role, []).append((score, point))
     if subjects:
@@ -221,12 +226,25 @@ def side_by_side(observations: list[dict], subjects: tuple[str, ...]) -> list[di
     return list(rows.values())
 
 
-def limitation_query(query: str, observations: list[dict]) -> str:
+def limitation_query(query: str, observations: list[dict], subjects: tuple[str, ...] = ()) -> str:
     """Ask once, within an existing round. No page-supplied search terms."""
-    if not any("capability" in p for p in observations):
-        return ""
     if any(t in {"AND", "OR", "NOT"} or not re.fullmatch(r"(?:site:)?\w[\w.-]*", t, re.I)
            for t in query.rstrip("?？").split()):
+        return ""
+    if subjects:
+        # Keep the full question and its filters. Highlight only a missing
+        # name already in the request, never a phrase supplied by a page.
+        missing = [r["subject"] for r in side_by_side(observations, subjects)
+                   if not r.get("qualification", {}).get("topic_matches")]
+        if len(missing) != 1:
+            return ""
+        name = missing[0]
+        parts = query.rstrip("?？").split()
+        if parts.count(name) == 1:
+            parts[parts.index(name)] = f'"{name}"'
+            return " ".join(parts) + (" 官方文档" if re.search(r"[\u3400-\u9fff]", query) else " documentation")
+        return ""
+    if not any("capability" in p for p in observations):
         return ""
     suffix = "限制" if re.search(r"[\u3400-\u9fff]", query) else "limitations"
     if suffix in query.lower():
