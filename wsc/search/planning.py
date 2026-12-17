@@ -323,6 +323,14 @@ class ResearchPlan:
             # Use the user's own words only. A web page cannot add a new condition.
             if task.remaining():
                 return Decision("remaining", q, cap, self.request.sites)
+            if target and platform == "web" and not task.matches:
+                # Search engines can overconstrain a title with body words. Drop
+                # plain topical hints only, never operators or a site boundary.
+                words = re.sub(r"(?i)(?:^|\s)site:[\w.-]+(?=\s|$)", " ", q).strip()
+                if re.fullmatch(r"[\w ]+", words) and not re.search(r"\b(?:AND|OR|NOT)\b", words):
+                    name = " ".join([*(f"site:{s}" for s in self.request.sites), f'"{target}"'])
+                    if not any(log["query"] == name for log in logs):
+                        return search("target", name)
             return search("original", logs[0]["query"] + " " + " ".join(f'"{t}"' for t in self.request.required_text))
         if target:
             query = logs[-1]["query"]

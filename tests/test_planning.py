@@ -500,3 +500,25 @@ def test_target_and_text_require_same_landing(monkeypatch, capsys, surface):
     assert result["evidence"]["assessment"]["supported_by"] == [URLS[2]]
     assert "identity_unverified" in result["evidence"]["gaps"]
     assert [item["url"] for item in result["evidence"]["direct"]] == [URLS[2]]
+
+
+def test_title_probe_keeps_site_and_all_text_requirements(monkeypatch):
+    target = "Archive Index"
+    name = 'site:sample.example "Archive Index"'
+    calls = []
+
+    def search(query, **kw):
+        calls.append(query)
+        return dict(ok=True, results=[dict(url=URLS[0], title=target)] if query == name else [])
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, title=target,
+                                                        markdown="Original printed guide", meta={"final_url": u}))
+    q = "只在 sample.example 查 printed，正文必须包含“printed”和“guide”"
+    result = dr.deep_research(q, target=target, rounds=2)
+    assert calls == ["Archive Index site:sample.example printed", name]
+    assert result["evidence"]["assessment"]["supported_by"] == URLS[:1]
+    assert not dr.deep_research(q.replace("guide", "newspaper"), target=target)["ok"]
+    calls.clear()
+    dr.deep_research(q.replace("printed，", "printed -draft，"), target=target)
+    assert all("-draft" in query for query in calls)
