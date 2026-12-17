@@ -60,6 +60,7 @@ def read_paper(version, phrase, column):
                 return {**info, "error": result["error"], "empty_pages": result.get("empty_pages", []),
                         "truncated": result.get("truncated", False)}
             return {**info, "ok": True, "matches": result["matches"], "total_pages": result["total_pages"],
+                    "reading": result.get("reading", {}),
                     "empty_pages": result["empty_pages"], "truncated": result["truncated"],
                     "excerpt": scrub_credentials(result["markdown"])}
     except (OSError, ValueError, StopIteration, TimeoutError):

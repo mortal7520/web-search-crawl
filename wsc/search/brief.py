@@ -337,6 +337,16 @@ def render_brief(result: dict[str, Any]) -> str:
         if pdf := evidence.get("pdf"):
             basis["verified_version"] = "已核实摘要页版本"
             if pdf["ok"]:
+                reasons = {"section": "找专节 · 编号后的完整标题与短语相同",
+                           "task": "看任务或定义 · 前面有编号和冒号",
+                           "procedure": "找操作步骤 · 段首附近有流程用语",
+                           "comparison": "看对照 · 相邻标签之后紧跟图表号"}
+                if pdf.get("reading"):
+                    lines += ["", "按用途先读（据已读版式线索，保留全部命中）"]
+                    for role, cue in pdf["reading"].items():
+                        hit = pdf["matches"][cue["match"]]
+                        lines.append(f"{reasons[role]}  {_clean(cue['marker'])}  第 {hit['page']} 页，线索字符 "
+                                     f"{cue['start']}–{cue['end']}  {pdf['url']}#page={hit['page']}")
                 lines += ["", "PDF 原文定位（页内字符偏移）"]
                 for hit in pdf["matches"]:
                     lines.append(f"[{by_url[pdf['url']]}] 第 {hit['page']} 页 {hit['column']}  "
