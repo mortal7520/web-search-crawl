@@ -307,3 +307,60 @@ def test_research_does_not_invent_sources_or_repeat_exhausted_queries(monkeypatc
     page.status = 302
     redirect = dr.deep_research("Release")
     assert not redirect["citations"] and redirect["failed_fetches"][0]["error"] == "unresolved_redirect"
+
+
+def test_out_of_scope_primary_and_redirect_aliases(monkeypatch):
+    import importlib
+    from wsc.kernel.models import Page
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    outside = {"url": "https://github.com.other.org/a"}
+    alias = {"url": "https://docs.github.com/old"}
+    original = {"url": "https://github.com/project/repo"}
+    primary = [outside]
+    calls = []
+    monkeypatch.setattr(dr, "search_platform_cli", lambda *a: primary)
+    monkeypatch.setattr(dr, "search_ddgs", lambda q, n: calls.append(q) or [original])
+    monkeypatch.setattr(dr, "rerank", lambda q, items, top_k: (items, "test"))
+    for expected in (original, alias):
+        result = dr.federated_search("Release", platform="github", cache_ttl=0)
+        assert [row["url"] for row in result["results"]] == [expected["url"]]
+        primary[:] = [alias]
+    assert calls == ["site:github.com Release"]
+
+    def fetch(u, **kwargs):
+        return Page(url=u, status=200, markdown="same", meta={"final_url": original["url"]})
+
+    monkeypatch.setattr(dr, "fetch", fetch)
+    for query in ("Release", "site:github.com Release"):
+        hits = [alias, original, original]
+        if query.startswith("site:"):
+            hits.append(outside)
+        monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: {"ok": True, "results": hits})
+        for cap in (1, 2):
+            dossier = dr.deep_research(query, max_fetch=cap, rounds=3)
+            assert len(dossier["rounds"]) == 1 and len(dossier["fetched"]) == cap
+            assert [c["url"] for c in dossier["citations"]] == [original["url"]]
+
+
+def test_qualified_fallback_and_unseen_source_budget(monkeypatch):
+    import importlib
+    from wsc.kernel.models import Page
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    repo = "https://github.com/owner/name"
+    urls = [f"https://docs.github.com/{p}" for p in "abcd"]
+    monkeypatch.setattr(dr, "search_platform_cli", lambda *a: [{"url": repo}])
+    monkeypatch.setattr(dr, "search_ddgs", lambda *a: [{"url": urls[0]}])
+    monkeypatch.setattr(dr, "rerank", lambda q, items, top_k: (items, "test"))
+    for query, target in [("Actions", repo), ("site:docs.github.com Actions", urls[0])]:
+        result = dr.federated_search(query, platform="github", cache_ttl=0)
+        assert [item["url"] for item in result["results"]] == [target]
+
+    def fetch(u, **kwargs):
+        return Page(url=urls[1] if u == urls[0] else u, status=200, markdown="source")
+
+    monkeypatch.setattr(dr, "fetch", fetch)
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: {"ok": True, "results": [{"url": u} for u in urls]})
+    dossier = dr.deep_research("Actions", max_fetch=1, rounds=3)
+    assert [c["url"] for c in dossier["citations"]] == urls[1:]

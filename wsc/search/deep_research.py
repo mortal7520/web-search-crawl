@@ -82,15 +82,17 @@ def federated_search(
 
     sites = target_sites(q)
     if canon != "web":
-        raw = search_platform_cli(canon, q, limit)
         dom = str(meta.get("domain") or "")
         # Native social providers can have alternate domains. A generic
         # fallback, however, must honor the domain it was asked to search.
-        platform_sites = (dom,) if dom and (not raw or canon == "github") else ()
+        def scoped(rows: list[dict[str, Any]], domain: str) -> list[dict[str, Any]]:
+            return [r for r in rows if _in_scope(r.get("url", ""), sites)
+                    and (not domain or _in_scope(r.get("url", ""), (domain,)))]
+
+        raw = scoped(search_platform_cli(canon, q, limit), dom if canon == "github" else "")
         if not raw:
             site_q = f"site:{dom} {q}" if dom else q
-            raw = search_ddgs(site_q, limit)
-        raw = [r for r in raw if _in_scope(r.get("url", ""), platform_sites) and _in_scope(r.get("url", ""), sites)]
+            raw = scoped(search_ddgs(site_q, limit), dom)
         deduped = fuse_and_deduplicate({canon: raw})
         ranked, rr = rerank(q, deduped, top_k=limit)
         res = {"ok": True, "query": q, "platform": canon, "reranker": rr, "count": len(ranked), "results": ranked}
@@ -253,9 +255,7 @@ def deep_research(
         if reuse:
             # Exhaust untried sources within this round's budget, without
             # repeating a search or counting the same hits a second time.
-            hits = [h for h in all_search_hits if h.get("url") and h["url"] not in seen_urls]
-            if not hits or not fetch_budget:
-                break
+            hits = all_search_hits
             s_ok, s_err, sources = True, "", []
         else:
             sres = federated_search(cur_query, platform="web", limit=limit)
@@ -266,16 +266,14 @@ def deep_research(
                 last_search_err = s_err
             hits = list(sres.get("results") or []) if s_ok else []
             all_search_hits.extend(hits)
-        to_fetch: list[str] = []
         per_round_cap = 0 if fetch_budget == 0 else (fetch_budget if ridx == 1 else max(1, fetch_budget // 2))
-        if per_round_cap > 0:
-            for h in hits:
-                u = str(h.get("url") or "")
-                if u and u not in seen_urls and _in_scope(u, sites):
-                    seen_urls.add(u)
-                    to_fetch.append(u)
-                    if len(to_fetch) >= per_round_cap:
-                        break
+        pending = dict.fromkeys(
+            u for h in hits if (u := str(h.get("url") or "")) and u not in seen_urls and _in_scope(u, sites)
+        )
+        to_fetch = list(pending)[:per_round_cap]
+        if reuse and not to_fetch:
+            break
+        seen_urls.update(to_fetch)
         fetched: list[dict[str, Any]] = []
         if to_fetch:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
@@ -283,15 +281,16 @@ def deep_research(
                     d = pg.to_dict()
                     if not d.get("error") and 300 <= int(d.get("status") or 0) < 400:
                         d["error"] = "unresolved_redirect"
-                    if sites and _usable(d):
+                    if _usable(d):
                         final_url = (d.get("meta") or {}).get("final_url")
                         if not _in_scope(d["url"], sites) or (final_url and not _in_scope(final_url, sites)):
                             d["error"] = "off_site"
-                        elif not final_url and pg.engine in {"obscura", "cf-browser-run", "pinchtab", "tailnet:remote_worker"}:
+                        elif sites and not final_url and d.get("engine") in {"obscura", "cf-browser-run", "pinchtab", "tailnet:remote_worker"}:
                             # These transports can echo the requested URL after a redirect.
                             d["error"] = "unverified_final_url"
-                        elif final_url:
-                            d["url"] = final_url
+                        else:
+                            d["url"] = final_url or d["url"]
+                            seen_urls.add(d["url"])
                     d["markdown"] = (d.get("markdown") or "")[:6000]
                     fetched.append(d)
         all_pages.extend(fetched)
@@ -301,7 +300,7 @@ def deep_research(
             "ok": s_ok,
             "error": s_err,
             "sources": sources,
-            "hits": len(hits),
+            "hits": len(pending) if reuse else len(hits),
             "reused": reuse,
             "fetched": len(fetched),
         })
@@ -321,12 +320,18 @@ def deep_research(
             out_v1["error"] = last_search_err or "all search rounds failed"
         return out_v1
 
-    good_pages = [p for p in all_pages if _usable(p)]
-    failed_fetches = [
-        {"url": p.get("url"), "engine": p.get("engine"), "status": p.get("status"), "error": p.get("error") or (p.get("meta") or {}).get("text_quality") or "empty_content"}
-        for p in all_pages
-        if p not in good_pages
-    ]
+    # Concurrent requests can land on the same original. Retain all read
+    # outcomes, but do not present aliases as independent evidence.
+    originals: dict[str, dict[str, Any]] = {}
+    failed_fetches = []
+    for page in all_pages:
+        if _usable(page):
+            originals.setdefault(page["url"], page)
+        else:
+            failed_fetches.append({
+                "url": page.get("url"), "engine": page.get("engine"), "status": page.get("status"),
+                "error": page.get("error") or (page.get("meta") or {}).get("text_quality") or "empty_content",
+            })
     citations = [
         {
             "index": i,
@@ -337,7 +342,7 @@ def deep_research(
             "chars": len(p.get("markdown") or ""),
             "archive_ref": p.get("body_sha") or (p.get("meta") or {}).get("archive_ref", ""),
         }
-        for i, p in enumerate(good_pages, 1)
+        for i, p in enumerate(originals.values(), 1)
     ]
     out_v2: dict[str, Any] = {
         "ok": any_round_ok,
