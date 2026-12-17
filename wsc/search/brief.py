@@ -278,6 +278,13 @@ _HALTS = {
 
 
 def _status_label(assessment):
+    if not assessment.get("supported_by") and assessment.get("status") == "candidate":
+        terms = [c for c in assessment.get("checks", ()) if c["kind"] == "literal"]
+        found = sum(c["state"] == "observed" for c in terms)
+        if terms and found == len(terms) and len({u for c in terms for u in c["urls"]}) > 1:
+            return "指定文字分散在不同来源，尚未找到全部符合的同一页。"
+        if 0 < found < len(terms):
+            return f"{len(terms)} 项文字条件中已定位 {found} 项，仍缺 {len(terms) - found} 项。"
     labels = {"unresolved": "尚未核到所求内容。", "candidate": "找到候选，仍需核实是否为所求对象。",
               "passages": "找到可回查的原文片段，尚未确认全部条件。",
               "text_located": "同一页提取文本中出现了全部指定文字，含义仍需核对。",
@@ -398,7 +405,7 @@ def _document_lines(evidence, by_url):
                     else:
                         lines.append(f"[{ref}] 页面声明另有版本，未据此认定为当前原件。")
             elif check["kind"] == "literal" and not check["points"]:
-                label = "同一页尚未核到" if assessment.get("required") == "body_text" else "指定文档内尚未核到"
+                label = "已读正文中尚未核到" if assessment.get("required") == "body_text" else "指定文档内尚未核到"
                 lines.append(f"{label}  {_clean(check['term'])}")
         for point, terms in literal_spans(assessment, include_candidates=True):
             label = "（跨行核对）" if point.get("match") == "soft_wrap" else ""

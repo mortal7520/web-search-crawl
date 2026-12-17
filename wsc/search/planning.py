@@ -112,6 +112,11 @@ class ResearchPlan:
             return []
         return [p["url"] for p in self.task.originals.values() if p["url"] in common]
 
+    def _sought_terms(self, checks):
+        """If all words were seen separately, seek their conjunction again."""
+        return tuple(c["term"] for c in checks
+                     if c["kind"] == "literal" and c["state"] != "observed") or self.request.terms
+
     def batches(self, step: Decision, fresh: list[str], cap: int):
         """Select reads under one decision. Never reorder or shorten an explicit source list."""
         req, task = self.request, self.task
@@ -140,8 +145,7 @@ class ResearchPlan:
             checks = task.checks
             width = 1
             while cap > 0:
-                missing = tuple(c["term"] for c in checks if c["kind"] == "literal" and c["state"] != "observed")
-                group = task.plan(fresh, min(width, cap), missing=missing or req.terms)
+                group = task.plan(fresh, min(width, cap), missing=self._sought_terms(checks))
                 if not group:
                     break
                 yield group
@@ -238,8 +242,10 @@ class ResearchPlan:
                     pages.append(page)
             check("document_label", [p["url"] for p in pages] or [c["url"] for c in conflicts],
                   label=label, candidate=not pages, conflicts=conflicts)
-        # Never join half an answer from one landing to half from another.
+        # Keep one witness per term even if no single landing satisfies the request.
+        # The URL intersection in _text_support still decides joint support.
         best, provisional = [], []
+        witnesses = {}
         for page in pages:
             if req.symbol:
                 if point := signature_excerpt(page["markdown"], req.symbol, req.terms):
@@ -256,14 +262,17 @@ class ResearchPlan:
             found = [(term, locate_title(page["markdown"], term, exact=term in req.required_text))
                      for term in req.terms]
             points = [dict(term=term, url=page["url"], **point) for term, point in found if point]
+            for point in points:
+                witnesses.setdefault(point["term"], point)
             if len(points) > len(best):
                 best = points
                 if not req.required_text and len(best) == len(req.terms):
                     break
         if req.symbol and not best:
             check("signature", [], term=req.symbol)
+        witnesses.update((point["term"], point) for point in best or provisional)
         for term in req.terms:
-            points = [point for point in best or provisional if point["term"] == term]
+            points = [witnesses[term]] if term in witnesses else []
             check("literal", [p["url"] for p in points], candidate=not best, term=term, points=points)
 
     def assess(self, evidence: dict) -> dict:
@@ -534,7 +543,7 @@ class ResearchPlan:
         return search("title_context", _derive_followup_query(q, fetched))
 
     def _has_lead(self, remaining):
-        missing = {c["term"] for c in self.task.checks if c["kind"] == "literal" and c["state"] != "observed"}
+        missing = set(self._sought_terms(self.task.checks))
         evidence = self.task.linked_evidence(missing)
         return any(missing.intersection(self.task.discovery[u].get("term_hints", ()))
                    or candidate_key(u) in evidence for u in remaining)

@@ -385,6 +385,8 @@ def test_limited_host_uses_existing_idna_and_rejects_redirect(monkeypatch):
 
 @pytest.mark.parametrize("full", [False, True])
 def test_required_text_needs_one_original_and_guides_next_round(monkeypatch, full):
+    from wsc.search.brief import render_brief
+
     q = "只在 sample.example 查 calibration，正文必须包含“Alpha”和“Beta”，最多读 3 页"
     fetched, queries = [], []
 
@@ -404,7 +406,7 @@ def test_required_text_needs_one_original_and_guides_next_round(monkeypatch, ful
     result = dr.deep_research(q, rounds=3, max_fetch=1)
     assert queries == ["site:sample.example calibration"] and fetched == URLS[:3]
     assert result["rounds"][0]["pending_checks"] == ["Beta"]
-    assert result["rounds"][1]["pending_checks"]
+    assert result["rounds"][1]["pending_checks"] == ["common_source"]
     evidence = result["evidence"]
     assessment = evidence["assessment"]
     assert assessment["required"] == "body_text"
@@ -412,6 +414,27 @@ def test_required_text_needs_one_original_and_guides_next_round(monkeypatch, ful
     assert assessment["status"] == ("text_located" if full else "candidate")
     assert evidence["halt"] == ("text_located" if full else "total_read_limit")
     assert ("document_terms_missing" in evidence["gaps"]) != full
+    literals = [row for row in assessment["checks"] if row["kind"] == "literal"]
+    assert [row["urls"] for row in literals] == ([[URLS[2]]] * 2 if full else [[URLS[0]], [URLS[1]]])
+    assert ("分散在不同来源" in render_brief(result)) != full
+
+
+def test_partial_witnesses_retain_original_positions_and_one_real_gap(monkeypatch):
+    from wsc.search.brief import render_brief
+
+    bodies = dict(zip(URLS[:3], ["phase only", "shift only", "phase and amplitude"], strict=True))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=bodies[u],
+                                                        meta={"final_url": u}))
+    result = dr.deep_research("probe，正文必须包含“phase”、“shift”、“amplitude”和“drift”",
+                              sources=URLS[:3], max_fetch=3)
+    assessment = result["evidence"]["assessment"]
+    assert not assessment["supported_by"]
+    assert result["rounds"][0]["pending_checks"] == ["drift"]
+    assert "4 项文字条件中已定位 3 项" in render_brief(result)
+    points = [p for row in assessment["checks"] for p in row.get("points", ())]
+    assert [p["url"] for p in points] == [URLS[2], URLS[1], URLS[2]]
+    for p in points:
+        assert bodies[p["url"]][p["start"]:p["end"]] == p["excerpt"]
 
 
 def test_exact_text_can_stop_or_trigger_scoped_search(monkeypatch):
@@ -558,6 +581,8 @@ def test_query_hints_are_not_certified_by_literal_checks(routes):
 @pytest.mark.parametrize("surface", ["library", "cli", "mcp"])
 @pytest.mark.parametrize("case", ["first", "late", "denied", "different_pages"])
 def test_read_budget_follows_current_evidence(monkeypatch, capsys, surface, case):
+    from wsc.search.brief import render_brief
+
     q = "只在 sample.example 查 calibration，正文必须包含“quartz”和“drift”"
     calls = []
     hits = [dict(url=u, title="calibration", snippet="quartz drift" if i in (0, 4) else "quartz")
@@ -588,10 +613,15 @@ def test_read_budget_follows_current_evidence(monkeypatch, capsys, surface, case
     assert result["evidence"]["assessment"]["supported_by"] == expected
     assert result["rounds"][0]["fetched"] == len(calls)
     assert result["rounds"][0]["unread"] == 5 - len(calls)
+    if case == "different_pages":
+        assert result["rounds"][0]["pending_checks"] == ["common_source"]
+        assert "分散在不同来源" in render_brief(result)
+        assert "[2] drift" in render_brief(result)
     if case == "late":
         route = result["citations"][1]["discovery"]
         assert route["rank"] == 5 and route["sought"] == ["drift"]
     if case == "denied":
+        assert "2 项文字条件中已定位 1 项" in render_brief(result)
         assert len(result["failed_fetches"]) == 1
         assert result["rounds"][0]["selections"][1] == [
             {"rank": 5, "discovered": 1, "reason": "pending_terms", "sought": ["drift"]}]
