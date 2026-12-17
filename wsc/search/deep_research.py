@@ -79,6 +79,29 @@ def _source_report(rows, accepted):
     return dict(state=state, accepted=len(accepted), off_scope=rejected, filtered=getattr(rows, "filtered", 0))
 
 
+def _retain_candidates(result, grouped, fused):
+    """Keep compact provider positions for research only, never page-supplied targets."""
+    shown = {candidate_key(url) for hit in result["results"]
+             for url in (hit["url"], *hit.get("also_seen_at", ()))}
+    pool = {}
+    for provider, rows in grouped.items():
+        for rank, row in enumerate(rows, 1):
+            url = row.get("url", "")
+            key = candidate_key(url)
+            if not key or key in shown or key in pool or len(url) > 4096:
+                continue
+            try:
+                if scrub_credentials(url) != url or validate_public_url(url, resolve_dns=False)[0] != url:
+                    continue
+            except ValueError:
+                continue
+            pool[key] = dict(url=url, title=scrub_credentials(str(row.get("title") or "")[:512]),
+                             source=provider, provider_rank=rank)
+    result["_pool"] = list(pool.values())
+    result["candidates"] = dict(accepted=sum(map(len, grouped.values())), fused=len(fused),
+                                displayed=len(result["results"]), retained=len(pool))
+
+
 def federated_search(
     query: str,
     *,
@@ -87,6 +110,7 @@ def federated_search(
     engines: tuple[str, ...] = _BASE_ENGINES + ("directory",),
     cache_ttl: float = 120.0,
     skip_sources: tuple[str, ...] = (),
+    _research_pool: bool = False,
 ) -> dict[str, Any]:
     """Run parallel OSS + Tier-0 search with Bandit ordering, cooperative subprocess cancellation (zero exit hang), true Per-Source RRF, Rust `rensa`, and RTX Qwen3 rerank."""
     if not is_module_enabled("search_oss"):
@@ -107,7 +131,7 @@ def federated_search(
     index = directory.select_index(q) if canon == "web" and limit > 0 and "directory" in engines else None
     if not index:
         engines = tuple(e for e in engines if e != "directory")
-    ckey = _cache_key(q, canon, limit, engines)
+    ckey = _cache_key(q, canon, limit, engines + (("research_pool",) if _research_pool else ()))
     use_disk_cache = not skip_sources and cache_ttl > 0 and not os.environ.get("PYTEST_CURRENT_TEST")
     if use_disk_cache and (cached := get_search_cache(ckey, max_age=cache_ttl)):
         return {**cached, "cached": True}
@@ -139,6 +163,8 @@ def federated_search(
                 ranked = [lead, *(r for r in ranked if r is not lead)]
         res = {"ok": True, "query": q, "platform": canon, "source_reports": reports,
                "reranker": rr, "count": len(ranked), "results": ranked}
+        if _research_pool:
+            _retain_candidates(res, {"ddgs" if "ddgs" in reports else canon: raw}, deduped)
         if use_disk_cache and ranked:
             set_search_cache(ckey, res, ttl=cache_ttl)
         return res
@@ -211,6 +237,8 @@ def federated_search(
         "count": len(ranked),
         "results": ranked,
     }
+    if _research_pool:
+        _retain_candidates(res, grouped, deduped)
     if index:
         res["directory_status"] = ("pending" if directory.SOURCE in pending_sources else
                                    "matched" if matches else "no_usable_match")
@@ -427,6 +455,9 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         # Only the initial general search can use the title directory.
         # A cited-document lookup above replaces a whole search round.
         opts = {}
+        if (not plan.request.legacy and step.read_limit > 0 and limit > 0 and not host
+                and step.action in {"discover", "document", "target", "title_context", "original"}):
+            opts["_research_pool"] = True
         # Only suppress unavailable or explicitly restricted routes for this request.
         # Cached failures and unexplained empty lists are not live availability signals.
         blocked = {name for log in plan.task.rounds if not log.get("cached")
@@ -659,8 +690,15 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
                 if host and sres.get("stop_reason") == "reference_index":
                     task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
                 fresh.append(url)
+        if s_ok and sres.get("_pool"):
+            for entry in sres["_pool"]:
+                if _in_scope(entry["url"], scope):
+                    task.retain(entry, cur_query, ridx, document=plan.document_path(entry["url"]))
+        task.reconsider()
         hit_count = len(task.remaining()) if reuse else len(hits)
         fetched = []
+        if sres.get("_pool"):
+            cap = min(cap, limit)
         if step.action == "supplied" or pair:
             batches = [task.plan(fresh, cap)]
         else:
@@ -691,6 +729,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
                         elif _usable(page):
                             task.observe(page, version)
                     fetched.append(page)
+                task.reconsider()
                 # Do not start another wave after exhausting the original
                 # timeout. The unchosen sources remain visible as unread.
                 if deadline - time.monotonic() < 1:
@@ -722,6 +761,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
             "sources": sres.get("sources") or [],
             **({"directory_status": sres["directory_status"]} if "directory_status" in sres else {}),
             "hits": hit_count,
+            **({"candidates": sres["candidates"]} if "candidates" in sres else {}),
             "reused": reuse,
             "pending_sources": sres.get("pending_sources", []),
             **({"source_reports": sres["source_reports"], "cached": bool(sres.get("cached"))}

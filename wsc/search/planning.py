@@ -85,6 +85,10 @@ class ResearchPlan:
             return
         task = self.task
         task.checks = self._checks()
+        log = task.rounds[-1]
+        recovered = sum(1 for row in task.discovery.values() if row.get("recovered_round") == len(task.rounds))
+        if recovered or "candidates" in log:
+            log["candidates"] = {**log.get("candidates", {}), "recovered": recovered}
         task.rounds[-1]["pending_checks"] = [
             c.get("term", c["kind"]) for c in task.checks if c["state"] != "observed"
         ]
@@ -252,6 +256,8 @@ class ResearchPlan:
                 return Decision("remaining", query, cap, self.request.sites)
             return Decision(action, query, cap, self.request.sites, **kwargs)
 
+        if any(task.discovery[u].get("recovered_by") for u in task.remaining()):
+            return Decision("remaining", q, cap, self.request.sites)
         if self.request.document:
             if any(self.document_path(u) for u in task.remaining()):
                 return Decision("remaining", q, cap, self.request.sites)

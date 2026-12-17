@@ -181,3 +181,62 @@ def test_site_filter_precedes_display_cut_without_extra_reads(monkeypatch, engin
     assert d["source_reports"][engine]["off_scope"] == 1
     d = dr.federated_search("item", limit=1, engines=(engine,))
     assert calls[-1] == 1 and d["count"] == 1
+
+
+@pytest.mark.parametrize("case", ["identifier", "text", "declaration", "not_returned", "offsite",
+                                  "bare_link", "none", "refused", "next_round"])
+def test_retain_filtered_provider_candidates_without_opening_the_web(monkeypatch, case):
+    from wsc.search.brief import render_brief
+
+    note = "https://archive.example/notes"
+    spare = "https://archive.example/glossary"
+    wanted = "https://archive.example/data/WAVE-DATA/"
+    if case == "offsite":
+        wanted = "https://archive.example.invalid/data/WAVE-DATA/"
+    q = "site:archive.example " + ("WAVE-DATA " if case == "identifier" else "") + "height"
+    queries, reads = [], []
+
+    def search(query, n):
+        queries.append(query)
+        urls = [note, spare] if case == "not_returned" else [note, spare, wanted]
+        return [dict(url=u, source="ddgs", title="Row " + str(i)) for i, u in enumerate(urls[:n])]
+
+    def read(url, **kw):
+        assert kw["respect_robots"]
+        reads.append(url)
+        body, links, html = "Recorded height in the channel.", [], ""
+        if url == note:
+            if case != "none":
+                links = [wanted]
+            if case == "declaration":
+                html = f'<head><link rel="cite-as" href="{wanted}"></head>'
+            elif case not in {"bare_link", "none"}:
+                body = f"Compare [height readings]({wanted}) at this station."
+        return Page(url=url, status=403 if case == "refused" and url == note else 200, html=html,
+                    title="WAVE-DATA: Summary" if url == wanted else "Row", markdown=body, links=links,
+                    meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    monkeypatch.setattr(dr, "search_ddgs", search)
+    monkeypatch.setattr(dr, "available_tier0_providers", lambda: [])
+    for name in ("search_mcporter", "search_openserp", "search_tailnet_searxng"):
+        monkeypatch.setattr(dr, name, lambda *a, **kw: [])
+    monkeypatch.setattr(dr, "rerank", lambda q, rows, top_k: (rows[:top_k], "fixed"))
+    direct = dr.federated_search(q, limit=2)
+    assert "_pool" not in direct and [r["url"] for r in direct["results"]] == [note, spare]
+    queries.clear()
+    d = dr.deep_research(q, limit=2, rounds=2 if case == "next_round" else 1,
+                         max_fetch=1 if case in {"identifier", "next_round"} else 2)
+    assert queries == [q] and len(d["search_hits"]) == 2
+    assert all(t["fetched"] <= t["read_limit"] for t in d["rounds"])
+    assert "_pool" not in d
+    if case in {"identifier", "text", "declaration", "next_round"}:
+        assert reads == ([wanted] if case == "identifier" else [note, wanted])
+        route = d["citations"][-1]["discovery"]
+        assert route["provider_rank"] == 3 and route["sources"] == ["ddgs"]
+        assert route["recovered_round"] == 1
+        assert d["rounds"][0]["candidates"] == dict(accepted=3, fused=3, displayed=2, retained=1, recovered=1)
+        assert "从检索候选中找回" in render_brief(d)
+    else:
+        assert wanted not in reads and set(reads) == {note, spare}
+        assert d["rounds"][0]["candidates"]["recovered"] == 0

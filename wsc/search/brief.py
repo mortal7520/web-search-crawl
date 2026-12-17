@@ -441,6 +441,10 @@ def render_brief(result: dict[str, Any]) -> str:
         for c in citations:
             lines.append(f"[{c['index']}] {_clean(c['url'])}")
             route = c.get("discovery") or {}
+            if route.get("recovered_by"):
+                label = {"request": "目标匹配", "citation": "正文引用", "declaration": "页面来源声明"}
+                lines.append(f"    {label[route['recovered_by']]}，从检索候选中找回"
+                             f"（{_clean(route['sources'][0])} 第 {route['provider_rank']} 条）")
             if route.get("directory"):
                 lines.append(f"    官方目录「{_clean(route['entry'])}」  {_clean(route['directory'])}")
             if ref := route.get("reference"):

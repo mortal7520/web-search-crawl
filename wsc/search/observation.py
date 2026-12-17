@@ -81,6 +81,7 @@ class Observation:
         self.platform = platform
         self.discovery: dict[str, dict[str, Any]] = {}
         self.targets: set[str] = set()
+        self.reserve: dict[str, dict] = {}
         self.records: set[str] = set()
         self.seen: set[str] = set()
         self.links: dict[str, str] = {}
@@ -186,6 +187,33 @@ class Observation:
             self.discovery.setdefault(other, {"query": query, "rank": rank, "round": turn, "sources": [],
                                               "reason": "matching_snippet", "alternative_to": url})
 
+    def retain(self, entry: dict, query: str, turn: int, *, document: bool):
+        url = entry["url"]
+        key = candidate_key(url)
+        if key not in self.seen and url not in self.discovery:
+            self.reserve.setdefault(key, dict(query=query, round=turn, document_hint=document, **entry))
+
+    def reconsider(self):
+        """Reopen only a provider result supported by the request or by a read source."""
+        if not self.reserve:
+            return
+        declared = {k for _, k in self.origins}
+        cited = {k for _, k in self.context}
+        visible = {candidate_key(u) for u in self.discovery}
+        for key, entry in list(self.reserve.items()):
+            if key in self.seen or key in visible:
+                del self.reserve[key]
+                continue
+            url = entry["url"]
+            direct = entry["document_hint"] or self._matches(url, entry["title"])
+            if not direct and key not in declared and key not in cited:
+                continue
+            self.offer(entry, entry["query"], entry["provider_rank"], entry["round"])
+            self.discovery[url].update(provider_rank=entry["provider_rank"], rank_basis="provider",
+                                       document_hint=entry["document_hint"], recovered_round=len(self.rounds) + 1,
+                                       recovered_by="request" if direct else "declaration" if key in declared else "citation")
+            del self.reserve[key]
+
     def remaining(self) -> list[str]:
         return [u for u in self.discovery if candidate_key(u) not in self.seen and u not in self.deferred]
 
@@ -238,7 +266,7 @@ class Observation:
 
     def batches(self, fresh: list[str], cap: int):
         """Keep the last choice open only when there is competition for it."""
-        reserve = int(cap > 1 and len(self.remaining()) > cap)
+        reserve = int(cap > 1 and (bool(self.reserve) or len(self.remaining()) > cap))
         yield self.plan(fresh, cap - reserve)
         if reserve:
             yield self.plan(fresh, 1, reserved=True)
