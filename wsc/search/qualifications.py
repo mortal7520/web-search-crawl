@@ -119,11 +119,11 @@ def statements(text: str, query: str) -> dict:
                     words.append(word)
                     if not linked:
                         outside.append(word)
-            prose = " ".join(outside).strip()
+            prose = " ".join(" ".join(outside).split())
             # A subject can link to its predicate or vice versa. When both
             # are inside a title, require separate evidence in the prose.
             if not (terms.intersection(_terms(prose)) or _CAPABILITY.search(prose)
-                    or _CONDITION.search(prose) or _LIMIT.search(prose)):
+                    or _CONDITION.search(prose) or _LIMIT.search(prose) or _CONTRAST.search(prose)):
                 continue
             visible = " ".join("".join(words).split())
         if _CONTRAST.search(visible) or (_LIMIT.search(visible) and _CONDITION.search(visible)):

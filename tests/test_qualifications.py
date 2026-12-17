@@ -272,3 +272,10 @@ def test_break_tag_and_noun_support():
     assert "capability" in statements("LUMA has support for parallel exports.", Q)
     assert "qualification" in statements("LUMA<br>[does not](a) support parallel exports.", Q)
     assert "qualification" not in statements("LUMA has [no need to](a) require special parallel exports.", Q)
+
+
+def test_inline_emphasis_and_contrast_after_linked_subject():
+    assert "capability" not in statements("LUMA does not have support for parallel exports.", Q)
+    for predicate in ("is **not** supported.", "runs on macOS, but Windows does not."):
+        result = statements("[LUMA parallel exports](a) " + predicate, Q)
+        assert "qualification" in result and "capability" not in result
