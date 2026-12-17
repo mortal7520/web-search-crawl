@@ -20,13 +20,14 @@ from wsc.kernel.registry import is_module_enabled
 from wsc.search.aliases import language_titles
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
-from wsc.search.fusion import fuse_and_deduplicate, preserve_title, rerank
+from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, arxiv_version, verify_version
 from wsc.search.provenance import declarations
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
     matches_site,
+    repository_matches,
     search_arxiv,
     search_ddgs,
     search_github,
@@ -50,7 +51,8 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    raw = f"v6|{q}|{plat}|{int(limit)}|{','.join(engines)}"
+    version = "v7" if plat == "github" else "v6"
+    raw = f"{version}|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -108,6 +110,11 @@ def federated_search(
             raw = scoped(search_ddgs(site_q, limit), dom)
         deduped = fuse_and_deduplicate({canon: raw})
         ranked, rr = rerank(q, deduped, top_k=limit)
+        if canon == "github":
+            # Reserve one read for a name match even when wrappers describe the use case better.
+            lead = next((r for r in ranked if r.get("repo_match") and not r.get("is_fork")), None)
+            if lead:
+                ranked = [lead, *(r for r in ranked if r is not lead)]
         res = {"ok": True, "query": q, "platform": canon, "reranker": rr, "count": len(ranked), "results": ranked}
         if use_disk_cache and ranked:
             set_search_cache(ckey, res, ttl=cache_ttl)
@@ -393,6 +400,7 @@ def deep_research(
         # text or an identifier learned from the record to a provider.
         cur_query = catalogue["phrase"]
 
+    linked_name = ""
     for ridx in range(1, n_rounds + 1):
         reuse = any(r["query"] == cur_query for r in round_logs)
         if sources is not None:
@@ -413,6 +421,12 @@ def deep_research(
         if not s_ok and s_err:
             last_search_err = s_err
         hits = list(sres.get("results") or []) if s_ok else []
+        if linked_name and not reuse:
+            # An observed link alone cannot introduce a URL. Require a second
+            # hit from GitHub and only admit the referenced repository.
+            hits = [{**h, "repo_match": "linked_name", "repository_hint": linked_name}
+                    for h in hits if h.get("source") == "gh_cli" and repository_matches(h["url"], linked_name)
+                    and candidate_key(h["url"]) in task.links]
         if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
             # A provider can ignore phrase matching. Keep the original pool
             # available rather than spending a read on an unrelated page.
@@ -486,6 +500,19 @@ def deep_research(
                 # as operators. Narrow only a plain question to the supplied name.
                 if ridx == 1 and re.fullmatch(r"[\w][\w. ]*", q):
                     cur_query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
+            elif platform == "github" and (linked_name or (hits and hits[0].get("repository_hint"))):
+                # Never send a term from the page. Reuse the original pool unless
+                # an already read project points to a missing, named repository.
+                name = linked_name or hits[0]["repository_hint"]
+                if (ridx == 1 and fetch_budget and name in q.split()
+                        and re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]{2,99}", name)
+                        and any(repository_matches(u, name) and u not in task.seen
+                                and u not in task.discovery for u in task.links)):
+                    linked_name = name
+                    cur_query = f"{name} in:name"
+                else:
+                    linked_name = ""
+                    cur_query = q
             elif (catalogue.get("criteria") or catalogue.get("phrase") or catalogue.get("more")
                   or len(catalogue.get("records", ())) > 1):
                 # An unrelated title can turn an artwork into a book or a

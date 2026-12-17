@@ -360,31 +360,76 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
             terms = query.split()
         if not terms:
             return []
-        cmd = [exe, "search", "repos", "--limit", str(limit), "--json", "fullName,url,description,stargazersCount"]
         deadline = time.monotonic() + 15.0
-        for extra in ([], ["--match", "name,description,readme"]):
+
+        def search(*extra: str) -> list[dict[str, Any]]:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
                 return []
-            rc, out_b, _ = run_cmd([*cmd, *extra, "--", *terms], timeout=remaining, cancel_event=cancel_event)
+            count = max(limit, 10) if extra and limit > 0 else limit
+            cmd = [exe, "search", "repos", "--limit", str(count), "--json",
+                   "fullName,url,description,stargazersCount,isFork", *extra, "--", *terms]
+            rc, out_b, _ = run_cmd(cmd, timeout=remaining, cancel_event=cancel_event)
             if rc != 0:
                 return []
             hits = json.loads(out_b.decode("utf-8", "replace"))
-            # Only widen an empty, plain GitHub search. Respect explicit
-            # qualifiers and keep the federated fan-out to a single call.
-            if hits or source != "gh_cli" or len(terms) < 2 or ":" in query or '"' in query:
-                break
-        rows = [
-            {"title": r.get("fullName", ""), "url": r.get("url", ""), "snippet": f"[stars:{r.get('stargazersCount', 0)}] {r.get('description') or ''}"}
-            for r in hits
-        ]
-        cleaned = clean_rows(rows, query=query, source=source, platform="github")
-        if extra:
+            rows = [{"title": r.get("fullName", ""), "url": r.get("url", ""),
+                     "snippet": f"[stars:{r.get('stargazersCount', 0)}] {r.get('description') or ''}"}
+                    for r in hits]
+            cleaned = clean_rows(rows, query=query, source=source, platform="github")
+            forks = {r.get("url") for r in hits if r.get("isFork")}
             for row in cleaned:
-                row["match_scope"] = "name,description,readme"
-        return cleaned
+                if row["url"] in forks:
+                    row["is_fork"] = True
+                if extra:
+                    row["match_scope"] = extra[-1]
+            return cleaned
+
+        primary = search()
     except Exception:
         return []
+    if (source != "gh_cli" or limit <= 0 or any(
+            t in {"AND", "OR", "NOT"} or not re.fullmatch(r"\w[\w.\-]*", t) for t in terms) or '"' in query):
+        return primary
+
+    # A project-shaped token or repeated family of names is a lead, never proof of authorship.
+    name = repository_hint(terms, primary)
+    exact = [r for r in primary if name and repository_matches(r["url"], name)]
+    if len(terms) > 1 and (not primary or (name and not exact)):
+        try:
+            expanded = search("--match", "name,description,readme")
+        except Exception:
+            expanded = []  # Optional recall must not erase a successful search.
+        exact = [r for r in expanded if name and repository_matches(r["url"], name)]
+        if not primary:
+            primary = expanded[:limit]
+    if name:
+        for row in primary:
+            row["repository_hint"] = name
+        for row in exact:
+            row.update(repository_hint=name, repo_match="name")
+    # Preserve alternate owners; let the normal ranker choose between them.
+    front = [r for r in exact if not r.get("is_fork")][:1]
+    return list({r["url"]: r for r in [*front, *primary, *exact]}.values())[:limit]
+
+
+def repository_matches(url: str, name: str) -> bool:
+    match = re.fullmatch(r"https://github\.com/[\w.-]+/([\w.-]+)/?", url, re.I | re.ASCII)
+    return bool(match and match[1].casefold() == name.casefold())
+
+
+def repository_hint(terms: list[str], rows: list[dict[str, Any]]) -> str:
+    slugs = [row["title"].rsplit("/", 1)[-1].casefold() for row in rows]
+    for term in terms:
+        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9._-]{2,99}", term):
+            continue
+        if len(terms) == 1 or re.search(r"[a-z][A-Z]|[a-zA-Z]\d|[-_.][a-zA-Z]", term):
+            return term
+        if term == terms[0] and term.istitle():
+            family = re.compile(r"(?:^|[-_.])" + re.escape(term.casefold()) + r"(?:$|[-_.])")
+            if sum(bool(family.search(slug)) for slug in slugs) >= 2:
+                return term
+    return ""
 
 
 _ARXIV_STOP = frozenset({

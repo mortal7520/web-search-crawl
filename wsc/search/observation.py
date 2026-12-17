@@ -82,6 +82,9 @@ class Observation:
         sources = hit.get("sources") or ([hit["source"]] if hit.get("source") else [])
         eligible = url in self.discovery and url not in self.deferred
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
+        if self.platform == "github" and hit.get("repo_match"):
+            self.discovery[url].update({k: hit[k] for k in ("repo_match", "repository_hint", "match_scope", "is_fork")
+                                        if k in hit})
         if self.catalogue.get("records") and not self.catalogue.get("criteria"):
             # Keep weak matches visible, but do not read a dictionary entry for
             # one word of a known multi-word name. A later, stronger hit can revive it.

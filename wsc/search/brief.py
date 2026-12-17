@@ -209,6 +209,13 @@ def render_brief(result: dict[str, Any]) -> str:
         for item in evidence["identifiers"]:
             lines.append(f"[{by_url[item['url']]}] {_clean(item['field'])}  {_clean(item['value'])}"
                          f"  字符 {item['start']}–{item['end']}")
+    for c in citations:
+        how = c.get("discovery", {})
+        if how.get("repo_match"):
+            route = ("已读页面链接与仓库搜索均指向" if how["repo_match"] == "linked_name"
+                     else "扩大检索到 README 后找到" if how.get("match_scope") else "仓库检索找到")
+            flag = "，标为 fork" if how.get("is_fork") else ""
+            lines.append(f"[{c['index']}] {route}同名候选 {_clean(c['input_url'])}{flag}，上游身份待核。")
     if evidence["direct"]:
         basis = {"verified_version": "已核实摘要页版本（未读取 PDF 全文）", "repository_name": "仓库名相符", "title_only": "标题相符"}
         lines += ["", "目标核对"]
