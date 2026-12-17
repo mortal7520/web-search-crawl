@@ -197,8 +197,10 @@ class Observation:
         declarations = page.pop("_declarations", ())
         # One citation per landing, but keep every observed request route.
         original = self.originals.setdefault(key, page)
-        requested = candidate_key(page.get("input_url") or url)
-        self.landings[requested] = {"url": original["url"], "final": (page.get("meta") or {}).get("final_url")}
+        requested = page.get("input_url") or url
+        route = {"url": original["url"], "input_url": requested, "final": (page.get("meta") or {}).get("final_url")}
+        self.landings.setdefault(key, route)
+        self.landings[candidate_key(requested)] = route
         if original is not page:
             return
         for claim in declarations:
@@ -291,13 +293,11 @@ class Observation:
             evidence["target"] = self.target
         # Keep both ends and the actual passage. The relationship is a lead,
         # not a second independent confirmation or a claim of authorship.
-        destinations = {candidate_key(p["input_url"]): p for p in self.originals.values()}
-        destinations.update(self.originals)
         if self.origins and (rows := trace(self.origins, self.discovery, self.seen, self.landings)):
             evidence["source_traces"] = rows
         discoveries = []
         for (origin, link), proof in self.context.items():
-            item = destinations.get(link)
+            item = self.landings.get(link)
             if not item or item["url"] == origin:
                 continue
             if self.target and (item["url"] in self.matches) == (origin in self.matches):

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from markdown_it import MarkdownIt
 from selectolax.lexbor import LexborHTMLParser
@@ -108,9 +108,11 @@ def relative_references(page: dict):
             if token.type == "link_open":
                 inside = True
                 href = token.attrGet("href")
-                if not href or href.startswith(("#", "//")) or ":" in href.split("/", 1)[0]:
+                if not href or href.startswith(("#", "//")):
                     continue
                 try:
+                    if urlsplit(href).scheme:
+                        continue
                     resolved = urljoin(url, href)
                 except ValueError:
                     continue
@@ -153,6 +155,7 @@ def trace(origins: dict, discovery: dict, seen: set, landings: dict) -> list[dic
         else:
             final = page["final"]
             row["to"] = page["url"]
+            row["input_url"] = page["input_url"]
             row["state"] = ("unknown_landing" if not final else
                             "matched_url" if candidate_key(final) == dest else "redirected")
         rows.append(row)

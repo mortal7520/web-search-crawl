@@ -139,6 +139,24 @@ def test_relative_destinations_require_an_actual_link_and_matching_search_hit(mo
         assert not list(relative_references(dict(page, markdown=text)))
 
 
+def test_unrequested_landing_still_has_a_citation_and_input_route(monkeypatch):
+    calls = simulate(monkeypatch, [MIRROR, PAPER, RECORD], HINT, redirect=RECORD)
+    result = dr.deep_research("topic", max_fetch=2, rounds=1)
+    assert calls == [MIRROR, PAPER]
+    trace = {row["requested"]: row for row in result["evidence"]["source_traces"]}
+    assert trace[RECORD]["state"] == "matched_url" and trace[RECORD]["to"] == RECORD
+    assert trace[RECORD]["input_url"] == PAPER and trace[PAPER]["state"] == "redirected"
+
+
+@pytest.mark.parametrize("part", ["#fig:1", "?table=year:2025"])
+def test_colon_in_relative_fragment_or_query(part):
+    from wsc.search.provenance import relative_references
+    page = dict(url=MIRROR, meta={"final_url": MIRROR}, links=[MORE+part],
+                markdown=f"See [data](opinion{part}) for details.")
+    (key, proof), = relative_references(page)
+    assert key == (MORE+part).split("#")[0] and proof["excerpt"] == page["markdown"]
+
+
 def test_invalid_metadata_is_inert():
     html = ('<base href="https://other.example/"><link rel="canonical" href="/next">'
             '<meta name="DC.Source" content="ordinary prose"><q cite="http://127.0.0.1/">no</q>'
