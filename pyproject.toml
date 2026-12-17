@@ -30,16 +30,18 @@ dependencies = [
     "hishel>=2.0.0",
     "protego>=0.5.0",
     "mcp>=2.0.0",
+    # Keep captions optional. Tach reads only project.dependencies.
+    "yt-dlp>=2026.11.23; extra == 'captions' or extra == 'dev' or extra == 'full'",
     "anyio>=4.0.0",
     "idna>=3.0",
 ]
 
 [project.optional-dependencies]
-captions = ["yt-dlp>=2026.11.23"]
-dev = ["pytest>=8.0", "tach>=0.35.0", "yt-dlp>=2026.11.23"]
+captions = []
+dev = ["pytest>=8.0", "tach>=0.35.0"]
 antibot = ["cloakbrowser>=0.7.0", "camoufox>=0.5.0"]
 ocr = ["pypdfium2>=4.0.0"]
-full = ["cloakbrowser>=0.7.0", "camoufox>=0.5.0", "pypdfium2>=4.0.0", "yt-dlp>=2026.11.23"]
+full = ["cloakbrowser>=0.7.0", "camoufox>=0.5.0", "pypdfium2>=4.0.0"]
 
 [project.scripts]
 wsc-py = "wsc.surfaces.cli:main"
