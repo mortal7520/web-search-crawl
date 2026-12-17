@@ -75,7 +75,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pq.add_argument("--limit", type=int, default=10)
     pq.add_argument("--no-cache", action="store_true")
 
-    pr = sub.add_parser("research", help="Multi-round iterative deep_loop research (schema_version=2)")
+    pr = sub.add_parser("research", help="Research a question and return traceable evidence (schema_version=2)")
     pr.add_argument("query")
     pr.add_argument("--find", help="Find a literal passage in a pinned arXiv PDF (v2, limit >= 2)")
     pr.add_argument("--column", choices=("full", "left", "right"), default="full")
@@ -83,6 +83,10 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--rounds", type=int, default=2)
     pr.add_argument("--max-fetch", type=int, help="First-round source read limit, including paper lookups. "
                     "Later rounds have separate allowances. Zero disables source reads.")
+    pr.add_argument("--max-reads", type=int, help="Hard source read limit across all rounds, including failed reads (v2)")
+    pr.add_argument("--purpose", choices=("locate", "compare", "investigate", "counterexample", "transfer", "discover"))
+    pr.add_argument("--cognition", choices=("auto", "local", "off"), default="auto",
+                    help="Use explicitly configured adapters, local only, or no model proposals")
     pr.add_argument("--schema-version", type=int, default=2)
     pr.add_argument("--target", default="", help="Named target to look up separately if a plain query misses it")
     pr.add_argument("--platform", choices=("web", "github"), default="web")
@@ -265,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "research":
         from wsc.search.brief import render_brief
-        from wsc.surfaces.research import research_result
+        from wsc.surfaces.research import cli_cognition, research_result
 
         if args.brief and args.schema_version <= 1:
             print("--brief requires schema version 2")
@@ -273,7 +277,8 @@ def main(argv: list[str] | None = None) -> int:
         res = research_result(args.query, find=args.find, column=args.column,
                             limit=args.limit, rounds=args.rounds, max_fetch=args.max_fetch, schema_version=args.schema_version,
                             target=args.target, platform=args.platform, sources=args.sources,
-                            track=args.track, recall=args.recall)
+                            track=args.track, recall=args.recall, purpose=args.purpose,
+                            max_reads=args.max_reads, cognition=cli_cognition(args.cognition))
         if args.brief:
             print(render_brief(res))
         else:
