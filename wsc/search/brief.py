@@ -241,7 +241,7 @@ _GAPS = {"section_without_prose": "只找到相关章节线索，未定位到可
          "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
          "topic_unverified": "部分网页未核实主题，未作引用",
          "section_unverified": "没有核实指定标准和章节，详见读取记录",
-         "pdf_passage_unverified": "摘要页不能证明指定原句在该版本 PDF 中的位置",
+         "pdf_passage_unverified": "未能从指定 PDF 的文本层核实原句位置",
          "pdf_partial": "有未读页、无文字层页或未显示的匹配，无法断定列出了全部位置",
          "paper_title_mismatch": "官方页题名与请求不符，未读取 PDF",
          "unverified_reference": "登记表未给出可核实的唯一原件，已保留普通检索结果",
@@ -291,6 +291,8 @@ def _status_label(assessment):
               "document_terms_located": "同一页的地址和标题符合文档标识，已在该页定位所列文字。",
               "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
               "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
+    if assessment.get("required") == "pdf_passage" and not assessment.get("version"):
+        labels["passage_located"] = "已定位所给 PDF 中的文字，文献版本和语义仍需核对。"
     if assessment.get("required") == "writer_limits":
         labels["bounds_located"] = "已定位两种写入限制，实际吞吐量与部署配置未测试。"
     elif assessment.get("required") == "proposal":
@@ -419,7 +421,7 @@ def _direct_lines(evidence, citations, by_url):
         label = "指定版本" if lookup["edition_source"] == "user" else "目录登记版本"
         lines += ["", f"DataCite 返回 {lookup['candidates']} 个候选，完整题名匹配 {lookup['exact']} 个。",
                   f"{label}  {_clean(lookup['version'])}  https://doi.org/{_clean(lookup['doi'])}"]
-    if evidence["direct"]:
+    if evidence["direct"] or evidence.get("pdf"):
         basis = {"verified_version": "已核实摘要页版本（未读取 PDF 全文）", "repository_name": "仓库名相符", "title_only": "标题相符"}
         basis["rfc_section"] = "已核对 RFC 原文编号和章节"
         basis["manual_entry"] = "版本路径、标题与接口锚点相符"
@@ -443,6 +445,8 @@ def _direct_lines(evidence, citations, by_url):
                 lines.append(_clean(pdf["excerpt"]))
             else:
                 lines.append("PDF 原句未核实  " + _clean(pdf["error"]))
+        if not evidence["direct"]:
+            return lines
         lines += ["", "目标核对"]
         for hit in evidence["direct"]:
             lines.append(f"[{by_url[hit['url']]}] {basis[hit['basis']]}  {_clean(hit['url'])}")

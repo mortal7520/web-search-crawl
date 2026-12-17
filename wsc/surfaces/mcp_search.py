@@ -48,7 +48,7 @@ def research(query: str, limit: int = 6, rounds: int = 2, schema_version: int = 
              track: str | None = None, recall: str | None = None,
              find: str | None = None, column: str = "full", max_fetch: int | None = None,
              max_reads: int | None = None, purpose: str | None = None) -> str:
-    """Research a question. max_fetch limits first-round source reads, including paper lookups. Later rounds have separate allowances. Zero disables source reads. Set brief=true in v2 for readable excerpts and sources. Optional target title or repository and platform web or github. For comparison pass sources (1–8 public URLs, subject to limit) instead of target. Web v2 only, no redirects or search. Opt in with track='new' or a prior tracking.ref. Use recall=ref with the same query and scope for offline history. For a pinned arXiv ID use find to locate a literal PDF phrase and column full, left or right (web v2, limit >=2, no tracking or sources)."""
+    """Research a question. max_fetch limits first-round source reads, including paper lookups. Later rounds have separate allowances. Zero disables source reads. Set brief=true in v2 for readable excerpts and sources. Optional target title or repository and platform web or github. For comparison pass sources (1–8 public URLs, subject to limit) instead of target. Web v2 only, no redirects or search. Opt in with track='new' or a prior tracking.ref. Use recall=ref with the same query and scope for offline history. Use find with a pinned arXiv ID (limit >=2) or one exact public .pdf source (optional #page=N) to locate text. PDF searches use web v2, no tracking, column full, left or right."""
     from wsc.search.brief import render_brief
     from wsc.surfaces.research import research_result
 

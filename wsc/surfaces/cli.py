@@ -77,7 +77,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     pr = sub.add_parser("research", help="Research a question and return traceable evidence (schema_version=2)")
     pr.add_argument("query")
-    pr.add_argument("--find", help="Find a literal passage in a pinned arXiv PDF (v2, limit >= 2)")
+    pr.add_argument("--find", help="Locate words in a pinned arXiv PDF or one exact public .pdf --source (optional #page=N)")
     pr.add_argument("--column", choices=("full", "left", "right"), default="full")
     pr.add_argument("--limit", type=int, default=6)
     pr.add_argument("--rounds", type=int, default=2)

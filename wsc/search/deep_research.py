@@ -10,6 +10,7 @@ import threading
 import time
 from dataclasses import replace
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from wsc.fetch.router import fetch
 from wsc.kernel.cache import get_search_cache, set_search_cache
@@ -547,17 +548,20 @@ def deep_research(
     if required_text and (find is not None or arxiv_version(q)):
         return {"ok": False, "error": "conflicting_body_requirement", "schema_version": schema_version}
     title = None
+    pdf_page = None
     if find is not None or column != "full":
-        title = paper_title(q)
-        if (not (arxiv_version(q) or title) or not find or not find.strip() or len(find) > 256
-                or column not in {"left", "right", "full"} or platform != "web" or target
-                or schema_version != 2 or limit < 2 or any(x is not None for x in (sources, track, recall))):
+        supplied = sources is not None
+        title = None if supplied else paper_title(q)
+        if (not (supplied or arxiv_version(q) or title) or not isinstance(find, str) or not find.strip()
+                or len(find) > 256 or column not in {"left", "right", "full"} or platform != "web" or target
+                or schema_version != 2 or limit < (1 if supplied else 2)
+                or track is not None or recall is not None):
             return {"ok": False, "error": "invalid_paper_lookup_scope"}
         if title and (limit < 3 or not is_module_enabled("search_oss")):
             return {"ok": False, "error": "paper_directory_requires_search_and_limit_3"}
         if not is_module_enabled("search_oss") or paper_reader is None:
             return {"ok": False, "error": "paper_reader_unavailable"}
-        if fetch_budget < 2 + int(bool(title)):
+        if fetch_budget < (1 if supplied else 2 + int(bool(title))):
             return {"ok": False, "error": "insufficient_read_budget"}
     target = target.strip()
     if platform not in {"web", "github"} or (int(schema_version) <= 1 and (target or platform != "web")):
@@ -593,6 +597,14 @@ def deep_research(
                     raise ValueError
             except ValueError:
                 return {"ok": False, "error": "invalid_source", "index": index, "schema_version": schema_version}
+        if find:
+            pdf = urlsplit(sources[0])
+            if (len(sources) != 1 or not pdf.path.casefold().endswith(".pdf")
+                    or matches_site(pdf.hostname or "", ("arxiv.org",))
+                    or (pdf.fragment and not re.fullmatch(r"page=[1-9][0-9]{0,5}", pdf.fragment))):
+                return {"ok": False, "error": "invalid_pdf_source"}
+            pdf_page = int(pdf.fragment[5:]) if pdf.fragment else None
+            fetch_budget = 1
         platform, n_rounds, title_query = "supplied", 1, ""
         fetch_budget = min(fetch_budget, max(0, limit))
 
@@ -613,7 +625,7 @@ def deep_research(
     req = ResearchRequest(question=query.strip(), platform=platform, target=target, sites=tuple(sites),
                           limit=limit, rounds=n_rounds, budget=fetch_budget, timeout=timeout,
                           version=version, sources=tuple(sources or ()), schema_version=int(schema_version),
-                          track=track, recall=recall, find=find, column=column, paper_title=title,
+                          track=track, recall=recall, find=find, column=column, paper_title=title, pdf_page=pdf_page,
                           title_query=title_query, document=document, terms=terms,
                           search_query=search_query, read_ceiling=ceiling, strict_host=bool(host),
                           required_text=required_text, symbol=symbol,
@@ -669,7 +681,7 @@ def _prepare(req: ResearchRequest) -> ResearchRun:
     if req.paper_title:
         proof = lookup_title(*req.paper_title)
         version = proof.get("version", "")
-    if req.find:
+    if req.find and not req.sources:
         q = version or req.paper_title[0]
     catalogue = {}
     work = locator = ""

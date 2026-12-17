@@ -62,6 +62,7 @@ class TaskSpec:
     manual: ManualEntry | None = None
     purpose: str = "locate"
     needs: tuple[str, ...] = ()
+    pdf_page: int | None = None
 
     @property
     def legacy(self):
@@ -219,10 +220,10 @@ class ResearchPlan:
         elif self.standard_url:
             check("section", [p["url"] for p in task.passages if not p.get("partial")])
         elif self.version or req.find:
-            check("version", task.matches)
+            if self.version:
+                check("version", task.matches)
             if req.find:
-                check("pdf_passage", [p["url"] for p in task.originals.values() if p["url"] not in task.matches
-                                      and task.discovery.get(p["url"], {}).get("sources") == ["arxiv_pdf"]])
+                check("pdf_passage", [p["url"] for p in task.originals.values() if p.get("pdf_text")])
         elif req.terms:
             self._text_checks(check)
         elif not req.target:

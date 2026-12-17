@@ -150,6 +150,8 @@ def deliver(run: ResearchRun, halt: str, binding=None, previous=None) -> dict:
         out_v2["paper_lookup"] = proof  # v2 callers predating round accounting
     if standard and not citations:
         out_v2.update(ok=False, error="section_unverified")
+    elif req.find and run.error:
+        out_v2.update(ok=False, error=run.error)
     elif sources is not None and not citations:
         out_v2.update(ok=False, error="no_readable_sources")
     elif task.unmatched and not citations:

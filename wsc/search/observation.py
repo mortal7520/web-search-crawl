@@ -513,6 +513,16 @@ class EvidenceGraph:
             take(url)
         return chosen
 
+    def register_landing(self, page):
+        """One citation per landing, retaining every requested address."""
+        key = candidate_key(page["url"])
+        original = self.originals.setdefault(key, page)
+        requested = page.get("input_url") or page["url"]
+        route = {"url": original["url"], "input_url": requested, "final": (page.get("meta") or {}).get("final_url")}
+        self.landings.setdefault(key, route)
+        self.landings[candidate_key(requested)] = route
+        return original is page
+
     def observe(self, page: dict[str, Any], version: str = "", *, section: dict | None = None, manual=None) -> None:
         """Called only for readable, in-scope pages."""
         url = page["url"]
@@ -527,13 +537,8 @@ class EvidenceGraph:
                 self.unmatched.append(page["input_url"])
                 return
             self.profiles[url] = profile
-        # One citation per landing, but keep every observed request route.
-        original = self.originals.setdefault(key, page)
         requested = page.get("input_url") or url
-        route = {"url": original["url"], "input_url": requested, "final": (page.get("meta") or {}).get("final_url")}
-        self.landings.setdefault(key, route)
-        self.landings[candidate_key(requested)] = route
-        if original is not page:
+        if not self.register_landing(page):
             return
         if section:
             self.passages.append({"url": url, **section})

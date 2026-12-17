@@ -20,25 +20,30 @@ from wsc.search.providers import matches_site, repository_matches
 
 
 def _read_passage(plan: ResearchPlan, proof, reader, fetched: list[dict]) -> dict:
-    """Only a verified abstract can authorize the reserved document read."""
+    """Use a verified abstract or the single public PDF explicitly supplied by the user."""
     req, task, version = plan.request, plan.task, plan.version
     if proof:
         abstract = next(iter(task.originals.values()))
         if not same_title((abstract.get("title") or "").removeprefix(f"[{version}]"), req.paper_title[0]):
             task.matches.clear()
             return {"ok": False, "error": "paper_title_mismatch"}
-    pdf = reader(version, req.find, req.column)
+    source = req.sources[0] if req.sources else None
+    if source:
+        pdf = reader("", req.find, req.column, source=source.partition("#")[0],
+                     page=req.pdf_page, timeout=req.timeout)
+    else:
+        pdf = reader(version, req.find, req.column)
     if not pdf.get("url") or pdf.get("error") == "paper_module_disabled":
         return pdf
     url = pdf["url"]
-    read = dict(url=url, input_url=url, status=pdf["status"], engine="http",
+    read = dict(url=url, input_url=source or url, status=pdf["status"], engine="http", pdf_text=True,
                 title=version, markdown=pdf.get("excerpt", ""))
     fetched.append(read)
+    task.seen.add(candidate_key(url))
     if pdf["ok"]:
-        key = candidate_key(url)
-        task.originals[key] = read
-        task.seen.add(key)
-        task.discovery[url] = {"sources": ["arxiv_pdf"]}
+        task.register_landing(read)
+        if not source:
+            task.discovery[url] = {"sources": ["arxiv_pdf"]}
     else:
         read["error"] = pdf["error"]
     return pdf
@@ -270,7 +275,7 @@ def _record(run: ResearchRun, step: Decision, sres: dict, hits: list, hit_count:
         s_ok = False
         run.error = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
     if req.find:
-        run.pdf = pdf = _read_passage(plan, proof, paper_reader, fetched) if s_ok and task.matches else None
+        run.pdf = pdf = _read_passage(plan, proof, paper_reader, fetched) if s_ok and (task.matches or req.sources) else None
         if proof:
             fetched.insert(0, dict(url=proof["registry"], input_url=proof["registry"], engine="http",
                                    status=proof["status"], markdown="", verified_metadata="error" not in proof,

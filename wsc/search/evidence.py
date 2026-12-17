@@ -57,7 +57,8 @@ def task_view(spec: TaskSpec) -> dict:
     return dict(question=scrub_credentials(spec.question), purpose=spec.purpose, needs=list(spec.needs),
                 sites=list(spec.sites), platform=spec.platform, version=spec.version, target=spec.target,
                 closed_pool=bool(spec.sources), required_text=list(spec.required_text), rounds=spec.rounds,
-                first_read_limit=spec.budget, total_read_limit=spec.read_ceiling)
+                first_read_limit=spec.budget, total_read_limit=spec.read_ceiling,
+                **({"find": scrub_credentials(spec.find), "column": spec.column, "page": spec.pdf_page} if spec.find else {}))
 
 
 def _anchor(page, point, citation, role):
@@ -72,6 +73,25 @@ def _anchor(page, point, citation, role):
                 coordinate="extracted_text", anchor_verified=True)
 
 
+def _pdf_points(pdf):
+    """Cross-check literal excerpts before projecting page/column offsets."""
+    if not pdf.get("ok") or not pdf.get("file_verified"):
+        return
+    for hit in pdf["matches"]:
+        a, b = hit.get("rendered_start"), hit.get("rendered_end")
+        if not (type(a) is int and type(b) is int and 0 <= a < b <= len(pdf["excerpt"])):
+            continue
+        text = pdf["excerpt"][a:b]
+        lo, hi = hit["excerpt_start"], hit["excerpt_end"]
+        if (sha256(text.encode()).hexdigest() != hit["excerpt_sha256"] or len(text) != hi - lo
+                or not 0 <= lo <= hit["start"] < hit["end"] <= hi):
+            continue
+        locator = dict(kind="pdf_text", file_sha256=pdf["sha256"], text_sha256=hit["text_sha256"],
+                       page=hit["page"], column=hit["column"], start=lo, end=hi,
+                       match_start=hit["start"], match_end=hit["end"])
+        yield pdf["url"], "pdf_passage", "", dict(excerpt=text, start=a, end=b, locator=locator)
+
+
 @dataclass
 class ResearchResult:
     spec: TaskSpec
@@ -84,7 +104,8 @@ class ResearchResult:
     def _locate(self):
         pages = {p["url"]: (i, p) for i, p in enumerate(self.graph.originals.values(), 1)}
         # Reuse the same addresses and offsets as opt-in offline receipts.
-        points = list(iter_points(self.evidence))
+        points = list(_pdf_points(self.evidence.get("pdf", {})))
+        points.extend(iter_points(self.evidence))
         for check in self.graph.checks:
             for point in check.get("points", ()):
                 if "url" in point and "excerpt" in point:
@@ -104,6 +125,8 @@ class ResearchResult:
             item = _anchor(page, point, i, role)
             if not item or (i, item["start"], item["end"]) in seen:
                 continue
+            if "locator" in point:
+                item["locator"] = point["locator"]
             seen.add((i, item["start"], item["end"]))
             key = f"A{len(self.graph.anchors) + 1}"
             self.graph.anchors[key] = dict(anchor_id=key, **item)
@@ -141,6 +164,9 @@ class ResearchResult:
                                       proposed_by=self.cognition.log[-1]["tier"],
                                       origin="primary" if primary else "secondary" if secondary else "unknown",
                                       version_condition="unknown", conflicts=[], state="candidate")
+        if loc := point.get("locator"):
+            page_start = loc["start"] + offset
+            self.graph.claims[key]["locator"] = {**loc, "start": page_start, "end": page_start + len(quote)}
         return True
 
     def _review(self, draft):
