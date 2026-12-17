@@ -9,7 +9,7 @@ import pytest
 
 from wsc.search import catalogue
 from wsc.search.brief import render_brief
-from wsc.search.criteria import version_request, work_request
+from wsc.search.criteria import _year, version_request, work_request
 from wsc.surfaces.mcp_search import research
 
 dr = importlib.import_module("wsc.search.deep_research")
@@ -79,10 +79,34 @@ def test_filters_survive_discovery_and_no_implicit_alias_disclosure(catalogue_da
     assert "冲突" in render_brief(result) and "Lithograph" in render_brief(result)
     assert "catalogue" not in dr.deep_research(q, platform="github")["evidence"]
     assert "catalogue" not in dr.deep_research(q, max_fetch=0)["evidence"]
-    assert dr.deep_research("《绿野》，作者布朗，1900年，石版画")["ok"]
+    found = dr.deep_research("《绿野》，作者布朗，1900年，石版画")
+    assert found["ok"] and not found["citations"]
+    catalogue = found["evidence"]["catalogue"]
+    assert catalogue["counts"]["match"] == 1
+    item = catalogue["records"][0]
+    assert item["accession"] == "B2" and item["artist"] == "Jean Blanc"
+    assert item["checks"] == {"artist": "match", "year": "match", "medium": "match"}
 
 
 @pytest.mark.parametrize("q", ["《绿野》，不是油画", "《绿野》，1900年，1901年", "《绿野》，只要油画，高清图",
                                "《绿野》《海岸》", "《绿野》，site:example.com", "不要《绿野》"])
 def test_unparsed_constraints_do_not_disappear(q):
     assert not work_request(q)
+
+
+@pytest.mark.parametrize("q", ["MoMA的《绿野》", "not Van Gogh的《绿野》", " 的《绿野》",
+                               " 画的《绿野》", "《绿野》，只要", "《绿野》，作者Not Jane"])
+def test_no_artist_inference_from_possession_or_negation(q):
+    assert not work_request(q)
+
+
+@pytest.mark.parametrize("value", ["before June 1889", "signed June 1890", "c. June 1889", "1900–01"])
+def test_qualified_date_cannot_establish_creation_year(value):
+    assert not _year(value)
+
+
+def test_one_match_does_not_hide_unknowns(catalogue_data, monkeypatch):
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=False, error="offline"))
+    result = json.loads(research("查《绿野》，1900年，只要油画", limit=1))
+    assert result["ok"] and "unverified_catalogue_records" in result["evidence"]["gaps"]
+    assert "同名记录缺少" in render_brief(result)

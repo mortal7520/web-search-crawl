@@ -12,7 +12,8 @@ LOCATOR = "https://arxiv.org/abs/" + VERSION
 
 
 @pytest.mark.parametrize("failure", ["", "spoof", "history", "redirect", "blocked", "low", "missing"])
-def test_exact_version_requires_own_page_identity(monkeypatch, failure):
+@pytest.mark.parametrize("question", ["arXiv:" + VERSION, "帮我找 arXiv:1706.03762 的第 1 版"])
+def test_exact_version_requires_own_page_identity(monkeypatch, failure, question):
     calls = []
 
     def read(url, **kw):
@@ -32,7 +33,7 @@ def test_exact_version_requires_own_page_identity(monkeypatch, failure):
     assert result["count"] == int(not failure)
     assert result["ok"] == (not failure)
     monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: pytest.fail("unexpected broad search"))
-    dossier = dr.deep_research("arXiv:" + VERSION, rounds=3)
+    dossier = dr.deep_research(question, rounds=3)
     assert dossier["ok"] == (not failure)
     assert len(dossier["citations"]) == int(not failure)
     evidence = dossier["evidence"]

@@ -477,6 +477,8 @@ def deep_research(
                 evidence["gaps"].append("no_verified_catalogue_match")
             elif catalogue["counts"]["match"] > 1:
                 evidence["gaps"].append("ambiguous_catalogue_records")
+            if catalogue["counts"]["unknown"]:
+                evidence["gaps"].append("unverified_catalogue_records")
         elif catalogue.get("more") or len(catalogue["records"]) > 1:
             evidence["gaps"].append("ambiguous_catalogue_records")
     for page in all_pages:

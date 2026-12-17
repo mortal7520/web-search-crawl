@@ -201,6 +201,7 @@ def render_brief(result: dict[str, Any]) -> str:
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
             "title_not_resolved": "本机没有可核的题名译法",
+            "unverified_catalogue_records": "另有同名记录缺少核对条件所需的证据",
             "no_catalogue_record": "该目录没有同名记录",
             "no_verified_catalogue_match": "本目录中没有核实满足全部条件的记录",
             "catalogue_unavailable": "本机公开目录不可用",

@@ -21,19 +21,21 @@ def version_request(text: str) -> str:
 
 def work_request(text: str) -> dict[str, str]:
     """Reject partial interpretations. Multiple or unknown constraints stay on the ordinary web path."""
-    if len(text) > 160 or "《" not in text or re.search(r"不要|排除|不是|除了|\b(?:AND|OR|NOT)\b", text):
+    if len(text) > 160 or "《" not in text or re.search(r"不要|排除|不是|除了|\b(?:AND|OR|NOT)\b", text, re.I | re.ASCII):
         return {}
-    match = re.fullmatch(_ACTION + r"(?:([\w '’·]+?)(?:画的|创作的|的))?"
+    match = re.fullmatch(_ACTION + r"(?:([\w '’·]+?)(?:画的|创作的))?"
                          r"《([\w '’·-]{1,96})》([^《》]*)", text.rstrip("。？"))
     if not match or not match[2].strip():
         return {}
     terms = {"title": match[2].strip()}
     if match[1]:
+        if not match[1].strip():
+            return {}
         terms["artist"] = match[1].strip()
     for part in re.split(r"[,，、；;]", match[3]):
-        part = part.strip().removeprefix("只要").strip()
-        if not part:
+        if not part.strip():
             continue
+        part = part.strip().removeprefix("只要").strip()
         if m := re.fullmatch(r"(?:作者|画家)(?:是|为|[:：])?\s*([\w '’·]+)", part):
             key, value = "artist", m[1].strip()
         elif m := re.fullmatch(r"([1-9][0-9]{3})年(?:创作)?", part):
@@ -51,7 +53,8 @@ def work_request(text: str) -> dict[str, str]:
 def _year(value: str) -> str:
     # A signing date and a creation date need not agree.
     date = value.split("; signed ")[0].strip()
-    match = re.fullmatch(r"(?:[^\d]*?(?:January|February|March|April|May|June|July|August|September|"
+    match = re.fullmatch(r"(?:(?:[^\W\d_]+(?:[ '-][^\W\d_]+)*, )?"
+                         r"(?:January|February|March|April|May|June|July|August|September|"
                          r"October|November|December) )?([0-9]{4})", date, re.I)
     return match[1] if match else ""
 
