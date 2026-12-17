@@ -88,6 +88,8 @@ def test_never_guess(office, case):
         assert d["evidence"]["halt"] == "unresolved_title"
         assert d["rounds"][0]["failed"] == len(d["failed_fetches"]) == 1
         assert d["paper_lookup"]["error"] == d["error"]
+        assert "停止原因  题名未能唯一定位" in render_brief(d)
+        assert "读取 1 次" in render_brief(d) and not d["evidence"]["assessment"]["supported_by"]
 
 
 @pytest.mark.parametrize("opts", [dict(limit=2), dict(target="work"), dict(track="new"), dict(platform="github"),

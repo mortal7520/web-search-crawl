@@ -96,3 +96,42 @@ def test_navigation_then_body_reference(monkeypatch):
     r = dr.deep_research("station", max_fetch=2, rounds=1)
     proof, = r["evidence"]["discoveries"]
     assert proof["excerpt"] == text.splitlines()[1]
+
+
+def test_partial_scope_separates_usable_evidence_from_attempts(monkeypatch, capsys):
+    from wsc.search.brief import render_brief
+    urls = [URL, URL + "-unrelated", URL + "-denied", URL + "-unread"]
+
+    def read(url, **kw):
+        assert kw["respect_robots"] and kw["exact_url"]
+        return Page(url=url, status=403 if url == urls[2] else 200,
+                    markdown=TEXT if url != urls[1] else "Something completely unrelated.",
+                    meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research(QUESTION, sources=urls, max_fetch=3)
+    assert d["evidence"]["assessment"]["supported_by"] == [URL]
+    brief = render_brief(d)
+    assert brief.splitlines()[1].endswith("[1]") and "指定来源  4 条中有 2 条可回查" in brief
+    assert "读取 3 次" in brief and "1 次读取失败" in brief and "指定来源未读  " + urls[-1] in brief
+    assert "停止原因  仅核对指定来源" in brief and "读取额度已用完" in brief
+    assert "403 未取得可用正文" in brief
+    assert brief.index("与问题相关的原文") < brief.index("原文中还提到") < brief.index("缺口与失败")
+    args = ["research", QUESTION, "--max-fetch", "3", "--brief"]
+    for url in urls:
+        args.extend(["--source", url])
+    assert main(args) == 0
+    assert capsys.readouterr().out.strip() == brief == research(QUESTION, sources=urls, max_fetch=3, brief=True)
+
+
+def test_unverified_passage_is_not_a_verified_reference(monkeypatch):
+    from wsc.search import brief
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=[dict(url=URL)]))
+    monkeypatch.setattr(dr, "fetch", lambda *a, **kw: Page(url=URL, status=200, markdown="Unrelated body"))
+    d = dr.deep_research("glacier", rounds=1)
+    assert not d["evidence"]["assessment"]["supported_by"]
+    assert d["ok"] and d["citations"]
+    text = brief.render_brief(d)
+    assert "[1]" not in text.splitlines()[1] and "停止原因  已到本次轮数上限" in text
+    d["evidence"]["passage_errors"] = [dict(url=URL, reason="section_without_prose")]
+    assert "[1] 只找到相关章节线索" in brief.render_brief(d)

@@ -181,33 +181,105 @@ def _history_lines(record: dict) -> list[str]:
                 label = " ".join(filter(None, (when, _clean(p["subject"]), roles[p["role"]])))
                 lines.append(f"  {label}  字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
     if record.get("recalled") and record["gaps"]:
-        lines.append("当时未核项  " + "、".join(record["gaps"]))
+        lines.append("当时未核项  " + " ".join(_GAPS.get(g, _clean(g)) for g in record["gaps"]))
     return lines
 
 
-def render_brief(result: dict[str, Any]) -> str:
-    """CLI and MCP share the same text and citation numbering."""
-    tracking = result.get("tracking") or {}
-    if tracking.get("recalled"):
-        return "\n".join([_clean(result["query"]), *_history_lines(tracking)])
-    if "paper_lookup" in result:
-        return "题名未能唯一定位到论文，未读取 PDF。 " + _clean(result["error"])
-    if "evidence" not in result:
-        return _clean(result.get("error") or "需要使用研究接口 v2")
+_GAPS = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
+         "document_identity_uncertain": "网页标题与正文主标题或版本声明存在疑点，原件尚未核实。",
+         "document_label_missing": "仅凭相关页面不能确认已找到指定文档。",
+         "document_terms_missing": "尚未在同一份文档里核到所列文字。",
+         "no_candidates": "本次未获得可读候选，不能断定原文不存在。",
+         "no_matching_passage": "已读网页未能定位匹配片段。",
+         "ambiguous_paper_title": "同名论文不止一条，无法判断要查哪一篇。",
+         "incomplete_title_results": "论文目录只返回了部分候选。",
+         "no_exact_paper_title": "目录没有与题名完全一致的记录。",
+         "invalid_paper_directory": "无法解析论文目录。",
+         "unverified_paper_identifier": "目录记录不足以核实论文编号和版本。",
+         "paper_directory_unavailable": "未取得可用的论文目录。",
+         "read_failures": "部分或全部来源读取失败，不能据此排除相关内容。",
+         "source_pool_partial": "未读完指定来源，结论只覆盖本次已读部分。",
+         "section_identity_mismatch": "章节对象或版本未能匹配，未用它代替目标。",
+         "qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
+         "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
+         "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
+         "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
+         "topic_unverified": "部分网页未核实主题，未作引用",
+         "section_unverified": "没有核实指定标准和章节，详见读取记录",
+         "pdf_passage_unverified": "摘要页不能证明指定原句在该版本 PDF 中的位置",
+         "pdf_partial": "有未读页、无文字层页或未显示的匹配，无法断定列出了全部位置",
+         "paper_title_mismatch": "官方页题名与请求不符，未读取 PDF",
+         "unverified_reference": "登记表未给出可核实的唯一原件，已保留普通检索结果",
+         "section_partial": "仅展示该节开头，后续条件和例外仍需查阅原文",
+         "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
+         "title_not_resolved": "本机没有可核的题名译法",
+         "missing_option_conditions": "比较条件不齐，不能据此认定两者可以互换。",
+         "missing_manual_conditions": "有一方尚未定位到文档站的条件原句，其他来源不能代替。",
+         "option_topic_unverified": "部分原句只匹配了名称，尚未核实与用途的关系。",
+         "insufficient_comparable_sources": "可用正文不足两处，无法跨页比较",
+         "unverified_catalogue_records": "另有同名记录缺少核对条件所需的证据",
+         "no_catalogue_record": "该目录没有同名记录",
+         "no_verified_catalogue_match": "本目录中没有核实满足全部条件的记录",
+         "catalogue_unavailable": "本机公开目录不可用",
+         "ambiguous_catalogue_records": "同一查询匹配多条馆藏，尚未确定具体对象",
+         "fts5_unavailable": "此环境缺少段落检索组件 FTS5"}
+
+_HALTS = {
+    "unresolved_title": "题名未能唯一定位到论文，未读取 PDF。",
+    "identifier_checked": "已按指定编号核查，不改查其他版本。",
+    "closed_pool": "仅核对指定来源，未向外搜索。",
+    "target_matched": "已定位指定地址。",
+    "document_terms_located": "所列文字均在同一份文档中找到。",
+    "no_read_budget": "没有可用的正文读取额度。",
+    "round_limit": "已到本次轮数上限。",
+    "no_available_sources": "当前没有可继续查询的渠道。",
+    "no_new_candidates": "没有新的候选可读。",
+}
+
+
+def _outcome(result, by_url):
+    """Project the existing assessment, never infer task success from transport status."""
     evidence = result["evidence"]
-    citations = result["citations"]
-    by_url = {item["url"]: item["index"] for item in citations}
-    passages = evidence["passages"]
-    failed = result["failed_fetches"]
-    lines = [_clean(result["query"]), "",
-             f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    lines = [_clean(result["query"])]
     if assessment := evidence.get("assessment"):
         labels = {"unresolved": "尚未核到所求内容。", "candidate": "找到候选，仍需核实是否为所求对象。",
                   "passages": "找到可回查的原文片段，尚未确认全部条件。",
                   "document_terms_located": "同一页的地址和标题符合文档标识，已在该页定位所列文字。",
                   "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
                   "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
-        lines.append(labels[assessment["status"]])
+        refs = [by_url[u] for u in assessment.get("supported_by", ()) if u in by_url]
+        lines.append(labels[assessment["status"]] + "".join(f" [{i}]" for i in refs))
+        if assessment.get("target"):
+            lines.append("指定目标  " + _clean(assessment["target"]))
+        if assessment.get("sites"):
+            lines.append("限定站点  " + "、".join(map(_clean, assessment["sites"])))
+        if assessment.get("source_count"):
+            given = [c for c in assessment["checks"] if c["kind"] == "source"]
+            count = sum(c["state"] == "observed" for c in given)
+            lines.append(f"指定来源  {len(given)} 条中有 {count} 条可回查。")
+    if explanation := _HALTS.get(evidence.get("halt")):
+        if (evidence["halt"] == "closed_pool" and evidence["unread"] and assessment
+                and assessment.get("reads", 0) >= assessment.get("first_read_limit", float("inf"))):
+            explanation += "本轮读取额度已用完。"
+        lines.append(f"停止原因  {explanation}")
+    failed = result["failed_fetches"]
+    if "fetched" in result:
+        lines.append(f"共 {len(result['rounds'])} 轮，读取 {len(result['fetched'])} 次，"
+                     f"读到 {len(by_url)} 个不同地址，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。")
+    if assessment:
+        for check in assessment.get("checks", ()):
+            if check["kind"] == "source" and check["state"] == "missing":
+                url = check["input_url"]
+                if url in evidence["unread"]:
+                    lines.append("指定来源未读  " + _clean(url))
+                elif not any(f["input_url"] == url for f in failed):
+                    lines.append("指定来源未单独核实  " + _clean(url))
+    return lines
+
+
+def _document_lines(evidence, by_url):
+    lines = []
+    if assessment := evidence.get("assessment"):
         for check in assessment.get("checks", ()):
             if check["kind"] == "document_label":
                 refs = " ".join(f"[{by_url[u]}]" for u in check["urls"])
@@ -226,144 +298,11 @@ def render_brief(result: dict[str, Any]) -> str:
                                  f"{point['start']}–{point['end']}  {_clean(point['excerpt'])}")
                 if not check["points"]:
                     lines.append(f"指定文档内尚未核到  {_clean(check['term'])}")
-    if "no_candidates" in evidence["gaps"]:
-        reasons = {"restricted": "访问受限", "failed": "调用失败", "filtered": "候选被过滤",
-                   "invalid_response": "返回格式无法识别", "unavailable": "当前不可用",
-                   "empty": "返回空列表", "off_scope": "均在限定范围外", "timeout": "超时",
-                   "pending": "提前收束时尚未返回", "deadline": "到时尚未返回", "skipped": "本轮跳过",
-                   "usable": "有候选但未入选"}
-        for turn in result["rounds"]:
-            groups = {}
-            for name, report in turn.get("source_reports", {}).items():
-                groups.setdefault(reasons.get(report["state"], "未返回候选，原因未知"), []).append(_clean(name))
-            if groups:
-                prefix = "缓存记录" if turn.get("cached") else "检索"
-                lines.append(f"第 {turn['round']} 轮{prefix}  " +
-                             "；".join(f"{label}（{'、'.join(names)}）" for label, names in groups.items()))
-    if tracking:
-        lines += ["", *_history_lines(tracking)]
-    if note := evidence.get("decision_note"):
-        subject = _clean(note["subject"])
-        action = {
-            "source_trust": "材料来自哪里，你能确认它可信吗？来源未核实前，不能只凭功能说明决定直接处理。",
-            "completeness": "你要求完整保留或覆盖吗？若有一项也不能漏，先逐项核对遗漏范围，再决定是否只用这个方案。",
-            "prerequisite": "你的使用环境满足原文列出的前提吗？条件未核实前，先保留替代方案。",
-            "precaution": "先核对下列警告是否适用于你的场景，再决定是否采用。",
-        }[note["signal"]]
-        lines += ["", f"采用 {subject} 前值得核实的事", action]
-        context = "章节标题" if note.get("context_type") == "heading" else "原文场景"
-        for key, label in (("context", context), ("qualification", "原文提醒")):
-            p = note[key]
-            lines.append(f"[{by_url[p['url']]}] {label}  字符 {p['start']}–{p['end']}  {_clean(p['visible'])}")
-    if skipped := evidence.get("unmatched_reads"):
-        lines.append(f"另有 {len(skipped)} 次读取在抽样正文中匹配不足两个主题词，保留在 fetched 中。")
-    if coverage := evidence.get("coverage"):
-        lines += ["", "补查线索（仅匹配节选字词，可能含标记，含义待核）"]
-        refs = {c["input_url"]: c["index"] for c in citations}
-        for check in coverage["checks"]:
-            url = check["input_url"]
-            ref = f"[{refs[url]}]" if url in refs else _clean(url)
-            if check["found"]:
-                lines.append(f"{ref} 补到  " + "、".join(check["found"]))
-            if absent := [w for w in check["sought"] if w not in check["found"]]:
-                lines.append(f"{ref} 未能从节选核实  " + "、".join(absent))
-        if lead := coverage.get("next"):
-            lines.append("下一条可查  " + "、".join(lead["terms"]) + "（搜索结果提示，尚未读取）")
-            lines.append(_clean(lead["url"]))
-    check = evidence.get("applicability")
-    if evidence.get("manuals"):
-        lines += ["", "文档站条件线索（请核对版本和适用场景）"]
-        for item in evidence["manuals"]:
-            label = _clean(item["subject"]) + " · " + item["host"]
-            if point := item.get("qualification"):
-                lines.append(f"{label}  [{by_url[point['url']]}] 字符 {point['start']}–{point['end']}  "
-                             f"{_clean(point['excerpt'])}")
-                if not point["topic_matches"]:
-                    lines.append("    仅名称重合，条件待核。")
-            else:
-                lines.append(f"{label}  未定位到条件原句。")
-    if evidence.get("options"):
-        lines += ["", "分项核对（按原文提到的名称归组，适用场景待核）"]
-        for row in evidence["options"]:
-            lines.append(_clean(row["subject"]))
-            for role, label in (("qualification", "条件线索"), ("capability", "功能线索")):
-                if part := row.get(role):
-                    hint = label if part["topic_matches"] else "仅名称重合，条件待核"
-                    lines.append(f"  [{by_url[part['url']]}] {hint}  字符 {part['start']}–{part['end']}  "
-                                 f"{_clean(part['excerpt'])}")
-            if not row.get("qualification"):
-                lines.append("  未定位到该项的限制或前提。")
-    for lead in evidence.get("method_links", ()):
-        lines += ["", "两处原文都提到  " + " · ".join(map(_clean, lead["terms"])),
-                  "仅凭用词和动作相似，尚不能确认做法等价或来源独立。"]
-        for kind, label in (("passages", "做法线索"), ("limits", "移用前核对")):
-            for p in lead.get(kind, ()):
-                lines.append(f"{label} [{by_url[p['url']]}] 字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
-    if evidence.get("aligned_items"):
-        lines += ["", "两处原文怎样描述同一条目（仅按名称和主题词对照）"]
-        for pair in evidence["aligned_items"]:
-            lines.append(_clean(pair["label"]))
-            for p in pair["passages"]:
-                lines.append(f"  [{by_url[p['url']]}] 字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
-    if evidence.get("other_scenarios"):
-        lines += ["", "同一来源的另一种场景（是否适用仍需核对）"]
-        for row in evidence["other_scenarios"]:
-            lines.append(f"[{by_url[row['url']]}] {_clean(row['subject'])}  "
-                         f"{_clean(row['heading']['title'])} → {_clean(row['other_heading']['title'])}")
-            lines.append(f"    字符 {row['start']}–{row['end']}  {_clean(row['excerpt'])}")
-    if check and "qualification" in check:
-        lines += ["", "适用条件核对（原文线索，需核实是否同一版本和场景）"]
-        for key, label in (("capability", "能力描述"), ("qualification", "限制或前提")):
-            part = check[key]
-            lines.append(f"[{by_url[part['url']]}] {label}  字符 {part['start']}–{part['end']}  {_clean(part['excerpt'])}")
-        if check["capability"]["url"] == check["qualification"]["url"]:
-            lines.append("两段出自同一页面。")
-        if check.get("identifier_only"):
-            lines.append("只有一个名称或编号重合，请核对这条限制是否适用于所问功能。")
-    if evidence.get("source_traces"):
-        lines += ["", "页面标注的出处（不能据此断定首发或作者）"]
-        names = {"isBasedOn": "依据材料", "dc.source": "来源", "codeRepository": "源码库",
-                 "latest-version": "页面声明的最新版", "successor-version": "后续版本",
-                 "canonical": "首选网址", "cite-as": "建议引用地址", "blockquote": "引文来源", "q": "引文来源"}
-        states = {"matched_url": "已读到该地址", "redirected": "发生跳转，原址未核",
-                  "unknown_landing": "落点未核", "unconfirmed": "未取得可核正文", "unread": "候选未读"}
-        for row in evidence["source_traces"][:8]:
-            dest = _clean(row["requested"])
-            if "to" in row:
-                dest += f"  → [{by_url[row['to']]}]"
-            lines.append(f"[{by_url[row['from']]}] {names[row['kind']]} → {dest}  "
-                         f"{states[row['state']]}  ·  {row['field']}")
-    if evidence.get("source_comparison"):
-        lines.extend(_comparison_lines(evidence["source_comparison"]))
-    catalogue = evidence.get("catalogue", {})
-    if catalogue.get("records"):
-        lines += ["", *catalogue_lines(catalogue)]
-        if catalogue["phrase"]:
-            lines.append(f"首轮分组检索  {_clean(catalogue['phrase'])}")
-        if evidence.get("weak_matches"):
-            lines.append(f"另有 {len(evidence['weak_matches'])} 条候选与提问重合不足两个词，保留地址，未读取。")
-    for turn in result["rounds"][1:]:
-        if not turn["reused"]:
-            lines.append(f"补查词  {_clean(turn['query'])}")
-    if evidence.get("alternate_titles"):
-        lines += ["", "跨语言线索（同一百科的题名和语种链接，未独立核实）"]
-        for alias in evidence["alternate_titles"]:
-            subject = f"《{_clean(alias['article'])}》 → " if alias.get("article") else ""
-            lines.append(f"[{by_url[alias['from']]}] {subject}{alias['language']}  {_clean(alias['title'])}")
-        if not evidence["title_mentions"]:
-            lines.append("已读的其他页面中未定位到这个译名。")
-        for mention in evidence["title_mentions"]:
-            lines.append(f"[{by_url[mention['url']]}] 同名原文 {mention['start']}–{mention['end']}  {_clean(mention['excerpt'])}")
-        if evidence["differences"]:
-            lines += ["", "同名记录的字段差异（可能是不同对象或版本）"]
-            for diff in evidence["differences"]:
-                values = (f"[{by_url[v['url']]}] {_clean(v['value'])}" for v in diff["records"])
-                lines.append(f"{_clean(diff['title'])} · {_clean(diff['field'])}  " + "  /  ".join(values))
-    if evidence.get("identifiers"):
-        lines += ["", "原页标注的编号（需结合题名核对）"]
-        for item in evidence["identifiers"]:
-            lines.append(f"[{by_url[item['url']]}] {_clean(item['field'])}  {_clean(item['value'])}"
-                         f"  字符 {item['start']}–{item['end']}")
+    return lines
+
+
+def _direct_lines(evidence, citations, by_url):
+    lines = []
     for c in citations:
         how = c.get("discovery") or {}
         if how.get("repo_match"):
@@ -380,7 +319,7 @@ def render_brief(result: dict[str, Any]) -> str:
         lines += ["", "从报错追到原文（IANA 登记记录）",
                   f"{_clean(registry['url'])}  字符 {registry['start']}–{registry['end']}",
                   _clean(registry["excerpt"])]
-    if lookup := evidence.get("paper_lookup"):
+    if (lookup := evidence.get("paper_lookup")) and "error" not in lookup:
         label = "指定版本" if lookup["edition_source"] == "user" else "目录登记版本"
         lines += ["", f"DataCite 返回 {lookup['candidates']} 个候选，完整题名匹配 {lookup['exact']} 个。",
                   f"{label}  {_clean(lookup['version'])}  https://doi.org/{_clean(lookup['doi'])}"]
@@ -410,6 +349,11 @@ def render_brief(result: dict[str, Any]) -> str:
         lines += ["", "目标核对"]
         for hit in evidence["direct"]:
             lines.append(f"[{by_url[hit['url']]}] {basis[hit['basis']]}  {_clean(hit['url'])}")
+    return lines
+
+
+def _passage_lines(passages, by_url):
+    lines = []
     lines += ["", "与问题相关的原文"]
     seen = {}
     for item in passages:
@@ -425,8 +369,62 @@ def render_brief(result: dict[str, Any]) -> str:
         lines.append(f"[{index}] 字符 {item['start']}–{item['end']}  {excerpt}")
         if item.get("unmatched_terms"):
             lines.append("    本节选文和标题未匹配  " + "、".join(item["unmatched_terms"]))
-    if not passages:
-        lines.append("没有定位到与查询词匹配的原文段落。")
+
+    return lines
+
+
+def _conditions(evidence, by_url):
+    lines = []
+    if note := evidence.get("decision_note"):
+        subject = _clean(note["subject"])
+        action = {
+            "source_trust": "材料来自哪里，你能确认它可信吗？来源未核实前，不能只凭功能说明决定直接处理。",
+            "completeness": "你要求完整保留或覆盖吗？若有一项也不能漏，先逐项核对遗漏范围，再决定是否只用这个方案。",
+            "prerequisite": "你的使用环境满足原文列出的前提吗？条件未核实前，先保留替代方案。",
+            "precaution": "先核对下列警告是否适用于你的场景，再决定是否采用。",
+        }[note["signal"]]
+        lines += ["", f"采用 {subject} 前值得核实的事", action]
+        context = "章节标题" if note.get("context_type") == "heading" else "原文场景"
+        for key, label in (("context", context), ("qualification", "原文提醒")):
+            p = note[key]
+            lines.append(f"[{by_url[p['url']]}] {label}  字符 {p['start']}–{p['end']}  {_clean(p['visible'])}")
+    check = evidence.get("applicability")
+    if evidence.get("manuals"):
+        lines += ["", "文档站条件线索（请核对版本和适用场景）"]
+        for item in evidence["manuals"]:
+            label = _clean(item["subject"]) + " · " + item["host"]
+            if point := item.get("qualification"):
+                lines.append(f"{label}  [{by_url[point['url']]}] 字符 {point['start']}–{point['end']}  "
+                             f"{_clean(point['excerpt'])}")
+                if not point["topic_matches"]:
+                    lines.append("    仅名称重合，条件待核。")
+            else:
+                lines.append(f"{label}  未定位到条件原句。")
+    if evidence.get("options"):
+        lines += ["", "分项核对（按原文提到的名称归组，适用场景待核）"]
+        for row in evidence["options"]:
+            lines.append(_clean(row["subject"]))
+            for role, label in (("qualification", "条件线索"), ("capability", "功能线索")):
+                if part := row.get(role):
+                    hint = label if part["topic_matches"] else "仅名称重合，条件待核"
+                    lines.append(f"  [{by_url[part['url']]}] {hint}  字符 {part['start']}–{part['end']}  "
+                                 f"{_clean(part['excerpt'])}")
+            if not row.get("qualification"):
+                lines.append("  未定位到该项的限制或前提。")
+    if check and "qualification" in check:
+        lines += ["", "适用条件核对（原文线索，需核实是否同一版本和场景）"]
+        for key, label in (("capability", "能力描述"), ("qualification", "限制或前提")):
+            part = check[key]
+            lines.append(f"[{by_url[part['url']]}] {label}  字符 {part['start']}–{part['end']}  {_clean(part['excerpt'])}")
+        if check["capability"]["url"] == check["qualification"]["url"]:
+            lines.append("两段出自同一页面。")
+        if check.get("identifier_only"):
+            lines.append("只有一个名称或编号重合，请核对这条限制是否适用于所问功能。")
+    return lines
+
+
+def _leads(evidence, passages, by_url):
+    lines = []
     extra = [(by_url[p["url"]], p["additional"]) for p in passages if "additional" in p]
     if extra:
         lines += ["", "原文中还提到（同一来源，供追查）"]
@@ -436,6 +434,63 @@ def render_brief(result: dict[str, Any]) -> str:
         lines += ["", "值得追查的引用关系（两端已读，未证明相互独立）"]
         for d in evidence["discoveries"]:
             lines.append(f"[{by_url[d['from']]}] → [{by_url[d['to']]}] 字符 {d['start']}–{d['end']}  {_clean(d['excerpt'])}")
+    for lead in evidence.get("method_links", ()):
+        lines += ["", "两处原文都提到  " + " · ".join(map(_clean, lead["terms"])),
+                  "仅凭用词和动作相似，尚不能确认做法等价或来源独立。"]
+        for kind, label in (("passages", "做法线索"), ("limits", "移用前核对")):
+            for p in lead.get(kind, ()):
+                lines.append(f"{label} [{by_url[p['url']]}] 字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
+    if evidence.get("aligned_items"):
+        lines += ["", "两处原文怎样描述同一条目（仅按名称和主题词对照）"]
+        for pair in evidence["aligned_items"]:
+            lines.append(_clean(pair["label"]))
+            for p in pair["passages"]:
+                lines.append(f"  [{by_url[p['url']]}] 字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
+    if evidence.get("other_scenarios"):
+        lines += ["", "同一来源的另一种场景（是否适用仍需核对）"]
+        for row in evidence["other_scenarios"]:
+            lines.append(f"[{by_url[row['url']]}] {_clean(row['subject'])}  "
+                         f"{_clean(row['heading']['title'])} → {_clean(row['other_heading']['title'])}")
+            lines.append(f"    字符 {row['start']}–{row['end']}  {_clean(row['excerpt'])}")
+    if evidence.get("source_traces"):
+        lines += ["", "页面标注的出处（不能据此断定首发或作者）"]
+        names = {"isBasedOn": "依据材料", "dc.source": "来源", "codeRepository": "源码库",
+                 "latest-version": "页面声明的最新版", "successor-version": "后续版本",
+                 "canonical": "首选网址", "cite-as": "建议引用地址", "blockquote": "引文来源", "q": "引文来源"}
+        states = {"matched_url": "已读到该地址", "redirected": "发生跳转，原址未核",
+                  "unknown_landing": "落点未核", "unconfirmed": "未取得可核正文", "unread": "候选未读"}
+        for row in evidence["source_traces"][:8]:
+            dest = _clean(row["requested"])
+            if "to" in row:
+                dest += f"  → [{by_url[row['to']]}]"
+            lines.append(f"[{by_url[row['from']]}] {names[row['kind']]} → {dest}  "
+                         f"{states[row['state']]}  ·  {row['field']}")
+    if evidence.get("source_comparison"):
+        lines.extend(_comparison_lines(evidence["source_comparison"]))
+    if evidence.get("alternate_titles"):
+        lines += ["", "跨语言线索（同一百科的题名和语种链接，未独立核实）"]
+        for alias in evidence["alternate_titles"]:
+            subject = f"《{_clean(alias['article'])}》 → " if alias.get("article") else ""
+            lines.append(f"[{by_url[alias['from']]}] {subject}{alias['language']}  {_clean(alias['title'])}")
+        if not evidence["title_mentions"]:
+            lines.append("已读的其他页面中未定位到这个译名。")
+        for mention in evidence["title_mentions"]:
+            lines.append(f"[{by_url[mention['url']]}] 同名原文 {mention['start']}–{mention['end']}  {_clean(mention['excerpt'])}")
+        if evidence["differences"]:
+            lines += ["", "同名记录的字段差异（可能是不同对象或版本）"]
+            for diff in evidence["differences"]:
+                values = (f"[{by_url[v['url']]}] {_clean(v['value'])}" for v in diff["records"])
+                lines.append(f"{_clean(diff['title'])} · {_clean(diff['field'])}  " + "  /  ".join(values))
+    if evidence.get("identifiers"):
+        lines += ["", "原页标注的编号（需结合题名核对）"]
+        for item in evidence["identifiers"]:
+            lines.append(f"[{by_url[item['url']]}] {_clean(item['field'])}  {_clean(item['value'])}"
+                         f"  字符 {item['start']}–{item['end']}")
+    return lines
+
+
+def _references(citations, by_url):
+    lines = []
     if citations:
         lines += ["", "来源"]
         for c in citations:
@@ -454,46 +509,103 @@ def render_brief(result: dict[str, Any]) -> str:
             if h := route.get("shared_heading"):
                 lines.append(f"    [{by_url[h['from']]}] 字符 {h['start']} 的章节「{_clean(h['title'])}」"
                              "与此目录条目同题，未据此判定结论一致。")
-    gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
-            "document_identity_uncertain": "网页标题与正文主标题或版本声明存在疑点，原件尚未核实。",
-            "document_label_missing": "仅凭相关页面不能确认已找到指定文档。",
-            "document_terms_missing": "尚未在同一份文档里核到所列文字。",
-            "no_candidates": "本次未获得可读候选，不能断定原文不存在。",
-            "no_matching_passage": "已读网页未能定位匹配片段。",
-            "read_failures": "部分或全部来源读取失败，不能据此排除相关内容。",
-            "source_pool_partial": "未读完指定来源，结论只覆盖本次已读部分。",
-            "section_identity_mismatch": "章节对象或版本未能匹配，未用它代替目标。",
-            "qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
-            "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
-            "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
-            "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
-            "topic_unverified": "部分网页未核实主题，未作引用",
-            "section_unverified": "没有核实指定标准和章节，详见读取记录",
-            "pdf_passage_unverified": "摘要页不能证明指定原句在该版本 PDF 中的位置",
-            "pdf_partial": "有未读页、无文字层页或未显示的匹配，无法断定列出了全部位置",
-            "paper_title_mismatch": "官方页题名与请求不符，未读取 PDF",
-            "unverified_reference": "登记表未给出可核实的唯一原件，已保留普通检索结果",
-            "section_partial": "仅展示该节开头，后续条件和例外仍需查阅原文",
-            "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
-            "title_not_resolved": "本机没有可核的题名译法",
-            "missing_option_conditions": "比较条件不齐，不能据此认定两者可以互换。",
-            "missing_manual_conditions": "有一方尚未定位到文档站的条件原句，其他来源不能代替。",
-            "option_topic_unverified": "部分原句只匹配了名称，尚未核实与用途的关系。",
-            "insufficient_comparable_sources": "可用正文不足两处，无法跨页比较",
-            "unverified_catalogue_records": "另有同名记录缺少核对条件所需的证据",
-            "no_catalogue_record": "该目录没有同名记录",
-            "no_verified_catalogue_match": "本目录中没有核实满足全部条件的记录",
-            "catalogue_unavailable": "本机公开目录不可用",
-            "ambiguous_catalogue_records": "同一查询匹配多条馆藏，尚未确定具体对象",
-            "fts5_unavailable": "此环境缺少段落检索组件 FTS5"}
+    return lines
+
+
+def _search_limits(result, evidence, citations):
+    lines = []
+    if "no_candidates" in evidence["gaps"]:
+        reasons = {"restricted": "访问受限", "failed": "调用失败", "filtered": "候选被过滤",
+                   "invalid_response": "返回格式无法识别", "unavailable": "当前不可用",
+                   "empty": "返回空列表", "off_scope": "均在限定范围外", "timeout": "超时",
+                   "pending": "提前收束时尚未返回", "deadline": "到时尚未返回", "skipped": "本轮跳过",
+                   "usable": "有候选但未入选"}
+        for turn in result["rounds"]:
+            groups = {}
+            for name, report in turn.get("source_reports", {}).items():
+                groups.setdefault(reasons.get(report["state"], "未返回候选，原因未知"), []).append(_clean(name))
+            if groups:
+                prefix = "缓存记录" if turn.get("cached") else "检索"
+                lines.append(f"第 {turn['round']} 轮{prefix}  " +
+                             "；".join(f"{label}（{'、'.join(names)}）" for label, names in groups.items()))
+    if skipped := evidence.get("unmatched_reads"):
+        lines.append(f"另有 {len(skipped)} 次读取在抽样正文中匹配不足两个主题词，保留在 fetched 中。")
+    if coverage := evidence.get("coverage"):
+        lines += ["", "补查线索（仅匹配节选字词，可能含标记，含义待核）"]
+        refs = {c["input_url"]: c["index"] for c in citations}
+        for check in coverage["checks"]:
+            url = check["input_url"]
+            ref = f"[{refs[url]}]" if url in refs else _clean(url)
+            if check["found"]:
+                lines.append(f"{ref} 补到  " + "、".join(check["found"]))
+            if absent := [w for w in check["sought"] if w not in check["found"]]:
+                lines.append(f"{ref} 未能从节选核实  " + "、".join(absent))
+        if lead := coverage.get("next"):
+            lines.append("下一条可查  " + "、".join(lead["terms"]) + "（搜索结果提示，尚未读取）")
+            lines.append(_clean(lead["url"]))
+    for turn in result["rounds"][1:]:
+        if not turn["reused"]:
+            lines.append(f"补查词  {_clean(turn['query'])}")
+    return lines
+
+
+def _failures(evidence, failed, by_url):
+    lines = []
     if evidence["gaps"] or failed:
         lines += ["", "缺口与失败"]
         errors = evidence.get("passage_errors", [])
-        lines.extend(f"[{by_url[p['url']]}] {gaps.get(p['reason'], p['reason'])}" for p in errors)
-        lines.extend(gaps.get(g, g) for g in evidence["gaps"] if not any(e["reason"] == g for e in errors))
+        lines.extend(f"[{by_url[p['url']]}] {_GAPS.get(p['reason'], p['reason'])}" for p in errors)
+        explained = {e["reason"] for e in errors}
+        if failed:
+            explained.add("read_failures")
+        if evidence.get("halt") == "closed_pool" and evidence["unread"] and evidence.get("assessment"):
+            explained.update(("unread_candidates", "source_pool_partial"))
+        lines.extend(_GAPS.get(g, g) for g in evidence["gaps"] if g not in explained)
         for p in failed:
             reason = "未能核对作品题名" if p["error"] == "unverified_work_title" else p["error"]
+            if reason == "empty_content":
+                reason = "未取得可用正文"
             if reason == "unresolved_redirect":
                 reason = "只收到跳转提示，未读取落点"
             lines.append(f"{_clean(p['input_url'])}  {p['status']} {_clean(reason)}")
+    return lines if len(lines) > 2 else []
+
+
+def render_brief(result: dict[str, Any]) -> str:
+    """CLI and MCP share the same text and citation numbering."""
+    tracking = result.get("tracking") or {}
+    if tracking.get("recalled"):
+        return "\n".join([_clean(result["query"]), *_history_lines(tracking)])
+    if "evidence" not in result:
+        if "paper_lookup" in result:
+            return _HALTS["unresolved_title"] + " " + _clean(result["error"])
+        return _clean(result.get("error") or "需要使用研究接口 v2")
+    evidence = result["evidence"]
+    citations = result["citations"]
+    by_url = {item["url"]: item["index"] for item in citations}
+    passages = evidence["passages"]
+    failed = result["failed_fetches"]
+    lines = _outcome(result, by_url)
+    if tracking:
+        lines += ["", *_history_lines(tracking)]
+    lines += _document_lines(evidence, by_url)
+    lines += _direct_lines(evidence, citations, by_url)
+    catalogue = evidence.get("catalogue", {})
+    if catalogue.get("records"):
+        lines += ["", *catalogue_lines(catalogue)]
+        if catalogue["phrase"]:
+            lines.append(f"首轮分组检索  {_clean(catalogue['phrase'])}")
+        if evidence.get("weak_matches"):
+            lines.append(f"另有 {len(evidence['weak_matches'])} 条候选与提问重合不足两个词，保留地址，未读取。")
+    if passages:
+        lines += _passage_lines(passages, by_url)
+    elif not evidence["direct"] and not catalogue.get("records") and "paper_lookup" not in result:
+        lines.append("没有定位到与查询词匹配的原文段落。")
+    lines += _conditions(evidence, by_url)
+    lines += _leads(evidence, passages, by_url)
+    lines += _references(citations, by_url)
+    limits = _search_limits(result, evidence, citations)
+    if limits:
+        lines += ["", "检索与补查", *limits]
+    lines += _failures(evidence, failed, by_url)
     return "\n".join(lines)

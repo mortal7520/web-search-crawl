@@ -196,7 +196,15 @@ class ResearchPlan:
                     "version" if self.version else "target" if req.target else
                     "document_terms" if req.document else
                     "supplied_sources" if req.sources else "relevant_passages")
-        return {"status": status, "checks": checks, "required": required, "platform": req.platform, "target": req.target,
+        # Reference only the check that establishes this particular status.
+        # An accessible source or a matching name is not proof of the requested passage.
+        basis = {"passages": "passage", "version_located": "version", "section_located": "section",
+                 "passage_located": "pdf_passage", "address_located": "target",
+                 "document_terms_located": "literal"}.get(status)
+        support = dict.fromkeys(u for c in checks if c["kind"] == basis and c["state"] == "observed"
+                                for u in c["urls"])
+        return {"status": status, "checks": checks, "required": required, "supported_by": list(support),
+                "platform": req.platform, "target": req.target,
                 "reads": len(task.readings), "failed_reads": len(task.failures),
                 "sites": list(self.request.sites), "source_count": len(self.request.sources),
                 "version": self.version, "round_limit": self.request.rounds,
