@@ -151,8 +151,43 @@ def _comparison_lines(data: dict) -> list[str]:
     return lines
 
 
+def _history_lines(record: dict) -> list[str]:
+    if record.get("error"):
+        return ["本次追查未保存，旧记录仍可使用。"]
+    mode = "离线回看" if record.get("recalled") else "本次追查"
+    lines = [f"{mode}  {record['time']}", f"记录编号  {record['ref']}"]
+    if record.get("previous"):
+        lines.append(f"上次编号  {record['previous']}")
+    labels = {"baseline": "首次记录", "added": "新增来源", "saved": "当时的来源",
+              "same": "正文与节选相同", "selection_changed": "正文相同，选取的证据有变化",
+              "not_observed": "这次未读到，不能据此推翻旧证据",
+              "text_changed": "提取正文有变化，未发现旧节选缺失",
+              "passage_missing": "这次未找到部分原句，请复核相关判断"}
+    roles = {"qualification": "限制线索", "capability": "能力线索", "passage": "原文", "additional": "补充"}
+    for item in record["changes"]:
+        state = item["state"]
+        lines.append(f"{labels[state]}  {_clean((item['after'] or item['before'])['url'])}")
+        if state in {"baseline", "same"}:
+            continue
+        for name in item.get("new_conditions", ()):
+            lines.append(f"  上次没有定位到{_clean(name)}的限制，本次有了可复核的原句。")
+        for key, when in (("before", "上次"), ("after", "已存" if state == "saved" else "本次")):
+            for i, p in enumerate((item.get(key) or {}).get("points", [])):
+                missing = key == "before" and i in item["missing"]
+                if key == "before" and state == "passage_missing" and not missing:
+                    continue
+                label = f"{when} {_clean(p['subject'])} {roles[p['role']]}"
+                lines.append(f"  {label}  字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
+    if record.get("recalled") and record["gaps"]:
+        lines.append("当时未核项  " + "、".join(record["gaps"]))
+    return lines
+
+
 def render_brief(result: dict[str, Any]) -> str:
     """CLI and MCP share the same text and citation numbering."""
+    tracking = result.get("tracking") or {}
+    if tracking.get("recalled"):
+        return "\n".join([_clean(result["query"]), *_history_lines(tracking)])
     if "evidence" not in result:
         return _clean(result.get("error") or "需要使用研究接口 v2")
     evidence = result["evidence"]
@@ -162,6 +197,8 @@ def render_brief(result: dict[str, Any]) -> str:
     failed = result["failed_fetches"]
     lines = [_clean(result["query"]), "",
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    if tracking:
+        lines += ["", *_history_lines(tracking)]
     check = evidence.get("applicability")
     if evidence.get("options"):
         lines += ["", "分项核对（按原文提到的名称归组，适用场景待核）"]
