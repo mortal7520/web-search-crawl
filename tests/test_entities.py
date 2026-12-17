@@ -96,3 +96,11 @@ def test_search_success_without_readable_material_is_not_a_work(local, monkeypat
     result = dr.deep_research(Q)
     assert not result["ok"] and result["error"] == "no_readable_sources"
     assert not result["citations"] and len(result["failed_fetches"]) == 2
+
+
+def test_specific_failures_before_a_title_lookup_survive(local):
+    paper = dr.deep_research("2306.12345v3", max_fetch=0)
+    assert not paper["ok"] and paper["error"] == "no_fetch_budget"
+    first = dr.deep_research(Q, rounds=1)
+    assert not first["ok"] and first["error"] == "offline"
+    assert local == [Q]

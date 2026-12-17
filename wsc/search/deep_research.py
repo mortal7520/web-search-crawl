@@ -479,8 +479,8 @@ def deep_research(
                     "results": [{"url": u, "source": "supplied"} for u in sources]}
         elif version:
             # An identifier is a locator until its landing is verified.
-            locator = {"url": f"https://arxiv.org/abs/{version}", "source": "arxiv", "kind": "locator"}
-            sres = {"ok": True, "sources": ["arxiv"], "results": [locator], "stop_reason": "identifier"}
+            paper = {"url": f"https://arxiv.org/abs/{version}", "source": "arxiv", "kind": "locator"}
+            sres = {"ok": True, "sources": ["arxiv"], "results": [paper], "stop_reason": "identifier"}
         elif ridx == 2 and locator and candidate_key(locator) not in task.seen:
             # One fixed lookup inside the existing second round. No page can
             # nominate a URL, no translation is sent to a provider.
@@ -691,10 +691,12 @@ def deep_research(
         "fetched": all_pages,
         "search_hits": all_search_hits[: limit * 2],
     }
-    if (sources is not None or locator) and not citations:
+    if sources is not None and not citations:
         out_v2.update(ok=False, error="no_readable_sources")
     elif not out_v2["ok"]:
         out_v2["error"] = last_search_err or "all search rounds failed"
+    elif locator and all_pages and not citations:
+        out_v2.update(ok=False, error="no_readable_sources")
     elif target and not task.matches:
         out_v2.update(ok=False, error="target_not_found")
     return out_v2
