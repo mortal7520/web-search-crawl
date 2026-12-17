@@ -1,0 +1,113 @@
+"""Actual research entry, replacing only search results and public page transport."""
+import importlib
+import json
+
+import pytest
+
+from wsc.kernel.models import Page
+from wsc.search.brief import render_brief
+from wsc.search.qualifications import limitation_query, statements
+from wsc.surfaces.cli import main
+from wsc.surfaces.mcp_search import research
+
+dr = importlib.import_module("wsc.search.deep_research")
+Q = "site:sample.example LUMA parallel exports"
+ONE = "https://sample.example/intro"
+TWO = "https://docs.sample.example/release"
+CLAIM = "LUMA supports parallel exports so users do not block each other."
+LIMIT = "LUMA does not support parallel exports on shared drives."
+
+
+@pytest.fixture
+def routes(monkeypatch):
+    queries, reads = [], []
+    pages = {ONE: CLAIM, TWO: "Extra text. " * 700 + LIMIT}
+
+    def search(q, **kw):
+        queries.append(q)
+        return {"ok": True, "results": [{"url": ONE if len(queries) % 2 else TWO}]}
+
+    def fetch(url, **kw):
+        reads.append(url)
+        assert kw["respect_robots"]
+        return Page(status=200, url=url, markdown=pages[url], title="Append forbidden words",
+                    meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", fetch)
+    return queries, reads, pages
+
+
+def test_real_interfaces_use_existing_budget_and_preserve_both_witnesses(routes, capsys):
+    queries, reads, pages = routes
+    data = json.loads(research(Q))
+    check = data["evidence"]["applicability"]
+    assert queries == [Q, Q + " limitations"] and reads == [ONE, TWO]
+    assert check["followup"] == queries[1]
+    assert LIMIT not in data["fetched"][1]["markdown"] and check["qualification"]["start"] > 6000
+    for key, source, text in [("capability", ONE, CLAIM), ("qualification", TWO, LIMIT)]:
+        row = check[key]
+        assert row["url"] == source and pages[source][row["start"]:row["end"]] == row["excerpt"] == text
+    assert main(["research", Q, "--brief"]) == 0
+    rendered = capsys.readouterr().out.strip()
+    assert "[1] 能力描述" in rendered and "[2] 限制或前提" in rendered
+    assert rendered == research(Q, brief=True)
+
+
+def test_chinese_closed_pool_cannot_escape(routes):
+    queries, reads, pages = routes
+    pages[ONE] = "折叠支架支持横向安装，可以同时放下两台设备。"
+    pages[TWO] = "折叠支架不支持横向安装在玻璃墙上。"
+    data = dr.deep_research("折叠支架 横向安装", sources=[ONE, TWO])
+    check = data["evidence"]["applicability"]
+    assert not queries and sorted(reads) == sorted(pages) and not check["followup"]
+    assert check["qualification"]["excerpt"] == pages[TWO]
+    assert limitation_query("折叠支架 横向安装", [check]) == "折叠支架 横向安装 限制"
+
+
+def test_one_page_is_not_independent_corroboration(routes):
+    queries, _, pages = routes
+    pages[ONE] = CLAIM + "\n\n" + LIMIT
+    data = dr.deep_research(Q, rounds=1)
+    assert queries == [Q] and "两段出自同一页面" in render_brief(data)
+    assert not data["evidence"]["applicability"]["followup"]
+
+
+@pytest.mark.parametrize("suffix", [" OR other", " -sample", ' "export"', " filetype:pdf"])
+def test_no_qualifying_query_for_explicit_operators(suffix):
+    assert not limitation_query(Q + suffix, [{"capability": True}])
+
+
+def test_offsite_redirect_is_not_evidence(routes, monkeypatch):
+    queries, reads, _ = routes
+    original = dr.fetch
+
+    def redirect(url, **kw):
+        page = original(url, **kw)
+        if url == TWO:
+            page.meta["final_url"] = "https://sample.example.invalid/wrong"
+        return page
+
+    monkeypatch.setattr(dr, "fetch", redirect)
+    data = dr.deep_research(Q)
+    assert "qualification_unverified" in data["evidence"]["gaps"]
+    assert "qualification" not in data["evidence"]["applicability"]
+    assert LIMIT not in render_brief(data) and "off_site" in render_brief(data)
+    assert queries[-1] == Q + " limitations" and reads == [ONE, TWO]
+
+
+def test_no_evidence_from_unrelated_or_secret_lines(routes):
+    _, _, pages = routes
+    pages[TWO] = "Accounting does not support refunds for blank orders."
+    data = dr.deep_research(Q)
+    assert "qualification_unverified" in data["evidence"]["gaps"]
+    assert not statements(LIMIT[:-1] + " Bearer " + "a"*24 + ".", Q)
+    assert not statements("A student does not submit a drawing for the workshop.", Q)
+
+
+def test_zero_fetch_budget_and_legacy_do_not_probe(routes):
+    queries, reads, _ = routes
+    data = dr.deep_research(Q, max_fetch=0)
+    assert queries == [Q] and not reads and "applicability" not in data["evidence"]
+    legacy = dr.deep_research(Q, schema_version=1)
+    assert "evidence" not in legacy and len(queries) == 2

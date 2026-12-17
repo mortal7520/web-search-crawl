@@ -23,6 +23,7 @@ from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, arxiv_version, verify_version
 from wsc.search.provenance import declarations
+from wsc.search.qualifications import limitation_query
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
@@ -551,6 +552,11 @@ def deep_research(
                 cur_query = f'"{task.aliases[0]["title"]}"'
             elif ridx == 1 and not hits and s_ok and fetch_budget and limit > 0 and platform == "web":
                 cur_query = _document_query(q)
+            elif (ridx == 1 and platform == "web" and fetch_budget and limit > 0
+                  and (probe := limitation_query(q, task.statements))):
+                task.probe = cur_query = probe
+            elif task.probe:
+                cur_query = q
             else:
                 cur_query = _derive_followup_query(q, fetched)
 

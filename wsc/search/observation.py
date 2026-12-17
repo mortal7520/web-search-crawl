@@ -13,6 +13,7 @@ from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
+from wsc.search.qualifications import compare_statements, statements
 
 
 def arxiv_version(query: str) -> str:
@@ -55,6 +56,8 @@ class Observation:
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
         self.passage_error = ""
+        self.statements: list[dict] = []
+        self.probe = ""
         self.target = target
         self.platform = platform
         self.discovery: dict[str, dict[str, Any]] = {}
@@ -216,6 +219,9 @@ class Observation:
         for claim in declarations:
             self.origins[url, claim["key"]] = {"from": url, **claim}
         self.aliases.extend(page.get("language_titles", ()))
+        if not version and self.platform in {"web", "supplied"} and not self.target and not self.catalogue.get("records"):
+            if found := statements(page["markdown"], self.question):
+                self.statements.append({"url": url, **found})
         selected = passage(page["markdown"], self.question)
         if selected and "error" in selected:
             self.passage_error = selected["error"]
@@ -316,6 +322,11 @@ class Observation:
                                 "basis": "page_link", **proof})
         evidence["discoveries"] = discoveries
         evidence["passages"] = self.passages
+        comparison = compare_statements(self.statements, self.question)
+        if comparison or self.probe:
+            evidence["applicability"] = {"followup": self.probe, **comparison}
+            if not comparison:
+                gaps.append("qualification_unverified")
         if len(self.originals) > 1:
             terms = list(dict.fromkeys(_terms(self.question[:512])))[:32]
             evidence["source_comparison"] = compare_sources(list(self.originals.values()), terms)

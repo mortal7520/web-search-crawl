@@ -167,6 +167,14 @@ def render_brief(result: dict[str, Any]) -> str:
     failed = result["failed_fetches"]
     lines = [_clean(result["query"]), "",
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    check = evidence.get("applicability")
+    if check and "qualification" in check:
+        lines += ["", "适用条件核对（原文线索，需核实是否同一版本和场景）"]
+        for key, label in (("capability", "能力描述"), ("qualification", "限制或前提")):
+            part = check[key]
+            lines.append(f"[{by_url[part['url']]}] {label}  字符 {part['start']}–{part['end']}  {_clean(part['excerpt'])}")
+        if check["capability"]["url"] == check["qualification"]["url"]:
+            lines.append("两段出自同一页面。")
     if evidence.get("source_traces"):
         lines += ["", "页面标注的出处（不能据此断定首发或作者）"]
         names = {"isBasedOn": "依据材料", "dc.source": "来源", "codeRepository": "源码库",
@@ -251,7 +259,8 @@ def render_brief(result: dict[str, Any]) -> str:
         lines += ["", "来源"]
         for c in citations:
             lines.append(f"[{c['index']}] {_clean(c['url'])}")
-    gaps = {"identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
+    gaps = {"qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
+            "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
