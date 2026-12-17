@@ -339,11 +339,15 @@ def fetch_http(
     use_gpu_clean: bool = False,
     probe_rsc: bool = True,
     prefer_html: bool = False,
+    exact_url: bool = False,
 ) -> Page:
     t0 = time.perf_counter()
     p = Page(url=url, engine="http")
     default_accept = "text/html, application/xhtml+xml;q=0.9, */*;q=0.8" if prefer_html else "text/markdown, text/html;q=0.9, */*;q=0.8"
     base_hdrs = {"Accept": default_accept, **(headers or {})}
+    if exact_url:
+        # A cached response may already have followed a redirect.
+        use_cache = follow_alt_md = probe_rsc = False
     if prefer_html:
         follow_alt_md = False
     final_holder = [url]
@@ -378,6 +382,8 @@ def fetch_http(
                 loc = resp_hdrs.get("location")
                 if 300 <= status < 400 and loc:
                     r.close()
+                    if exact_url:
+                        raise NetGuardError("source_redirect")
                     cur = urllib.parse.urljoin(cur, loc.strip())
                     continue
                 chunks, total = [], 0
@@ -484,7 +490,7 @@ def fetch_http(
     except NetGuardError as exc:
         p.error = scrub_credentials(f"{exc.state}: {exc.reason}")
     except Exception as exc:
-        if not proxy:
+        if not proxy and not exact_url:
             fb = fetch_wreq(url, timeout=timeout, headers=base_hdrs, private=private)
             if fb.ok():
                 return fb

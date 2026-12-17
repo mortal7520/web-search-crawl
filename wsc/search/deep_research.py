@@ -15,6 +15,7 @@ from typing import Any
 
 from wsc.fetch.router import fetch
 from wsc.kernel.cache import get_search_cache, set_search_cache
+from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
 from wsc.search.aliases import language_titles
 from wsc.search.bandit import BanditRouter
@@ -290,6 +291,10 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
     raw = None
     if version:
         page = _read_version(version, timeout)
+    elif platform == "supplied":
+        page = fetch(url, engine="http", exact_url=True, timeout=timeout, respect_robots=True).to_dict()
+        if _usable(page) and (page["url"] != url or page["meta"].get("final_url") != url):
+            page["error"] = "unverified_final_url"
     else:
         raw = fetch(url, engine="http" if platform == "github" else "auto",
                     timeout=timeout, respect_robots=True)
@@ -314,12 +319,13 @@ def deep_research(
     query: str,
     *,
     limit: int = 6,
-    max_fetch: int = 4,
+    max_fetch: int | None = None,
     rounds: int = 2,
     schema_version: int = 2,
     timeout: float = 20.0,
     target: str = "",
     platform: str = "web",
+    sources: list[str] | None = None,
 ) -> dict[str, Any]:
     """Multi-round iterative deep_loop research (`schema_version=1|2`): search -> concurrent fetch -> follow-up round -> cited dossier."""
     q = (query or "").strip()
@@ -327,7 +333,7 @@ def deep_research(
         return {"ok": False, "error": "empty query", "schema_version": schema_version}
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
-    fetch_budget = max(0, int(max_fetch))
+    fetch_budget = max(0, int(max_fetch)) if max_fetch is not None else 4
     target = target.strip()
     if platform not in {"web", "github"} or (int(schema_version) <= 1 and (target or platform != "web")):
         return {"ok": False, "error": "unsupported_research_scope", "schema_version": schema_version}
@@ -353,6 +359,23 @@ def deep_research(
             return {"ok": False, "error": "conflicting_site", "schema_version": schema_version}
         sites = sites or ("github.com",)
 
+    if sources is not None:
+        # Explicit sources form a closed pool. Empty, invalid or conflicting
+        # requests must never fall through to an online search.
+        if (int(schema_version) != 2 or platform != "web" or target or arxiv_version(q)
+                or not is_module_enabled("search_oss") or not isinstance(sources, list)
+                or not 1 <= len(sources) <= 8):
+            return {"ok": False, "error": "invalid_source_scope", "schema_version": schema_version}
+        for index, url in enumerate(sources, 1):
+            try:
+                if (not isinstance(url, str) or len(url) > 4096 or scrub_credentials(url) != url
+                        or validate_public_url(url, resolve_dns=False)[0] != url or not _in_scope(url, sites)):
+                    raise ValueError
+            except ValueError:
+                return {"ok": False, "error": "invalid_source", "index": index, "schema_version": schema_version}
+        platform, n_rounds, title_query = "supplied", 1, ""
+        fetch_budget = min(len(sources) if max_fetch is None else fetch_budget, max(0, limit))
+
     catalogue = {}
     if (fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
             and not target and not sites and not version and (title_query or "《" in q)
@@ -368,7 +391,10 @@ def deep_research(
 
     for ridx in range(1, n_rounds + 1):
         reuse = any(r["query"] == cur_query for r in round_logs)
-        if version:
+        if sources is not None:
+            sres = {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
+                    "results": [{"url": u, "source": "supplied"} for u in sources]}
+        elif version:
             # An identifier is a locator until its landing is verified.
             locator = {"url": f"https://arxiv.org/abs/{version}", "source": "arxiv", "kind": "locator"}
             sres = {"ok": True, "sources": ["arxiv"], "results": [locator], "stop_reason": "identifier"}
@@ -410,7 +436,10 @@ def deep_research(
         if reuse and (not cap or not hit_count):
             break
         fetched: list[dict[str, Any]] = []
-        batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
+        if sources is not None:
+            batches = [task.plan(fresh, cap)]
+        else:
+            batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
         deadline = time.monotonic() + timeout
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             for to_fetch in batches:
@@ -466,6 +495,8 @@ def deep_research(
 
     any_round_ok = any(r["ok"] for r in round_logs)
     evidence = task.summary(version, fetch_budget, round_logs) if int(schema_version) > 1 else {}
+    if sources is not None and len(sources) > 1 and len(task.originals) < 2:
+        evidence["gaps"].append("insufficient_comparable_sources")
     if catalogue:
         evidence["catalogue"] = catalogue
         if catalogue.get("error"):
@@ -528,7 +559,9 @@ def deep_research(
         "fetched": all_pages,
         "search_hits": all_search_hits[: limit * 2],
     }
-    if not out_v2["ok"]:
+    if sources is not None and not citations:
+        out_v2.update(ok=False, error="no_readable_sources")
+    elif not out_v2["ok"]:
         out_v2["error"] = last_search_err or "all search rounds failed"
     elif target and not task.matches:
         out_v2.update(ok=False, error="target_not_found")

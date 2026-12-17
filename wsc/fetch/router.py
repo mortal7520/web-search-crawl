@@ -111,8 +111,11 @@ def fetch(
     use_gpu_clean: bool = False,
     use_shadow_api: bool = False,
     prefer_html: bool = False,
+    exact_url: bool = False,
 ) -> Page:
     """Unified SSRF-safe entry point with RFC 9111 cache, RFC 9309 robots.txt, domain affinity, explicit proxy/header enforcement, and WAF challenge escalation."""
+    if exact_url and (engine != "http" or private or not respect_robots):
+        return Page(url=scrub_credentials(url), engine=engine, error="exact_url_requires_public_http_with_robots")
     try:
         clean_url, _ = validate_public_url(url, allow_private=private)
     except NetGuardError as exc:
@@ -141,6 +144,7 @@ def fetch(
                 record_warc=record_warc,
                 use_gpu_clean=use_gpu_clean,
                 prefer_html=prefer_html,
+                exact_url=exact_url,
             ),
             archive=archive,
         )
