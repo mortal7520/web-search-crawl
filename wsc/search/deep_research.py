@@ -272,9 +272,9 @@ def _usable(page: dict[str, Any]) -> bool:
             and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
 
 
-def _read_version(version: str, timeout: float) -> dict[str, Any]:
+def _read_version(version: str, timeout: float, *, fresh: bool = False) -> dict[str, Any]:
     url = f"https://arxiv.org/abs/{version}"
-    page = fetch(url, engine="http", respect_robots=True, timeout=timeout).to_dict()
+    page = fetch(url, engine="http", respect_robots=True, timeout=timeout, use_cache=not fresh).to_dict()
     if not _usable(page):
         page["error"] = page.get("error") or "unreadable_version"
     elif not verify_version(page, version, url):
@@ -326,13 +326,15 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
 
 
 def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str,
-                    question: str = "", *, provenance: bool = False, work: str = "") -> dict[str, Any]:
+                    question: str = "", *, provenance: bool = False, work: str = "",
+                    fresh: bool = False) -> dict[str, Any]:
     """Perform one bounded read. A link, failed redirect or partial body cannot be evidence."""
     raw = None
     if version:
-        page = _read_version(version, timeout)
+        page = _read_version(version, timeout, fresh=fresh)
     elif work:
-        raw = fetch(url, engine="http", exact_url=True, prefer_html=True, timeout=timeout, respect_robots=True)
+        raw = fetch(url, engine="http", exact_url=True, prefer_html=True, timeout=timeout,
+                    respect_robots=True, use_cache=not fresh)
         page = raw.to_dict()
         if _usable(page):
             if page["url"] != url or (page.get("meta") or {}).get("final_url") != url:
@@ -342,13 +344,13 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
             else:
                 page["error"] = "unverified_work_title"
     elif platform == "supplied":
-        raw = fetch(url, engine="http", exact_url=True, timeout=timeout, respect_robots=True)
+        raw = fetch(url, engine="http", exact_url=True, timeout=timeout, respect_robots=True, use_cache=not fresh)
         page = raw.to_dict()
         if _usable(page) and (page["url"] != url or page["meta"].get("final_url") != url):
             page["error"] = "unverified_final_url"
     else:
         raw = fetch(url, engine="http" if platform == "github" else "auto",
-                    timeout=timeout, respect_robots=True)
+                    timeout=timeout, respect_robots=True, use_cache=not fresh)
         page = raw.to_dict()
     if not page.get("error") and 300 <= int(page.get("status") or 0) < 400:
         page["error"] = "unresolved_redirect"
@@ -409,6 +411,8 @@ def deep_research(
     target: str = "",
     platform: str = "web",
     sources: list[str] | None = None,
+    track: str | None = None,
+    recall: str | None = None,
 ) -> dict[str, Any]:
     """Multi-round iterative deep_loop research (`schema_version=1|2`): search -> concurrent fetch -> follow-up round -> cited dossier."""
     q = (query or "").strip()
@@ -459,6 +463,20 @@ def deep_research(
         platform, n_rounds, title_query = "supplied", 1, ""
         fetch_budget = min(len(sources) if max_fetch is None else fetch_budget, max(0, limit))
 
+    if track is not None or recall is not None:
+        from wsc.search import history
+
+        if int(schema_version) != 2:
+            return {"ok": False, "error": "tracking_requires_v2"}
+        if track == "" or recall == "":
+            return {"ok": False, "error": "invalid_receipt"}
+        try:
+            binding, previous = history.prepare(q, platform, target, sources, track, recall)
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc) if type(exc) is ValueError else "unavailable_receipt"}
+        if recall:
+            return {"ok": True, "query": q, "schema_version": 2, "tracking": history.recalled(recall, previous)}
+
     catalogue = {}
     work = locator = ""
     if (fetch_budget and limit > 0 and int(schema_version) > 1 and platform == "web"
@@ -501,6 +519,8 @@ def deep_research(
             # One fixed index at most. A follow-up derived from page text
             # cannot initiate another publisher lookup.
             opts = {}
+            if track:
+                opts["cache_ttl"] = 0
             if ridx > 1 or not fetch_budget or target or int(schema_version) <= 1 or cur_query != q:
                 opts["engines"] = _BASE_ENGINES
             sres = federated_search(cur_query, platform=platform, limit=limit, **opts)
@@ -550,7 +570,8 @@ def deep_research(
                 allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
                 pages = ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform, title_query,
                                                            provenance=int(schema_version) > 1,
-                                                           work=work if url == locator else ""), to_fetch)
+                                                           work=work if url == locator else "",
+                                                           fresh=bool(track)), to_fetch)
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested
@@ -652,6 +673,12 @@ def deep_research(
                 evidence["gaps"].append("unverified_catalogue_records")
         elif catalogue.get("more") or len(catalogue["records"]) > 1:
             evidence["gaps"].append("ambiguous_catalogue_records")
+    tracking = {}
+    if track:
+        try:
+            tracking = history.record(binding, previous, task.originals, evidence)
+        except (ValueError, OSError):
+            tracking = {"error": "receipt_write_failed"}
     for page in all_pages:
         body = page.get("markdown") or ""
         page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
@@ -707,4 +734,9 @@ def deep_research(
         out_v2.update(ok=False, error="no_readable_sources")
     elif target and not task.matches:
         out_v2.update(ok=False, error="target_not_found")
+    if track:
+        out_v2["tracking"] = tracking
+        if tracking.get("error"):
+            out_v2["ok"] = False
+            out_v2.setdefault("error", tracking["error"])
     return out_v2

@@ -1,0 +1,122 @@
+"""An explicit receipt records what was actually observed, with no implicit network replay."""
+import importlib
+import json
+
+import pytest
+
+from wsc.kernel.models import Page
+from wsc.search import history
+from wsc.search.brief import render_brief
+from wsc.surfaces.cli import main
+from wsc.surfaces.mcp_search import research
+
+dr = importlib.import_module("wsc.search.deep_research")
+ONE, TWO = "https://one.example/a", "https://two.example/b"
+QUERY = "LUMA vs VELA parallel imports"
+LIMIT = "LUMA requires a license for parallel imports."
+OTHER = "VELA can only run parallel imports on Linux."
+
+
+@pytest.fixture
+def pool(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "_ROOT", tmp_path / "receipts")
+    pages = {ONE: LIMIT, TWO: OTHER}
+    calls = []
+
+    def read(url, **opts):
+        assert opts["respect_robots"] and opts["exact_url"]
+        calls.append((url, opts["use_cache"]))
+        if url not in pages:
+            return Page(url=url, status=451, error="disallowed_by_robots_txt")
+        return Page(url=url, status=200, markdown=pages[url], meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: pytest.fail("closed pool"))
+    monkeypatch.setattr(dr, "fetch", read)
+    return pages, calls
+
+
+def run(ref="new", urls=(ONE,)):
+    return dr.deep_research(QUERY, sources=list(urls), track=ref)
+
+
+def test_explicit_cli_mcp_round_trip_and_immutable_previous(pool, capsys):
+    _, calls = pool
+    assert main(["research", QUERY, "--source", ONE]) == 0
+    assert "tracking" not in json.loads(capsys.readouterr().out) and not history._ROOT.exists()
+    assert main(["research", QUERY, "--source", ONE, "--track", "new"]) == 0
+    base = json.loads(capsys.readouterr().out)["tracking"]
+    result = json.loads(research(QUERY, sources=[TWO, ONE], track=base["ref"]))
+    data = result["tracking"]
+    assert data["previous"] == base["ref"] != data["ref"]
+    assert [x["state"] for x in data["changes"]] == ["added", "same"]
+    assert data["changes"][0]["new_conditions"] == ["VELA"]
+    assert "上次没有定位到VELA" in render_brief(result)
+    assert "missing_option_conditions" in data["previous_gaps"] and not data["gaps"]
+    saved = research(QUERY, sources=[ONE], brief=True, recall=base["ref"])
+    assert LIMIT in saved and OTHER not in saved and "离线回看" in saved
+    assert main(["research", QUERY, "--source", ONE, "--source", TWO, "--recall", data["ref"]]) == 0
+    assert json.loads(capsys.readouterr().out)["tracking"]["previous"] == base["ref"]
+    assert len(calls) == 4 and calls[0][1] and not any(cached for _, cached in calls[1:])
+
+
+def test_late_quote_change_and_unrelated_revision(pool):
+    pages, _ = pool
+    pages[ONE] = "Miscellaneous. " * 540 + "\n\n" + LIMIT
+    before = run()["tracking"]
+    page = before["changes"][0]["after"]
+    assert page["points"][0]["start"] > 6000
+    pages[ONE] = "New title.\n\n" + pages[ONE]
+    moved = run(before["ref"])["tracking"]["changes"][0]
+    assert moved["state"] == "text_changed" and not moved["missing"]
+    pages[ONE] = pages[ONE].replace("a license", "two workers")
+    result = run(before["ref"])
+    diff = result["tracking"]["changes"][0]
+    assert diff["state"] == "passage_missing" and 0 in diff["missing"]
+    brief = render_brief(result)
+    assert LIMIT in brief and "two workers" in brief
+
+
+def test_refusal_is_not_retraction(pool):
+    pages, _ = pool
+    first = run()["tracking"]
+    del pages[ONE]
+    result = run(first["ref"])
+    assert not result["ok"] and not result["citations"]
+    assert result["tracking"]["changes"][0]["state"] == "not_observed"
+    assert "不能据此推翻" in render_brief(result)
+
+
+def test_wrong_scope_or_corrupt_receipt_never_fetches(pool):
+    _, calls = pool
+    base = run(urls=[ONE, TWO])["tracking"]["ref"]
+    for q, urls in [("Other", [ONE, TWO]), (QUERY, [ONE]), (QUERY, None)]:
+        res = dr.deep_research(q, sources=urls, track=base)
+        assert res["error"] == "different_research_scope"
+    for bad in ["", "../test", "0"*64, base[:16], base.upper()]:
+        assert not dr.deep_research(QUERY, sources=[ONE], recall=bad)["ok"]
+    assert not dr.deep_research(QUERY, sources=[ONE], track="new", recall=base)["ok"]
+    file, = history._ROOT.rglob("*.md")
+    file.write_text("{}", encoding="utf8")
+    assert run(base, [ONE, TWO])["error"] == "unavailable_receipt"
+    assert len(calls) == 2
+
+
+def test_module_switch_and_write_failure(pool, monkeypatch):
+    _, calls = pool
+    with monkeypatch.context() as m:
+        m.setattr(history, "is_module_enabled", lambda name: name != "warc_io")
+        assert run()["error"] == "tracking_disabled" and not calls
+    monkeypatch.setattr(history, "store_markdown_blob", lambda *a, **kw: "")
+    result = run()
+    assert not result["ok"] and result["error"] == "receipt_write_failed"
+    assert result["citations"] and "未保存" in render_brief(result)
+
+
+def test_untracked_query_and_credential_are_not_copied_to_receipt(pool):
+    pages, _ = pool
+    pages[ONE] = "Exports data is at https://one.example/file?token=FAKE_EXAMPLE and more."
+    result = dr.deep_research("Exports data", track="new", sources=[ONE])
+    assert result["ok"]
+    file, = history._ROOT.rglob("*.md")
+    assert "FAKE_EXAMPLE" not in file.read_text(encoding="utf8")
+    assert '"query"' not in file.read_text(encoding="utf8")
