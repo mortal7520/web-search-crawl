@@ -16,6 +16,7 @@ class LeadFrontier:
     attempted: set[str] = field(default_factory=set)
     suggestions: dict[str, str] = field(default_factory=dict)
     exploring: bool = False
+    conditions: tuple[str, ...] = ()
 
     def new_host(self, pending):
         tried = {urlsplit(u).hostname for u in self.discovery if candidate_key(u) in self.seen}

@@ -119,6 +119,7 @@ class EvidenceGraph:
         self.excerpts: dict[str, set[str]] = {}
         self.probes: dict[str, list[str]] = {}
         self.context: dict[tuple[str, str], dict[str, Any]] = {}
+        self.conditions: dict[str, list[dict]] = {}
 
     def progress(self) -> str:
         """Conservative evidence state shared by the next decision and delivery."""
@@ -202,6 +203,9 @@ class EvidenceGraph:
         sources = hit.get("sources") or ([hit["source"]] if hit.get("source") else [])
         eligible = url in self.discovery and url not in self.deferred
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
+        if self.conditions:
+            preview = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"[:2048]
+            self.discovery[url]["need_hints"] = [n for n in self.conditions if n in preview]
         if len(self.topic) > 1:
             sample = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"
             self.hints[url] = self.topic.intersection(_terms(sample[:2048]))
@@ -476,6 +480,17 @@ class EvidenceGraph:
             record = next((u for u in pending if u in self.records), None)
             if record:
                 take(record, "numbered_record_candidate")
+        if self.frontier.conditions and reserved and not chosen and self.originals:
+            # Only an exact, still unlocated phrase is eligible for this
+            # reserved slot. A search snippet is never the witness.
+            gaps = {n for n in self.frontier.conditions if not self.conditions.get(n)}
+            if gaps:
+                for url in pending:
+                    sought = [n for n in self.discovery[url].get("need_hints", ()) if n in gaps]
+                    if sought and candidate_key(url) not in self.seen:
+                        take(url, "pending_criterion")
+                        self.discovery[url]["sought"] = sought
+                        break
         # A soft nomination must not displace the first ranked lookup on a
         # precision task. An exploration task may spend its first slot on it.
         if (len(chosen) < cap and (chosen or self.readings or self.frontier.exploring)
@@ -540,6 +555,10 @@ class EvidenceGraph:
         requested = page.get("input_url") or url
         if not self.register_landing(page):
             return
+        for term, points in self.conditions.items():
+            match = locate_title(page["markdown"], term, exact=True)
+            if match and page["markdown"][match["start"]:match["end"]] == match["excerpt"]:
+                points.append({"url": url, **match})
         if section:
             self.passages.append({"url": url, **section})
             return

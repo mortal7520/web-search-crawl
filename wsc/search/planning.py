@@ -62,6 +62,7 @@ class TaskSpec:
     manual: ManualEntry | None = None
     purpose: str = "locate"
     needs: tuple[str, ...] = ()
+    user_needs: tuple[str, ...] = ()
     pdf_page: int | None = None
 
     @property
@@ -134,7 +135,9 @@ class ResearchPlan:
         """Select reads under one decision. Never reorder or shorten an explicit source list."""
         req, task = self.request, self.task
         # Reads for a hard constraint or a known object take precedence.
-        task.frontier.exploring = req.purpose != "locate" and self.allows_suggestions(step)
+        free = self.allows_suggestions(step)
+        task.frontier.exploring = req.purpose != "locate" and free
+        task.frontier.conditions = (req.needs if task.frontier.exploring else req.user_needs if free else ())
         if req.legacy:
             yield list(dict.fromkeys(fresh))[:cap]
         elif step.action in {"supplied", "paired_indexes"}:

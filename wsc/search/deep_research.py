@@ -21,7 +21,7 @@ from wsc.search.aliases import language_titles, work_locator
 from wsc.search.criteria import request_limits
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
-from wsc.search.cognition import Cognition, PURPOSES
+from wsc.search.cognition import Cognition, PURPOSES, text as valid_text
 from wsc.search.evidence import task_view
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, keep_identity, preserve_title, rerank
 from wsc.search.observation import Observation, _usable, arxiv_version, verify_version
@@ -510,6 +510,7 @@ def deep_research(
     paper_reader: Callable | None = None,
     max_reads: int | None = None,
     purpose: str | None = None,
+    needs: list[str] | None = None,
     cognition: Cognition | None = None,
 ):
     """Return a result or an immediate validation error. Only valid hosted tasks yield steps."""
@@ -520,7 +521,11 @@ def deep_research(
         return {"ok": False, "error": "invalid_read_limit", "schema_version": schema_version}
     if purpose is not None and purpose not in PURPOSES:
         return {"ok": False, "error": "invalid_purpose", "schema_version": schema_version}
-    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or cognition and cognition.hosted):
+    if needs is not None and (not isinstance(needs, list) or len(needs) > 8 or not all(
+            valid_text(n, 160) and n.isprintable() for n in needs)):
+        return {"ok": False, "error": "invalid_criteria", "schema_version": schema_version}
+    requested = tuple(dict.fromkeys(n.strip() for n in needs or ()))
+    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or requested or cognition and cognition.hosted):
         return {"ok": False, "error": "research_controls_require_v2", "schema_version": schema_version}
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
@@ -628,7 +633,7 @@ def deep_research(
                           track=track, recall=recall, find=find, column=column, paper_title=title, pdf_page=pdf_page,
                           title_query=title_query, document=document, terms=terms,
                           search_query=search_query, read_ceiling=ceiling, strict_host=bool(host),
-                          required_text=required_text, symbol=symbol,
+                          required_text=required_text, symbol=symbol, needs=requested, user_needs=requested,
                           manual=ManualEntry.parse(subject) if (int(schema_version) > 1 and not terms and not target
                                   and platform in {"web", "supplied"} and not find and not version) else None)
     return _execute(req, paper_reader, cognition or Cognition(), purpose)
@@ -646,7 +651,8 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None, cognition: Cog
             return {"ok": False, "error": "invalid_receipt"}
         try:
             sources = list(req.sources) if req.sources else None
-            binding, previous = history.prepare(req.question, req.platform, req.target, sources, track, recall)
+            binding, previous = history.prepare(req.question, req.platform, req.target, sources, track, recall,
+                                                needs=req.user_needs)
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc) if type(exc) is ValueError else "unavailable_receipt"}
         if recall:
@@ -660,7 +666,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None, cognition: Cog
             context["requested_purpose"] = purpose
             draft = yield from cognition.ask("compile_intent", raw_query=question, context=context)
             scoped = replace(req, purpose=purpose or (draft or {}).get("purpose", req.purpose),
-                             needs=tuple((draft or {}).get("needs", ())))
+                             needs=tuple(dict.fromkeys((*req.user_needs, *(draft or {}).get("needs", ()))))[:8])
         # Even identifier/directory lookups start after the first host step.
         run = _prepare(scoped)
         run.cognition = cognition
@@ -707,6 +713,8 @@ def _prepare(req: ResearchRequest) -> ResearchRun:
             work = work_request(q).get("title", "")
             locator = work_locator(work)
     task = Observation(q, target=target, platform=platform, catalogue=catalogue)
+    if not (req.manual or req.terms or req.target or req.find or standard or topic):
+        task.conditions = {term: [] for term in req.needs}
     plan = ResearchPlan(req, task, version=version, origin_topic=topic,
                         standard_url=standard.url if standard else "",
                         locator=locator, work=work, registry=bool(registry),

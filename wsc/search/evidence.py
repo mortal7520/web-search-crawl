@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.aliases import locate_title
 from wsc.search.brief import passage
 from wsc.search.cognition import Cognition, ProposedClaim, UNVERIFIED
 from wsc.search.criteria import literal_spans
@@ -99,6 +100,7 @@ class ResearchResult:
     evidence: dict
     cognition: Cognition
     findings: list[dict] = field(default_factory=list)
+    criteria: list[dict] = field(default_factory=list)
     rejected: int = 0
 
     def _locate(self):
@@ -110,26 +112,45 @@ class ResearchResult:
             for point in check.get("points", ()):
                 if "url" in point and "excerpt" in point:
                     points.append((point["url"], check["kind"], "", point))
-        if (self.spec.needs and not (self.spec.manual or self.spec.terms or self.spec.find
-                                     or any(d["basis"] == "rfc_section" for d in self.evidence["direct"]))):
-            for url, (_, page) in pages.items():
-                for criterion in dict.fromkeys(self.spec.needs):
-                    point = passage(page["markdown"], criterion)
+        for term, matches in self.graph.conditions.items():
+            if matches:
+                points.extend((p["url"], "criterion", term, p) for p in matches)
+            else:
+                for url, (_, page) in pages.items():
+                    point = passage(page["markdown"], term)
                     if point and "error" not in point:
-                        points.append((url, "proposed_criterion", criterion, point))
-        seen = set()
-        for url, role, _, point in points:
+                        points.append((url, "related", term, point))
+        positions, mentions, related = {}, {}, {}
+        for url, role, subject, point in points:
             if url not in pages:
                 continue
             i, page = pages[url]
             item = _anchor(page, point, i, role)
-            if not item or (i, item["start"], item["end"]) in seen:
+            if not item:
                 continue
-            if "locator" in point:
-                item["locator"] = point["locator"]
-            seen.add((i, item["start"], item["end"]))
-            key = f"A{len(self.graph.anchors) + 1}"
-            self.graph.anchors[key] = dict(anchor_id=key, **item)
+            pos = (i, item["start"], item["end"])
+            if pos not in positions:
+                if "locator" in point:
+                    item["locator"] = point["locator"]
+                key = positions[pos] = f"A{len(self.graph.anchors) + 1}"
+                self.graph.anchors[key] = dict(anchor_id=key, **item)
+            if role in ("related", "criterion"):
+                refs = related if role == "related" else mentions
+                refs.setdefault(subject, []).append(positions[pos])
+        allowed = {i for url, (i, _) in pages.items()
+                   if url in self.evidence["assessment"].get("supported_by", ())}
+        for term in self.spec.needs:
+            # With a hard target, check only already-scoped passages, never
+            # a string from a different edition or from a search result.
+            exact = mentions.get(term, [])
+            if term not in self.graph.conditions:
+                exact = [k for k, a in self.graph.anchors.items()
+                         if a["citation"] in allowed and locate_title(a["excerpt"], term, exact=True)]
+            refs = exact or related.get(term, [])
+            self.criteria.append(dict(term=term, origin="user" if term in self.spec.user_needs else "proposal",
+                                      state="located" if exact else "related" if refs else "missing",
+                                      scope="read_text" if term in self.graph.conditions else "selected_passages",
+                                      anchors=refs, entailment=UNVERIFIED))
         groups = self.evidence.get("source_comparison", {}).get("groups", ())
         digests = {i: g["sha256"] for g in groups for i in g["citations"]}
         for url, (i, page) in pages.items():
@@ -268,7 +289,7 @@ class ResearchResult:
         if self.graph.claims:
             draft = yield from self.cognition.ask("synthesize_delta", spec=spec, verified_graph={
                 "artifacts": list(self.graph.artifacts.values()), "proposals": list(self.graph.claims.values()),
-                "gaps": self.evidence["gaps"], "basis": "anchors_only"})
+                "gaps": self.evidence["gaps"], "criteria": self.criteria, "basis": "anchors_only"})
             if draft:
                 self._review(draft)
 
@@ -281,7 +302,7 @@ class ResearchResult:
                  "observed_secondary" if any(c["state"] == "observed_secondary" for c in claims) else
                  "candidate" if graph.anchors or graph.artifacts else "missing")
         return dict(task=task_view(self.spec), frontier=graph.frontier.snapshot(),
-                    reads=graph.read_ledger(self.spec),
+                    reads=graph.read_ledger(self.spec), criteria=self.criteria,
                     cognition=self.cognition.report(), state=state,
                     entailment="per_claim" if assessed else UNVERIFIED,
                     artifacts=list(graph.artifacts.values()), anchors=list(graph.anchors.values()),

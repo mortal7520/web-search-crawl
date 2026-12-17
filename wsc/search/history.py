@@ -28,13 +28,14 @@ def _read(ref: str) -> dict:
     return json.loads(raw)
 
 
-def prepare(query, platform, target, sources, track, recall):
+def prepare(query, platform, target, sources, track, recall, *, needs=()):
     """Bind receipts before any network activity. A closed pool may grow, never shrink."""
     if not is_module_enabled("warc_io") or not is_module_enabled("search_oss"):
         raise ValueError("tracking_disabled")
     if track and recall:
         raise ValueError("conflicting_history_actions")
-    scope = _digest(json.dumps([query, platform, target]))
+    # Keep old receipt identities byte-for-byte for requests without a checklist.
+    scope = _digest(json.dumps([query, platform, target, *needs]))
     pool = sorted({_digest(url) for url in sources or ()})
     ref = recall or ("" if track == "new" else track)
     previous = _read(ref) if ref else {}
