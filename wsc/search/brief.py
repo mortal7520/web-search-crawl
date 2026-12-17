@@ -7,20 +7,9 @@ from contextlib import closing
 from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.sections import locate, terms as _terms
 
-_WORD = re.compile(r"[\u3400-\u9fff]+|[^\W_\u3400-\u9fff]+")
-_LINK = re.compile(r"https?://\S+")
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
-
-
-def _terms(text: str) -> list[str]:
-    tokens = []
-    for word in _WORD.findall(_LINK.sub(" ", text.casefold())):
-        if "\u3400" <= word[0] <= "\u9fff":
-            tokens.extend(word[i:i+2] for i in range(len(word) - 1))
-        elif 2 <= len(word) <= 64:
-            tokens.append(word)
-    return tokens
 
 
 def passage(text: str, query: str) -> dict[str, Any] | None:
@@ -29,6 +18,12 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
     words = list(dict.fromkeys(_terms(question)))[:32]
     if not words:
         return None
+    try:
+        if scoped := locate(text, question, words):
+            return scoped
+    except sqlite3.OperationalError:
+        # Keep the original exact-term path when Porter is unavailable.
+        pass
     spans = []
     # Keep sentence boundaries in ordinary prose. Bound long unbroken lines.
     for line in re.finditer(r"[^\n]+", text):
@@ -241,11 +236,16 @@ def render_brief(result: dict[str, Any]) -> str:
     for item in passages:
         index = by_url[item["url"]]
         excerpt = _clean(item["excerpt"])
-        if excerpt in seen:
+        if path := item.get("section"):
+            names = " › ".join(_clean(h["title"]) for h in path)
+            lines.append(f"[{index}] {names}  章节起点 {path[-1]['start']}")
+        if excerpt in seen and not path:
             lines.append(f"[{index}] 节选与 [{seen[excerpt]}] 相同。")
             continue
         seen[excerpt] = index
         lines.append(f"[{index}] 字符 {item['start']}–{item['end']}  {excerpt}")
+        if item.get("unmatched_terms"):
+            lines.append("    本节选文和标题未匹配  " + "、".join(item["unmatched_terms"]))
     if not passages:
         lines.append("没有定位到与查询词匹配的原文段落。")
     extra = [(by_url[p["url"]], p["additional"]) for p in passages if "additional" in p]
@@ -264,7 +264,8 @@ def render_brief(result: dict[str, Any]) -> str:
             route = c.get("discovery") or {}
             if route.get("directory"):
                 lines.append(f"    官方目录「{_clean(route['entry'])}」  {_clean(route['directory'])}")
-    gaps = {"qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
+    gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
+            "qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
             "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",

@@ -1,0 +1,73 @@
+"""Check section identity and raw coordinates through the user-facing research paths."""
+import importlib
+import json
+
+import pytest
+
+from wsc.kernel.models import Page
+from wsc.search.brief import passage, render_brief
+from wsc.surfaces.cli import main
+from wsc.surfaces.mcp_search import research
+
+dr = importlib.import_module("wsc.search.deep_research")
+URL = "https://field.example/reference"
+
+
+def test_ordinary_question_matches_heading_and_inflected_prose(monkeypatch, capsys):
+    q = "Caldera storage interruption"
+    answer = "Interruptions may occur when the drain\r\nis obstructed."
+    text = ("# Storage\r\n\r\n" + ("Background information.\r\n" * 400)
+            + "\r\n## [Caldera](#caldera)\r\n\r\n" + answer
+            + "\r\n\r\n## Meridian\r\n\r\nA storage interruption can be prevented.\r\n")
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: {"ok": True, "results": [{"url": URL}]})
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=text))
+    result = json.loads(research(q))
+    hit, = result["evidence"]["passages"]
+    assert hit["start"] > 6000 and text[hit["start"]:hit["end"]] == hit["excerpt"] == answer
+    parent, chapter = hit["section"]
+    assert chapter["start"] == text.index("## [Caldera]") and chapter["end"] == text.index("## Meridian")
+    assert parent["title"] == "Storage" and parent["end"] == len(text)
+    assert "unmatched_terms" not in hit and "additional" not in hit
+    assert main(["research", q, "--brief"]) == 0
+    brief = capsys.readouterr().out.strip()
+    assert brief == render_brief(result) == research(q, brief=True)
+    assert "Storage › Caldera" in brief and "drain is obstructed" in brief
+
+
+@pytest.mark.parametrize("body", ["[Menu](#cutoff)", "```python\n# Thermal cutoff\n```",
+                                  "<script>Thermal cutoff</script>", ""])
+def test_empty_section_does_not_borrow_a_neighbours_condition(body):
+    text = f"## Tira-X\n\n{body}\n\n## Tira-Y\n\nThermal cutoff is not supported."
+    assert passage(text, "Tira-X thermal cutoff") == {"error": "section_without_prose"}
+
+
+def test_sibling_gaps_and_reference_destinations():
+    text = ("Atlas\n=====\n\nSupports [three modes](#thermal-cutoff).\n\n"
+            "Boreal\n======\n\nThermal cutoff is not supported.")
+    p = passage(text, "Atlas thermal cutoff")
+    assert p["unmatched_terms"] == ["cutoff", "thermal"]
+    assert p["section"][-1]["title"] == "Atlas" and not p["matched"]
+
+
+def test_comparison_and_extra_stay_inside_requested_section(monkeypatch):
+    q = "Atlas parallel export"
+    claim = "Atlas supports parallel export in all modes."
+    limit = "Atlas parallel export requires a separate disk."
+    wrong = "Boreal does not support parallel export."
+    text = "## Atlas\n\n" + claim + "\n\n" + limit + "\n\n## Boreal\n\n" + wrong
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=text, meta={"final_url": u}))
+    r = dr.deep_research(q, sources=[URL])
+    for role, expected in [("capability", claim), ("qualification", limit)]:
+        p = r["evidence"]["applicability"][role]
+        assert p["excerpt"] == text[p["start"]:p["end"]] == expected
+    assert wrong not in render_brief(r)
+
+
+def test_complementary_paragraphs_and_chinese_boundaries():
+    text = "## 海岸测站\n\n冬季积雪会覆盖传感器。\n\n标定必须使用同一只时钟。\n\n## 山顶测站\n\n积雪标定与海岸无关。"
+    p = passage(text, "海岸测站 积雪 标定")
+    assert "unmatched_terms" not in p
+    assert p["section"][-1]["title"] == "海岸测站"
+    for item in (p, p["additional"]):
+        assert text[item["start"]:item["end"]] == item["excerpt"]
+        assert item["end"] <= text.index("## 山顶")

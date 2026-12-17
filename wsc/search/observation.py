@@ -229,14 +229,26 @@ class Observation:
         for claim in declarations:
             self.origins[url, claim["key"]] = {"from": url, **claim}
         self.aliases.extend(page.get("language_titles", ()))
-        if not version and self.platform in {"web", "supplied"} and not self.target and not self.catalogue.get("records"):
-            if found := statements(page["markdown"], self.question):
-                self.statements.append({"url": url, **found})
         selected = passage(page["markdown"], self.question)
         if selected and "error" in selected:
             self.passage_error = selected["error"]
         elif selected:
             self.passages.append({"url": url, **selected})
+        if (not version and self.platform in {"web", "supplied"} and not self.target
+                and not self.catalogue.get("records") and not (selected or {}).get("error")):
+            # Scope both sides to the chapter the reader actually sees.
+            # Keep absolute offsets so evidence remains independently verifiable.
+            body = page["markdown"]
+            start = 0
+            if path := (selected or {}).get("section"):
+                start = path[-1]["start"]
+                body = body[start:path[-1]["end"]]
+            if found := statements(body, self.question):
+                for points in found.values():
+                    for point in points:
+                        point["start"] += start
+                        point["end"] += start
+                self.statements.append({"url": url, **found})
         if version or self._matches(url, str(page.get("title") or "")):
             self.matches.append(url)
         for dest, proof in relative_references(page):
