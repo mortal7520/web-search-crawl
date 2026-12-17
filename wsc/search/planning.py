@@ -384,7 +384,15 @@ class ResearchPlan:
             return search("document", reduced)
         if self.request.required_text:
             # Use the user's own words only. A web page cannot add a new condition.
-            if task.remaining():
+            remaining_urls = task.remaining()
+            if remaining_urls and (target or self.request.symbol or platform != "web"
+                                   or self._has_lead(remaining_urls)):
+                return Decision("remaining", q, cap, self.request.sites)
+            if platform == "web" and not target and not self.request.symbol:
+                probe = _fragment_query(q, self.request.required_text)
+                if probe and not any(log["query"] == probe for log in logs):
+                    return search("original", probe)
+            if remaining_urls:
                 return Decision("remaining", q, cap, self.request.sites)
             if target and platform == "web" and not task.matches:
                 # Search engines can overconstrain a title with body words. Drop
@@ -446,6 +454,26 @@ class ResearchPlan:
         attempts = logs[-1]["fetched"]
         fetched = task.readings[-attempts:] if attempts else []
         return search("title_context", _derive_followup_query(q, fetched))
+
+    def _has_lead(self, remaining):
+        missing = {c["term"] for c in self.task.checks if c["kind"] == "literal" and c["state"] != "observed"}
+        return any(missing.intersection(self.task.discovery[u].get("term_hints", ()))
+                   or candidate_key(u) in self.task.links for u in remaining)
+
+
+def _fragment_query(query: str, terms: tuple[str, ...]) -> str:
+    """Use original-language fragments as a discovery route, without inventing translations."""
+    words = query.split()
+    if (not words or not all(re.fullmatch(r"(?i:site:[\w.-]+)|[\w]+", w) for w in words)
+            or any(w.upper() in {"AND", "OR", "NOT"} for w in words)
+            or not all(re.fullmatch(r"[\w ]+", t) for t in terms)):
+        return ""
+    if (any(is_cjk_query(w) for w in words) and all(t.isascii() for t in terms)
+            and all(not is_cjk_query(w) or re.fullmatch(r"[\u3400-\u9fff]+", w) for w in words)):
+        kept = [w for w in words if not is_cjk_query(w)]
+        if kept and any(re.fullmatch(r"[A-Za-z]+", w) for w in kept):
+            return " ".join([*kept, *terms])
+    return " ".join([query, *(f'"{t}"' for t in terms)])
 
 
 def _document_query(query: str) -> str:

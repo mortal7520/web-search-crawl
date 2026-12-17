@@ -95,11 +95,16 @@ def _destinations(text: str):
         yield link.start(), pos
 
 
-def _mentions(text: str, title: str, exact: bool):
+def _mentions(text: str, title: str, exact: bool, *, wrap=False):
     """Offsets of literal mentions outside URLs and link destinations."""
     links = _destinations(text)
     link = next(links, None)
-    for match in re.finditer(re.escape(title), text, 0 if exact else re.I):
+    pattern = re.escape(title)
+    if wrap:
+        # A word gap may be a soft line wrap. Keep original offsets, punctuation
+        # and case. Never bridge blank lines or concatenate words without a gap.
+        pattern = r"(?: |[ \t]{0,3}\r?\n[ \t]{0,3})".join(map(re.escape, title.split(" ")))
+    for match in re.finditer(pattern, text, 0 if exact else re.I):
         pos, end = match.span()
         while link and link[1] <= pos:
             link = next(links, None)
@@ -112,13 +117,18 @@ def _mentions(text: str, title: str, exact: bool):
         yield pos, end
 
 
-def locate_title(text: str, title: str, *, exact: bool = False) -> dict[str, str | int] | None:
+def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = False) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
-    for pos, end in _mentions(text, title, exact):
+    for pos, end in _mentions(text, title, exact, wrap=wrap):
         start = max(pos - 90, text.rfind("\n", 0, pos) + 1)
         stop = text.find("\n", end)
         stop = min(stop if stop >= 0 else len(text), end + 150)
-        return {"start": start, "end": stop, "excerpt": scrub_credentials(text[start:stop])}
+        point = {"start": start, "end": stop, "excerpt": scrub_credentials(text[start:stop])}
+        if wrap:
+            point["match"] = "soft_wrap"
+        return point
+    if exact and not wrap and re.fullmatch(r"\S+(?: \S+)+", title):
+        return locate_title(text, title, exact=True, wrap=True)
     return None
 
 

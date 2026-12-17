@@ -607,3 +607,52 @@ def test_snippet_cannot_displace_exact_object_or_reorder_closed_pool(monkeypatch
     assert one["evidence"]["assessment"]["supported_by"] == [URLS[1]]
     closed = dr.deep_research(q, sources=URLS[:4], max_fetch=3)
     assert [r["url"] for r in closed["fetched"]] == URLS[:3]
+
+
+@pytest.mark.parametrize("gap,found", [("\n", True), ("\r\n  ", True), ("\n\n", False), (" no ", False),
+                                       ("", False), ("\n# ", False), (" \n \n ", False)])
+def test_soft_wrap_is_localized_in_original_coordinates(monkeypatch, gap, found):
+    body = "先前的文字\nOnly one writer at" + gap + "a time is allowed."
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=body, meta={"final_url": u}))
+    q = "calibration，正文必须包含“at a time”"
+    d = dr.deep_research(q, sources=URLS[:1])
+    a = d["evidence"]["assessment"]
+    assert bool(a["supported_by"]) == found
+    if found:
+        point, = a["checks"][-1]["points"]
+        assert point["match"] == "soft_wrap"
+        assert body[point["start"]:point["end"]] == point["excerpt"]
+        assert "跨行核对" in research(q, sources=URLS[:1], brief=True)
+
+
+@pytest.mark.parametrize("outcome", ["hit", "down", "hint"])
+def test_noisy_pool_does_not_prevent_fragment_search_or_lose_fallback(monkeypatch, outcome):
+    queries, reads = [], []
+    q = "只在 sample.example 查 冬季 偏差 Catalog，正文必须包含“phase”和“shift”，最多读 2 页"
+
+    def search(query, **opts):
+        queries.append(query)
+        if len(queries) == 1:
+            return dict(ok=True, results=[dict(url=u, snippet="phase shift" if outcome == "hint" else "")
+                                          for u in URLS[:3]])
+        if outcome == "down":
+            return dict(ok=False, error="failed")
+        return dict(ok=True, results=[dict(url=URLS[4], snippet="phase shift"),
+                                      dict(url="https://other.example/", snippet="phase shift")])
+
+    def read(url, **opts):
+        reads.append(url)
+        assert url in URLS and opts["exact_url"] and opts["respect_robots"]
+        body = "unrelated document" if url == URLS[0] else "winter phase shift"
+        return Page(url=url, status=200, markdown=body, meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research(q, max_fetch=1, rounds=3)
+    assert len(queries) == (1 if outcome == "hint" else 2)
+    if outcome != "hint":
+        assert queries[-1] == "site:sample.example Catalog phase shift"
+    expected = URLS[4] if outcome == "hit" else URLS[1]
+    assert reads == [URLS[0], expected]
+    assert d["evidence"]["assessment"]["supported_by"] == [expected]
+    assert d["query"] == q

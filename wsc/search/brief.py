@@ -337,7 +337,8 @@ def _document_lines(evidence, by_url):
                 label = "同一页尚未核到" if assessment.get("required") == "body_text" else "指定文档内尚未核到"
                 lines.append(f"{label}  {_clean(check['term'])}")
         for point, terms in literal_spans(assessment, include_candidates=True):
-            lines.append(f"[{by_url[point['url']]}] {_clean('、'.join(terms))}  字符 "
+            label = "（跨行核对）" if point.get("match") == "soft_wrap" else ""
+            lines.append(f"[{by_url[point['url']]}] {_clean('、'.join(terms))}{label}  字符 "
                          f"{point['start']}–{point['end']}  {_clean(point['excerpt'])}")
     return lines
 
