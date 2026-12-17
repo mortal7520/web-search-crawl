@@ -73,6 +73,9 @@ def assess_text_quality(page: Page) -> Page:
     if page.error or not 200 <= page.status < 300:
         return page
     text = page.markdown or page.text
+    if not text.strip().strip("\u200b\ufeff\u200c\u200d \t\r\n"):
+        page.error = "empty_content"
+        return page
     # A few decorative icons or a quoted replacement character are normal.
     threshold = max(3, (len(text) + 49) // 50)  # at least 2% of the extracted text
     replacements = text.count("\ufffd")
@@ -386,17 +389,9 @@ def html_to_md(html: str, base_url: str = "", *, use_gpu_clean: bool = False) ->
         with contextlib.suppress(Exception):
             import trafilatura
 
-            ext = trafilatura.extract(html, url=base_url or None, output_format="markdown", include_links=True)
+            ext = trafilatura.extract(cleaned_html, url=base_url or None, output_format="markdown", include_links=True)
             if ext and len(ext.strip()) > len(md):
                 md = ext.strip()
-    if len(md) < 120:
-        with contextlib.suppress(Exception):
-            import html_to_markdown
-
-            raw_res = html_to_markdown.convert(html)
-            raw_md = str(getattr(raw_res, "content", raw_res) or "").strip()
-            if len(raw_md) > len(md):
-                md = raw_md
     if len(md) < 120:
         if hyd := _extract_next_data_text(html):
             if len(hyd) > len(md):
@@ -474,6 +469,9 @@ def extract_css(
 
 def extract_crawl4ai_schema(html: str, schema: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract structured records using official `Crawl4AI` `JsonCssExtractionStrategy` (Apache-2.0)."""
+    from wsc.fetch.crawl_cache import cache_root
+
+    cache_root()
     from crawl4ai.extraction_strategy import JsonCssExtractionStrategy
 
     strat = JsonCssExtractionStrategy(schema)

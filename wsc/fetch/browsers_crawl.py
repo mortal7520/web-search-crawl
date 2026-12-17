@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from typing import Any
 
 from wsc.fetch.batch import Batch, page_row, summarize
+from wsc.fetch.crawl_cache import cache_mode, cache_root
 from wsc.fetch.distill import html_to_md, parse_content_signals
 from wsc.fetch.http import discover_llms_txt, fetch_http
 from wsc.kernel.config import find_chrome, run_async
@@ -90,6 +91,7 @@ def fetch_crawl4ai(
     headers: dict[str, str] | None = None,
     proxy: str | None = None,
     private: bool = False,
+    use_cache: bool = True,
 ) -> Page:
     t0 = time.perf_counter()
     p = Page(url=url, engine="crawl4ai")
@@ -101,14 +103,15 @@ def fetch_crawl4ai(
         return p
 
     async def _run() -> Any:
+        mode = await cache_mode(use_cache and not private)
         from crawl4ai import AsyncWebCrawler, CrawlerRunConfig
         from crawl4ai.content_filter_strategy import PruningContentFilter
         from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
         bcfg = _make_browser_config(proxy=proxy)
         md_gen = DefaultMarkdownGenerator(content_filter=PruningContentFilter())
-        rcfg = CrawlerRunConfig(page_timeout=int(timeout * 1000), markdown_generator=md_gen, verbose=False)
-        async with AsyncWebCrawler(config=bcfg) as crawler:
+        rcfg = CrawlerRunConfig(cache_mode=mode, page_timeout=int(timeout * 1000), markdown_generator=md_gen, verbose=False)
+        async with AsyncWebCrawler(config=bcfg, base_directory=str(cache_root().parent)) as crawler:
             _attach_ssrf_hook(crawler, private=private)
             return await crawler.arun(url=url, config=rcfg)
 
@@ -162,6 +165,7 @@ def map_site(
     cap = max(1, int(max_urls))
 
     async def _seed() -> list[dict[str, Any]]:
+        cache_root()
         from crawl4ai import AsyncUrlSeeder, SeedingConfig
 
         cfg = SeedingConfig(
@@ -282,7 +286,8 @@ def crawl_batch_pages(
         batch.rows[index] = await asyncio.to_thread(_result_row, result, engine=batch.engine, private=private, batch=batch)
 
     async def _run_many() -> None:
-        from crawl4ai import AsyncWebCrawler, BM25ContentFilter, CacheMode, CrawlerRunConfig, MemoryAdaptiveDispatcher
+        mode = await cache_mode(use_cache and not private)
+        from crawl4ai import AsyncWebCrawler, BM25ContentFilter, CrawlerRunConfig, MemoryAdaptiveDispatcher
         from crawl4ai.content_filter_strategy import PruningContentFilter
         from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
@@ -290,7 +295,7 @@ def crawl_batch_pages(
         cfilter = BM25ContentFilter(user_query=query.strip()) if query.strip() else PruningContentFilter(threshold=0.48)
         rcfg = CrawlerRunConfig(
             markdown_generator=DefaultMarkdownGenerator(content_filter=cfilter),
-            cache_mode=CacheMode.ENABLED if use_cache else CacheMode.BYPASS,
+            cache_mode=mode,
             stream=True,
             verbose=False,
         )
@@ -298,7 +303,7 @@ def crawl_batch_pages(
             memory_threshold_percent=float(memory_threshold),
             max_session_permit=max(1, min(int(max_concurrency), 12)),
         )
-        async with AsyncWebCrawler(config=bcfg) as crawler:
+        async with AsyncWebCrawler(config=bcfg, base_directory=str(cache_root().parent)) as crawler:
             _attach_ssrf_hook(crawler, private=private)
             stream = await crawler.arun_many(urls=list(batch.requests.values()), config=rcfg, dispatcher=dispatcher)
             if hasattr(stream, "__aiter__"):
@@ -347,7 +352,8 @@ def crawl_site_pages(
             llms_txt = cand.markdown[:12000]
 
     async def _run() -> list[Any]:
-        from crawl4ai import AsyncWebCrawler, BM25ContentFilter, CacheMode, CrawlerRunConfig
+        mode = await cache_mode(use_cache and not private)
+        from crawl4ai import AsyncWebCrawler, BM25ContentFilter, CrawlerRunConfig
         from crawl4ai.content_filter_strategy import PruningContentFilter
         from crawl4ai.deep_crawling import BFSDeepCrawlStrategy, BestFirstCrawlingStrategy
         from crawl4ai.deep_crawling.filters import ContentTypeFilter, DomainFilter, FilterChain, URLPatternFilter
@@ -384,10 +390,10 @@ def crawl_site_pages(
         rcfg = CrawlerRunConfig(
             deep_crawl_strategy=strategy,
             markdown_generator=DefaultMarkdownGenerator(content_filter=cfilter),
-            cache_mode=CacheMode.ENABLED if use_cache else CacheMode.BYPASS,
+            cache_mode=mode,
             verbose=False,
         )
-        async with AsyncWebCrawler(config=bcfg) as crawler:
+        async with AsyncWebCrawler(config=bcfg, base_directory=str(cache_root().parent)) as crawler:
             _attach_ssrf_hook(crawler, private=private)
             res = await crawler.arun(url=clean_url, config=rcfg)
             return res if isinstance(res, list) else [res]

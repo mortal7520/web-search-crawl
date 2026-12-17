@@ -60,6 +60,7 @@ if (childCmd.length === 0) {
 const allowSet = PROFILES[profile];
 const pendingToolListIds = new Set();
 const inFlightIds = new Set();
+const probeIds = new Set();
 const reapedChildren = new WeakSet();
 
 let child = null;
@@ -104,6 +105,7 @@ function failQueuedRequests(reason) {
       const req = JSON.parse(raw.toString("utf8"));
       if (req && req.id !== undefined) {
         inFlightIds.delete(req.id);
+        probeIds.delete(req.id);
         pendingToolListIds.delete(req.id);
         process.stdout.write(
           JSON.stringify({
@@ -123,9 +125,10 @@ function ensureChild(replayHandshake = false) {
   const c = spawn(childCmd[0], childCmd.slice(1), {
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
+    env: { ...process.env, WSC_MCP_SUPERVISED: "1" },
   });
   c.stdout.on("data", (chunk) => {
-    bumpIdle();
+    if (reapedChildren.has(c)) return;
     outBuf = Buffer.concat([outBuf, chunk]);
     let nl;
     while ((nl = outBuf.indexOf(10)) !== -1) {
@@ -164,6 +167,7 @@ function ensureChild(replayHandshake = false) {
           );
           if (isResponse) {
             inFlightIds.delete(msg.id);
+            if (!probeIds.delete(msg.id)) bumpIdle();
           }
           if (allowSet && isResponse && pendingToolListIds.has(msg.id) && msg.result && Array.isArray(msg.result.tools)) {
             pendingToolListIds.delete(msg.id);
@@ -180,13 +184,14 @@ function ensureChild(replayHandshake = false) {
     if (child === c) {
       child = null;
       inFlightIds.clear();
+      probeIds.clear();
       if (waitingReplayInit) {
         waitingReplayInit = false;
         replayInitId = null;
         failQueuedRequests("MCP child exited during replay initialize");
       }
     }
-    if (reapedChildren.has(c) && !stdinEnded) return;
+    if (reapedChildren.has(c)) return;
     process.exit(code ?? 0);
   });
   child = c;
@@ -215,7 +220,12 @@ function bumpIdle() {
         const victim = child;
         reapedChildren.add(victim);
         child = null;
-        killTree(victim);
+        // EOF lets a finished stdio worker release its own resources.
+        // Do not terminate other processes launched by a completed tool.
+        victim.stdin.end();
+        setTimeout(() => {
+          if (victim.exitCode === null && !victim.killed) victim.kill();
+        }, 5000).unref();
       } else if (child && inFlightIds.size > 0) {
         bumpIdle();
       }
@@ -226,7 +236,6 @@ function bumpIdle() {
 
 let inBuf = Buffer.alloc(0);
 process.stdin.on("data", (chunk) => {
-  bumpIdle();
   inBuf = Buffer.concat([inBuf, chunk]);
   let nl;
   while ((nl = inBuf.indexOf(10)) !== -1) {
@@ -256,6 +265,11 @@ process.stdin.on("data", (chunk) => {
     }
     const isInit = Boolean(parsed && parsed.method === "initialize");
     const needSpawn = !child || child.killed || child.exitCode !== null;
+    // tbxark/mcp-proxy probes via ping or tools/list. Forward and track
+    // these requests normally but don't let them pin a worker indefinitely.
+    const probe = parsed?.method === "ping" || parsed?.method === "tools/list";
+    if (probe && parsed.id !== undefined) probeIds.add(parsed.id);
+    if (!probe || needSpawn) bumpIdle();
     const shouldReplay = needSpawn && !isInit && Boolean(cachedInitLine);
     if (isInit) {
       cachedInitLine = Buffer.from(line);
