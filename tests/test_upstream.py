@@ -199,3 +199,19 @@ def test_repeat_name_from_empty_primary_merges_by_url(gh):
     rows = providers.search_github(QUERY, 3)
     assert [r["title"] for r in rows] == [ROOT, "other/InkMill"]
     assert all(r["repo_match"] == "name" and "match_scope" in r for r in rows)
+
+
+def test_navigation_and_topic_pages_are_not_repository_evidence(gh, monkeypatch):
+    calls, replies = gh
+    replies[:] = [[ROOT], [ROOT, "authors/InkMill-rs"]]
+    topic = BASE + "topics/inkmill"
+    nav = BASE + "unrelated/InkMill"
+
+    def read(url, **kw):
+        return Page(url=url, status=200, markdown=f"Read the [topic page]({topic}) for paper conversion.",
+                    links=[topic, nav], meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    data = dr.deep_research(QUERY, platform="github")
+    assert len(calls) == 1 and len(data["citations"]) == 1
+    assert "unresolved_links" not in data["citations"][0]["discovery"]

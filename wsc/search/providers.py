@@ -410,13 +410,17 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         for row in exact:
             row.update(repository_hint=name, repo_match="name")
     # Preserve alternate owners; let the normal ranker choose between them.
-    front = list({r["url"]: r for r in exact if not r.get("is_fork")}.values())
+    matches = {}
+    for row in exact:
+        if not row.get("is_fork"):
+            matches.setdefault(row["url"], row)
+    front = list(matches.values())[:limit]
     # When alternatives outnumber slots, retain a non-fork from the
     # narrower search alongside the first name match if space permits.
     retained = next((r for r in primary if not r.get("is_fork")), None)
     if (retained and len(front) >= limit > 1
             and all(row["url"] != retained["url"] for row in front)):
-        front.insert(limit - 1, retained)
+        front[-1] = matches.get(retained["url"], retained)
     merged = {}
     for row in [*front, *primary, *exact]:
         merged.setdefault(row["url"], row)
@@ -424,7 +428,7 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
 
 
 def repository_matches(url: str, name: str) -> bool:
-    match = re.fullmatch(r"https://github\.com/[\w.-]+/([\w.-]+)/?", url, re.I | re.ASCII)
+    match = re.fullmatch(r"https://github\.com/(?!topics/)[\w.-]+/([\w.-]+)/?", url, re.I | re.ASCII)
     return bool(match and match[1].casefold() == name.casefold())
 
 

@@ -85,8 +85,13 @@ class Observation:
         if self.platform == "github" and hit.get("repo_match"):
             # Keep the original query and rank, and add later corroboration
             # independently of when this URL first entered the queue.
-            self.discovery[url].update({k: hit[k] for k in (
-                "repo_match", "repository_hint", "match_scope", "is_fork", "unresolved_links") if k in hit})
+            route = self.discovery[url]
+            if not eligible:
+                route.update({k: hit[k] for k in ("repo_match", "repository_hint", "match_scope", "is_fork")
+                              if k in hit})
+            if hit.get("unresolved_links"):
+                route["unresolved_links"] = list(dict.fromkeys(
+                    [*route.get("unresolved_links", ()), *hit["unresolved_links"]]))[:3]
         if self.catalogue.get("records") and not self.catalogue.get("criteria"):
             # Keep weak matches visible, but do not read a dictionary entry for
             # one word of a known multi-word name. A later, stronger hit can revive it.

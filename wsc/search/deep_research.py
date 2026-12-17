@@ -534,8 +534,11 @@ def deep_research(
                     # be the missing upstream even if a namesake was read.
                     known = {u.rstrip("/").casefold() for u in (*task.discovery, *task.seen)
                              if repository_matches(u, name)}
-                    references = [u for u in task.links if repository_matches(u, name)
-                                  and u.rstrip("/").casefold() not in known]
+                    # A navigation link can look like owner/repo. Require a
+                    # contextual reference before spending another search.
+                    references = list(dict.fromkeys(
+                        u for _, u in task.context if repository_matches(u, name)
+                        and u.rstrip("/").casefold() not in known))
                     if references:
                         linked_name = name
                         cur_query = f"{name} in:name"
