@@ -119,6 +119,24 @@ def test_different_pair_with_user_forum_and_foreign_suffix(network):
     pages[POST] = "Python supports concurrent writes."
     assert not directory.manual("https://sqlite.org/forum/test.html", "sqlite.org")
     assert not directory.manual("https://docs.python.org.fake/3/x", "docs.python.org")
-    d = dr.deep_research(q)
+    d = dr.deep_research(q, max_fetch=2)
     assert queries == [q, "site:docs.python.org " + q]
     assert DOC not in reads and "missing_manual_conditions" in d["evidence"]["gaps"]
+
+
+def test_two_catalogs_and_irrelevant_footer(network, monkeypatch):
+    pages, _, queries, reads = network
+    q = "Python vs SQLite threadsafety concurrent connections"
+    py = "https://docs.python.org/3/library/sqlite3.html"
+    sql = "https://sqlite.org/threadsafe.html"
+    pages[POST] = "Python download page.\n\n[License](https://docs.python.org/3/license.html)"
+    pages[py] = "Python can only use concurrent connections with this option."
+    pages[sql] = "SQLite requires an enabled mutex for concurrent connections."
+    catalogs = {"docs.python.org": [("SQLite in Python", "sqlite3", py), ("License", "license", py + "/wrong")],
+                "sqlite.org": [("Thread safety", "threadsafe", sql)]}
+    monkeypatch.setattr(directory, "_documents", lambda host, cancel: catalogs[host])
+    assert not directory.references("docs.python.org", [{"url": POST, "markdown": pages[POST]}], [], "Python")
+    d = dr.deep_research(q)
+    assert queries == [q] and sorted(reads) == sorted([WAL, POST, py, sql])
+    assert [m["qualification"]["url"] for m in d["evidence"]["manuals"]] == [py, sql]
+    assert d["rounds"][-1]["stop_reason"] == "paired_indexes"

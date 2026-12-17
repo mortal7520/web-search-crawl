@@ -151,10 +151,9 @@ class Observation:
             result[name] = {"host": host, **side_by_side(rows, (name,))[0]}
         return result
 
-    def missing_manual(self) -> str:
+    def missing_manuals(self) -> list[str]:
         missing = [r["host"] for r in self.manuals().values() if "qualification" not in r]
-        return next((h for h in missing if not any(directory.manual(p["url"], h)
-                                                   for p in self.originals.values())), missing[0] if missing else "")
+        return sorted(missing, key=lambda h: any(directory.manual(p["url"], h) for p in self.originals.values()))
 
     def _lead(self, pending) -> tuple[str, list[str]] | None:
         """Prefer additional query coverage, anchored in what we already read."""

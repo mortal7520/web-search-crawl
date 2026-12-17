@@ -238,7 +238,7 @@ def _collect(
             stop = "overlap_cutoff" if grace else "timeout"
             break
         completed_arms.add(name)
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
+        if bucket and not os.environ.get("PYTEST_CURRENT_TEST"):
             _BANDIT.record(name, bucket=bucket, rows=rows, elapsed_sec=elapsed)
         if rows:
             grouped[name] = rows
@@ -260,7 +260,7 @@ def _collect(
                         deadline, grace = cutoff, True
     cancel_ev.set()
     pending_sources = [arm for arm in ordered_names if arm not in completed_arms]
-    if stop == "timeout" and not os.environ.get("PYTEST_CURRENT_TEST"):
+    if bucket and stop == "timeout" and not os.environ.get("PYTEST_CURRENT_TEST"):
         for arm in pending_sources:
             _BANDIT.record(arm, bucket=bucket, rows=[], elapsed_sec=14.0)
     return grouped, fused if fused is not None else fuse_and_deduplicate(grouped), pending_sources, stop
@@ -496,10 +496,11 @@ def deep_research(
 
     linked_name = ""
     references: list[str] = []
-    publisher = ""
+    missing: list[str] = []
     for ridx in range(1, n_rounds + 1):
-        host = publisher if ridx == 2 else ""
-        scope = (host,) if host else sites
+        host = missing[0] if ridx == 2 and missing else ""
+        pair = bool(host and cur_query == q)
+        scope = tuple(missing) if pair else (host,) if host else sites
         reuse = any(r["query"] == cur_query for r in round_logs)
         if sources is not None:
             sres = {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
@@ -514,7 +515,20 @@ def deep_research(
             reuse = False
             sres = {"ok": True, "sources": ["wikipedia"], "stop_reason": "work_locator",
                     "results": [{"url": locator, "source": "wikipedia", "kind": "locator"}]}
-        elif host and (refs := directory.references(host, task.originals.values())):
+        elif pair:
+            # Two fixed catalogs share the ordinary search deadline. Give
+            # each a slot even when the other returns many similar entries.
+            cancel = threading.Event()
+            jobs = {h: (lambda h=h, other=other: directory.companion_document(h, other, q, cancel))
+                    for h, other in (missing, missing[::-1])}
+            groups, _, pending, _ = _collect(jobs, missing, scope, "", limit, cancel)
+            docs = [hit for h in missing for hit in groups.get(h, ())]
+            sres = {"ok": True, "results": docs, "sources": list(groups), "pending_sources": pending,
+                    "directory_status": "matched" if docs else "no_usable_match",
+                    "stop_reason": "paired_indexes"}
+            reuse = False
+        elif host and (refs := directory.references(host, task.originals.values(), task.statements,
+                                                    next(n for n, h in task.publishers.items() if h == host))):
             # Substitute a single publisher index for the whole follow-up.
             # No page-provided terms, URLs or fragments go to a search service.
             try:
@@ -554,7 +568,7 @@ def deep_research(
         fresh = []
         for rank, hit in enumerate(hits, 1):
             url = str(hit.get("url") or "")
-            if url and _in_scope(url, scope) and (not host or directory.manual(url, host)):
+            if url and _in_scope(url, scope) and (not host or any(directory.manual(url, h) for h in scope)):
                 if hit.get("also_seen_at"):
                     hit = {**hit, "also_seen_at": [u for u in hit["also_seen_at"]
                                                    if isinstance(u, str) and _in_scope(u, scope)
@@ -574,7 +588,7 @@ def deep_research(
         if reuse and (not cap or not hit_count):
             break
         fetched: list[dict[str, Any]] = []
-        if sources is not None:
+        if sources is not None or pair:
             batches = [task.plan(fresh, cap)]
         else:
             batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
@@ -584,7 +598,10 @@ def deep_research(
                 if not to_fetch:
                     break
                 allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
-                pages = ex.map(lambda url: _read_candidate(url, allowance, scope if host and directory.manual(url, host) else sites,
+                def read_scope(url):
+                    return next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
+
+                pages = ex.map(lambda url: _read_candidate(url, allowance, read_scope(url),
                                                            version, platform, title_query,
                                                            provenance=int(schema_version) > 1,
                                                            work=work if url == locator else "",
@@ -658,8 +675,9 @@ def deep_research(
             elif ridx == 1 and task.aliases:
                 cur_query = f'"{task.aliases[0]["title"]}"'
             elif (ridx == 1 and task.publishers and fetch_budget and limit > 0 and s_ok
-                  and is_module_enabled("search_oss") and (publisher := task.missing_manual())):
-                task.probe = cur_query = f"site:{publisher} {q}"
+                  and is_module_enabled("search_oss") and (missing := task.missing_manuals())):
+                task.probe = cur_query = (q if directory.paired_indexes(missing) and limit >= 2 and fetch_budget >= 4
+                                          else f"site:{missing[0]} {q}")
             elif ridx == 1 and not hits and s_ok and fetch_budget and limit > 0 and platform == "web":
                 cur_query = _document_query(q)
             elif (ridx == 1 and platform == "web" and fetch_budget and limit > 0

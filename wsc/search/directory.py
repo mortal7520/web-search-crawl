@@ -63,7 +63,7 @@ def manual(url: str, host: str) -> bool:
     return True
 
 
-def references(host: str, pages) -> dict[str, dict]:
+def references(host: str, pages, statements: list[dict], subject: str) -> dict[str, dict]:
     """Local alignment hints only. Never request a URL from extracted text."""
     if host not in _INDEXES and host not in _REFERENCE_INDEXES:
         return {}
@@ -71,9 +71,15 @@ def references(host: str, pages) -> dict[str, dict]:
     refs = {}
     pattern = re.compile(rf"\]\((https://{re.escape(host)}/[\w./-]{{1,280}})(?=#|\))", re.ASCII)
     for page in pages:
+        points = [p for row in statements if row["url"] == page["url"]
+                  for role in ("qualification", "capability") for p in row.get(role, ())
+                  if p["subject"] == subject and p["topic_matches"]]
+        if not points:
+            continue
         for match in pattern.finditer(page["markdown"][:96000]):
             url = match[1]
-            if not manual(url, host):
+            if not manual(url, host) or not any(p["start"] - 720 <= match.start(1) <= p["end"] + 720
+                                                for p in points):
                 continue
             key = url
             if host == "duckdb.org":
@@ -87,6 +93,33 @@ def references(host: str, pages) -> dict[str, dict]:
             if len(refs) >= 32:
                 return refs
     return refs
+
+
+def paired_indexes(hosts: list[str]) -> bool:
+    return len(hosts) == 2 and all(h in _INDEXES for h in hosts)
+
+
+def companion_document(host: str, other: str, query: str, cancel: Event) -> list[dict]:
+    """One lead from this publisher: a joint entry or a close topical filename."""
+    name, path, _ = _INDEXES[host]
+    partner = _INDEXES[other][0]
+    words = set(_terms(query)) - _COMMON - {name, partner, "vs", "versus"}
+    best = None
+    high = (False, 0, 0)
+    for title, slug, url in _documents(host, cancel):
+        key = slug.casefold()
+        joint = bool(re.fullmatch(re.escape(partner) + r"\d*", key) and partner in _terms(title))
+        # Allow a short suffix on a long stem. Never use it for identity.
+        shared = max((min(len(key), len(w)) for w in words if abs(len(key)-len(w)) <= 3
+                      and (key.startswith(w) or w.startswith(key))), default=0)
+        if not joint and key not in words and shared < 7:
+            continue
+        score = (joint, int(key in words), shared)
+        if score > high:
+            high = score
+            best = dict(url=url, title=title, snippet=slug, directory=f"https://{host}{path}",
+                        entry=title, source=SOURCE)
+    return [best] if best else []
 
 
 def select_index(query: str) -> tuple[str, list[str]] | None:
