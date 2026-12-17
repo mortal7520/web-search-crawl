@@ -238,6 +238,23 @@ def _read_version(version: str, timeout: float) -> dict[str, Any]:
     return page
 
 
+def _document_query(query: str) -> str:
+    """Locate a named document first when its detailed question produced no hits."""
+    parts = query.split()
+    keep = []
+    identifiers = 0
+    for part in parts:
+        if re.fullmatch(r"site:[\w.-]+", part, re.I):
+            keep.append(part)
+        elif re.fullmatch(r"[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+", part):
+            identifiers += 1
+            keep.append(part)
+        elif not part.isalpha() or part.isupper():
+            # Never drop operators, literal phrases, exclusions or versions.
+            return query
+    return " ".join(keep) if identifiers == 1 and len(keep) < len(parts) else query
+
+
 def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> str:
     """Refine with a short title fragment from a readable source."""
     for pg in fetched_pages:
@@ -403,6 +420,8 @@ def deep_research(
                 # as operators. Narrow only a plain question to the supplied name.
                 if ridx == 1 and re.fullmatch(r"[\w][\w. ]*", q):
                     cur_query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
+            elif ridx == 1 and not hits and s_ok and fetch_budget and limit > 0 and platform == "web":
+                cur_query = _document_query(q)
             else:
                 cur_query = _derive_followup_query(q, fetched)
 

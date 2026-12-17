@@ -152,29 +152,29 @@ class Observation:
                 # Keep a bounded witness before the ordinary 6000-character
                 # page preview is clipped. Do not send the URL to a fetcher.
                 text = page["markdown"]
-                match = re.search(re.escape(link) + r"""(?=$|[\s)\]>"'])""", text)
-                if not match:
-                    if link not in text:
-                        self.links.setdefault(dest, url)
+                if link not in text:
+                    self.links.setdefault(dest, url)
                     continue
-                pos = match.start()
-                if pos and text[pos - 1] not in " \t\r\n(<\"'":
-                    continue
-                start = max(text.rfind("\n", 0, pos) + 1, pos - 240)
-                end = text.find("\n", pos)
-                end = min(end if end >= 0 else len(text), pos + len(link) + 120)
-                # A standalone navigation link or linked logo establishes a
-                # route, not a passage explaining the relationship.
-                line = text[start:end].strip()
-                label = line.removesuffix("](" + link + ")")
-                if line == link or (label != line and re.fullmatch(
-                    r"(?:[-*+]\s+)?\[(?:[^\[\]]*|!\[[^\]]*\]\([^)]+\))", label
-                )):
-                    continue
-                if (url, dest) not in self.context:
-                    self.links[dest] = url
-                    self.context[url, dest] = {"start": start, "end": end,
-                                               "excerpt": scrub_credentials(text[start:end])}
+                for match in re.finditer(re.escape(link) + r"""(?=$|[\s)\]>"'])""", text):
+                    pos = match.start()
+                    if pos and text[pos - 1] not in " \t\r\n(<\"'":
+                        continue
+                    start = max(text.rfind("\n", 0, pos) + 1, pos - 240)
+                    end = text.find("\n", pos)
+                    end = min(end if end >= 0 else len(text), pos + len(link) + 120)
+                    # A standalone navigation link or linked logo establishes a
+                    # route, not a passage explaining the relationship.
+                    line = text[start:end].strip()
+                    label = line.removesuffix("](" + link + ")")
+                    if line == link or (label != line and re.fullmatch(
+                        r"(?:[-*+]\s+)?\[(?:[^\[\]]*|!\[[^\]]*\]\([^)]+\))", label
+                    )):
+                        continue
+                    if (url, dest) not in self.context:
+                        self.links[dest] = url
+                        self.context[url, dest] = {"start": start, "end": end,
+                                                   "excerpt": scrub_credentials(text[start:end])}
+                    break
 
     def summary(self, version: str, budget: int, rounds: list[dict[str, Any]]) -> dict[str, Any]:
         unread = self.remaining()

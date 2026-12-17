@@ -62,3 +62,37 @@ def test_other_provider_beats_navigation_but_not_a_citation(monkeypatch, line, e
     result = dr.deep_research(QUESTION, max_fetch=2, rounds=1)
     assert [p["url"] for p in result["citations"]] == [URL, urls[expected]]
     assert bool(result["evidence"]["discoveries"]) == (expected == 1)
+
+
+def test_document_recovery_uses_original_question_for_two_distinct_passages(monkeypatch):
+    asked = []
+    query = "site:field.example TIDE-OBS conductivity salinity"
+    body = "Conductivity is recorded at the surface.\nSalinity is measured only at high tide."
+
+    def lookup(q, **kw):
+        asked.append(q)
+        return dict(ok=True, results=[] if q == query else [dict(url=URL)])
+
+    monkeypatch.setattr(dr, "federated_search", lookup)
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=body))
+    result = json.loads(research(query))
+    assert asked == [query, "site:field.example TIDE-OBS"]
+    hit, = result["evidence"]["passages"]
+    other = hit["additional"]
+    assert {"conductivity", "salinity"} <= set(hit["matched"] + other["additional_matches"])
+    assert other["end"] <= hit["start"] or hit["end"] <= other["start"]
+    for suffix in (" -estuary", ' "literal"', " v2", " OR seawater", " filetype:pdf"):
+        assert dr._document_query(query + suffix) == query + suffix
+
+
+def test_navigation_then_body_reference(monkeypatch):
+    urls = [URL, "https://field.example/summary", "https://station.example/data"]
+    rows = [dict(url=u) for u in urls]
+    text = f"- [Menu]({urls[2]})\nThe survey uses [station data]({urls[2]}) collected in May."
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **k: dict(ok=True, results=rows))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: (
+        Page(url=u, status=200, markdown=text, links=urls[2:]) if u == URL
+        else Page(url=u, status=200, markdown="station data")))
+    r = dr.deep_research("station", max_fetch=2, rounds=1)
+    proof, = r["evidence"]["discoveries"]
+    assert proof["excerpt"] == text.splitlines()[1]

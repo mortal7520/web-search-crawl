@@ -25,7 +25,8 @@ def _terms(text: str) -> list[str]:
 
 def passage(text: str, query: str) -> dict[str, Any] | None:
     """Select from the full extracted text before previews are cut. Preserve raw offsets."""
-    words = list(dict.fromkeys(_terms(query[:512])))[:32]
+    question = re.sub(r"(?:^|\s)site:\S+", " ", query[:512], flags=re.I)
+    words = list(dict.fromkeys(_terms(question)))[:32]
     if not words:
         return None
     spans = []
@@ -67,20 +68,23 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
             # Local relevance feedback. Look beyond the original search terms
             # without disclosing page text to another service or query.
             anchors = [w for w in tokens if w not in words][:32]
-            for idx in ranked(anchors):
+            missing = [w for w in words if w not in tokens]
+            for idx in dict.fromkeys(ranked(missing) + ranked(anchors)):
                 a, b = spans[idx]
                 other = set(_terms(text[a:b]))
                 common = other.intersection(anchors)
-                if len(common) < 2 or len(other.difference(tokens)) < 3:
+                covered = other.intersection(missing)
+                if not covered and (len(common) < 2 or len(other.difference(tokens)) < 3):
                     continue
                 # Include an adjacent explanation, but never splice passages.
-                boundary = text.rfind("\n", b, min(len(text), a + 360))
-                if len(text) <= a + 360:
-                    boundary = len(text)
+                limit = min(a + 360, start if a < start else len(text))
+                boundary = text.rfind("\n", b, limit)
+                if limit == len(text):
+                    boundary = limit
                 if boundary > b and b < len(text) and text[b] == "\n":
                     b = boundary
                 result["additional"] = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
-                                        "shared_terms": sorted(common)}
+                                        "shared_terms": sorted(common), "additional_matches": sorted(covered)}
                 break
             return result
     except sqlite3.OperationalError as exc:
@@ -104,6 +108,9 @@ def render_brief(result: dict[str, Any]) -> str:
     failed = result["failed_fetches"]
     lines = [_clean(result["query"]), "",
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    for turn in result["rounds"][1:]:
+        if not turn["reused"]:
+            lines.append(f"补查词  {_clean(turn['query'])}")
     if evidence["direct"]:
         basis = {"verified_version": "版本已核实", "repository_name": "仓库名相符", "title_only": "标题相符"}
         lines += ["", "目标核对"]
