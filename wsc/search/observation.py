@@ -9,14 +9,13 @@ from urllib.parse import unquote, urlsplit
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.aliases import compare_titles, identifiers
 from wsc.search.brief import _terms, passage
+from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 
 
 def arxiv_version(query: str) -> str:
     """Only an explicit modern version identifies one specific abstract."""
-    match = re.fullmatch(r"(?:arxiv:\s*)?([0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}v[1-9][0-9]*)",
-                         query, flags=re.I | re.ASCII)
-    return match[1].lower() if match else ""
+    return version_request(query)
 
 
 def verify_version(page: dict[str, Any], version: str, url: str) -> bool:
@@ -79,7 +78,7 @@ class Observation:
         sources = hit.get("sources") or ([hit["source"]] if hit.get("source") else [])
         eligible = url in self.discovery and url not in self.deferred
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
-        if self.catalogue.get("records"):
+        if self.catalogue.get("records") and not self.catalogue.get("criteria"):
             # Keep weak matches visible, but do not read a dictionary entry for
             # one word of a known multi-word name. A later, stronger hit can revive it.
             terms = set(_terms(self.question))

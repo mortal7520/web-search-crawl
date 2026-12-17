@@ -97,6 +97,36 @@ def _clean(value: object) -> str:
     return " ".join(_CONTROLS.sub(" ", scrub_credentials(value)).split())
 
 
+def catalogue_lines(catalogue: dict) -> list[str]:
+    """Keep input conditions, actual fields and unresolved requirements together."""
+    lines = []
+    if catalogue.get("records"):
+        lines.append("纽约现代艺术博物馆公开目录（馆方数据快照）")
+        terms = catalogue.get("criteria") or {}
+        labels = {"artist": "作者", "year": "年份", "medium": "类别或材料"}
+        verdict = {"match": "相符", "conflict": "冲突", "unknown": "未核实"}
+        if terms:
+            counts = catalogue["counts"]
+            lines.append(f"符合 {counts['match']} 条，冲突 {counts['conflict']} 条，缺证 {counts['unknown']} 条。")
+            for ref in catalogue["labels"]:
+                lines.append(f"译名线索  {_clean(ref['alias'])} → {_clean(ref['name'])}  "
+                             f"https://www.wikidata.org/wiki/{ref['entity']}?oldid={ref['revision']}")
+        for item in catalogue["records"]:
+            fields = " · ".join(_clean(item.get(key)) for key in ("title", "artist", "date", "classification", "medium")
+                                if item.get(key))
+            basis = "题名和作者" if item["basis"] == "title_and_artist" else "题名"
+            status = verdict[item["verdict"]] if "verdict" in item else basis + "相符"
+            lines.append(f"第 {item['record']} 条  {status}  {fields}")
+            lines.append(f"馆藏号 {_clean(item['accession']) or '未列'}  作品 ID {_clean(item['object_id'])}")
+            if item.get("checks"):
+                lines.append("  /  ".join(f"{labels[k]} {_clean(terms[k])} {verdict[v]}"
+                                          for k, v in item["checks"].items()))
+        if catalogue["more"]:
+            lines.append("另有同名记录未列出。")
+        lines.append(f"原始目录（不计表头）  {catalogue['source']}")
+    return lines
+
+
 def render_brief(result: dict[str, Any]) -> str:
     """CLI and MCP share the same text and citation numbering."""
     if "evidence" not in result:
@@ -110,16 +140,7 @@ def render_brief(result: dict[str, Any]) -> str:
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
     catalogue = evidence.get("catalogue", {})
     if catalogue.get("records"):
-        lines += ["", "纽约现代艺术博物馆公开目录（馆方数据快照）"]
-        for item in catalogue["records"]:
-            fields = " · ".join(_clean(item[key]) for key in ("title", "artist", "date", "classification")
-                                if item[key])
-            basis = "题名和作者" if item["basis"] == "title_and_artist" else "题名"
-            lines.append(f"第 {item['record']} 条  {basis}相符  {fields}")
-            lines.append(f"馆藏号 {_clean(item['accession']) or '未列'}  作品 ID {_clean(item['object_id'])}")
-        if catalogue["more"]:
-            lines.append("另有匹配记录未列出。")
-        lines.append(f"原始目录（不计表头）  {catalogue['source']}")
+        lines += ["", *catalogue_lines(catalogue)]
         if catalogue["phrase"]:
             lines.append(f"首轮分组检索  {_clean(catalogue['phrase'])}")
         if evidence.get("weak_matches"):
@@ -146,7 +167,7 @@ def render_brief(result: dict[str, Any]) -> str:
             lines.append(f"[{by_url[item['url']]}] {_clean(item['field'])}  {_clean(item['value'])}"
                          f"  字符 {item['start']}–{item['end']}")
     if evidence["direct"]:
-        basis = {"verified_version": "版本已核实", "repository_name": "仓库名相符", "title_only": "标题相符"}
+        basis = {"verified_version": "已核实摘要页版本（未读取 PDF 全文）", "repository_name": "仓库名相符", "title_only": "标题相符"}
         lines += ["", "目标核对"]
         for hit in evidence["direct"]:
             lines.append(f"[{by_url[hit['url']]}] {basis[hit['basis']]}  {_clean(hit['url'])}")
@@ -179,6 +200,9 @@ def render_brief(result: dict[str, Any]) -> str:
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
+            "title_not_resolved": "本机没有可核的题名译法",
+            "no_catalogue_record": "该目录没有同名记录",
+            "no_verified_catalogue_match": "本目录中没有核实满足全部条件的记录",
             "catalogue_unavailable": "本机公开目录不可用",
             "ambiguous_catalogue_records": "同一查询匹配多条馆藏，尚未确定具体对象",
             "fts5_unavailable": "此环境缺少段落检索组件 FTS5"}
