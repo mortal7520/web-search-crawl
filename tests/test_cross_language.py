@@ -156,3 +156,12 @@ def test_heading_does_not_hide_nested_catalogue_fields(text):
 
     item, = identifiers(dict(url=RECORDS[0], markdown=text))
     assert text[item["start"]:item["end"]] == item["value"] == "1920.391"
+
+
+@pytest.mark.parametrize("value", ["**1920.391**", "#1920.391"])
+def test_catalogue_value_is_not_a_label(value):
+    from wsc.search.aliases import identifiers
+
+    text = "## Reference Number\n\n" + value
+    item, = identifiers(dict(url=RECORDS[0], markdown=text))
+    assert text[item["start"]:item["end"]] == item["value"] == value.strip("*")
