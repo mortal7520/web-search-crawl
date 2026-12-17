@@ -44,7 +44,7 @@ def test_title_and_artist_hold_together_when_web_results_are_namesakes(installed
 
     def web(query, **kw):
         queries.append(query)
-        return dict(ok=True, results=[dict(url="https://example.org/soda")])
+        return dict(ok=True, results=[dict(url="https://example.org/soda", title="Sky (soft drink)")])
 
     monkeypatch.setattr(dr, "federated_search", web)
     monkeypatch.setattr(dr, "fetch", lambda url, **kw: Page(
@@ -54,6 +54,7 @@ def test_title_and_artist_hold_together_when_web_results_are_namesakes(installed
     hit, = out["evidence"]["catalogue"]["records"]
     assert hit["artist"] == "René Couleur" and hit["basis"] == "title_and_artist"
     assert not out["evidence"]["direct"]
+    assert not out["fetched"] and out["evidence"]["weak_matches"] == ["https://example.org/soda"]
     assert "B.9" in research("Cold Sky Rene Couleur", brief=True)
     for s in ["Cold Sky Joan", "Cold Sky 2003", "Cold Sky OR Sky", "Cold Sky -Rain", "Sky Cold"]:
         assert not cat.lookup(s, 6)
@@ -76,3 +77,16 @@ def test_bad_update_does_not_replace_installed_records(installed):
     assert len(cat.lookup("Cold Sky", 6)["records"]) == 2
     cat._INDEX.write_bytes(b"corrupt")
     assert cat.lookup("Cold Sky", 6) == {"error": "catalogue_unavailable"}
+
+
+def test_stronger_late_evidence_revives_a_weak_candidate(installed, monkeypatch):
+    url = "https://example.org/archive"
+    record = "https://www.moma.org/collection/works/34"
+    batches = iter([[dict(url=url, title="Sky")],
+                    [dict(url=url, title="Cold Sky"), dict(url=record, title="Museum")]])
+    monkeypatch.setattr(dr, "federated_search", lambda *args, **kw: dict(ok=True, results=next(batches)))
+    from wsc.kernel.models import Page
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown="Cold Sky"))
+    result = dr.deep_research("Cold Sky Rene Couleur")
+    assert [r["fetched"] for r in result["rounds"]] == [0, 2]
+    assert "weak_matches" not in result["evidence"]

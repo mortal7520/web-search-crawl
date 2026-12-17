@@ -338,7 +338,6 @@ def deep_research(
         return {"ok": False, "error": "invalid_target", "schema_version": schema_version}
     if target and arxiv_version(q):
         return {"ok": False, "error": "conflicting_version", "schema_version": schema_version}
-    task = Observation(q, target=target, platform=platform)
     version = (arxiv_version(q) if not target and platform == "web" and int(schema_version) > 1
                and limit > 0 and is_module_enabled("search_oss") else "")
     round_logs: list[dict[str, Any]] = []
@@ -357,6 +356,7 @@ def deep_research(
 
     catalogue = (lookup(title_query, limit) if title_query and fetch_budget and not version
                  and is_module_enabled("search_oss") else {})
+    task = Observation(q, target=target, platform=platform, catalogue=catalogue)
     if catalogue.get("phrase"):
         # Only regroup words the user already provided. Never send catalogue
         # text or an identifier learned from the record to a provider.

@@ -122,6 +122,8 @@ def render_brief(result: dict[str, Any]) -> str:
         lines.append(f"原始目录（不计表头）  {catalogue['source']}")
         if catalogue["phrase"]:
             lines.append(f"首轮分组检索  {_clean(catalogue['phrase'])}")
+        if evidence.get("weak_matches"):
+            lines.append(f"另有 {len(evidence['weak_matches'])} 条候选与提问重合不足两个词，保留地址，未读取。")
     for turn in result["rounds"][1:]:
         if not turn["reused"]:
             lines.append(f"补查词  {_clean(turn['query'])}")

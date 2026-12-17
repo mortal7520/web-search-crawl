@@ -45,9 +45,12 @@ def _record_candidate(hit: dict, question: str) -> bool:
 class Observation:
     """One research request, no cross-task state, no implicit link traversal."""
 
-    def __init__(self, query: str, *, target: str = "", platform: str = "web"):
+    def __init__(self, query: str, *, target: str = "", platform: str = "web",
+                 catalogue: dict | None = None):
         self.title = requested_title(target or query)
         self.question = query
+        self.catalogue = catalogue or {}
+        self.deferred: set[str] = set()
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
         self.passage_error = ""
@@ -74,7 +77,22 @@ class Observation:
     def offer(self, hit: dict[str, Any], query: str, rank: int, turn: int) -> None:
         url = str(hit["url"])
         sources = hit.get("sources") or ([hit["source"]] if hit.get("source") else [])
+        eligible = url in self.discovery and url not in self.deferred
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
+        if self.catalogue.get("records"):
+            # Keep weak matches visible, but do not read a dictionary entry for
+            # one word of a known multi-word name. A later, stronger hit can revive it.
+            terms = set(_terms(self.question))
+            sample = f"{hit.get('title', '')} {hit.get('snippet', '')}"
+            record = any(url.rstrip("/") == "https://www.moma.org/collection/works/" + row["object_id"]
+                         for row in self.catalogue["records"])
+            if record:
+                self.records.add(url)
+            elif (len(terms) > 1 and sample.strip() and len(terms.intersection(_terms(sample))) < 2
+                  and not eligible):
+                self.deferred.add(url)
+                return
+            self.deferred.discard(url)
         if self._matches(url, str(hit.get("title") or "")):
             self.targets.add(url)
         if self.platform == "web" and not self.target and _record_candidate(hit, self.question):
@@ -88,7 +106,7 @@ class Observation:
                                               "reason": "matching_snippet", "alternative_to": url})
 
     def remaining(self) -> list[str]:
-        return [u for u in self.discovery if candidate_key(u) not in self.seen]
+        return [u for u in self.discovery if candidate_key(u) not in self.seen and u not in self.deferred]
 
     def batches(self, fresh: list[str], cap: int):
         """Keep the last choice open only when there is competition for it."""
@@ -99,7 +117,8 @@ class Observation:
 
     def plan(self, fresh: list[str], cap: int, *, reserved: bool = False) -> list[str]:
         """Protect one exact lead, then a corroborating path, then breadth."""
-        pending = dict.fromkeys(u for u in [*fresh, *self.discovery] if candidate_key(u) not in self.seen)
+        pending = dict.fromkeys(u for u in [*fresh, *self.discovery]
+                                if candidate_key(u) not in self.seen and u not in self.deferred)
         chosen: list[str] = []
         providers = self.attempted
 
@@ -237,6 +256,8 @@ class Observation:
                 else "name_matched" if self.target and direct
                 else "budget_reached" if unread else "no_more_candidates")
         evidence = {"direct": direct, "related": related, "gaps": gaps, "unread": unread, "stop": stop}
+        if self.deferred:
+            evidence["weak_matches"] = [url for url in self.discovery if url in self.deferred]
         if self.target:
             evidence["target"] = self.target
         # Keep both ends and the actual passage. The relationship is a lead,
