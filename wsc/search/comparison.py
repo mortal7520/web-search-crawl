@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 from itertools import combinations, islice
 
@@ -17,6 +18,11 @@ _MAX_TOKENS = 1800
 
 def _sample(text: str) -> tuple[list, bool]:
     matches = list(islice(_TOKEN.finditer(text), _MAX_TOKENS + 1))
+    # Bound the number of equal-token index pairs without silently treating
+    # frequent words as junk. Cauchy-Schwarz bounds each pair of samples.
+    counts = Counter(m[0] for m in matches)
+    if sum(n*n for n in counts.values()) > 100_000:
+        return matches[:300], True
     return matches[:_MAX_TOKENS], len(matches) > _MAX_TOKENS
 
 
@@ -29,7 +35,7 @@ def _align(left: list, right: list, terms: list[str]) -> dict | None:
     """Point to one shared stretch and one nearby difference. Never merge by similarity."""
     if not left or not right:
         return None
-    seq = SequenceMatcher(None, [m[0] for m in left], [m[0] for m in right])
+    seq = SequenceMatcher(None, [m[0] for m in left], [m[0] for m in right], autojunk=False)
     block = max(seq.get_matching_blocks(), key=lambda b: b.size)
     a, b, n = block
     if n < 12:
@@ -41,22 +47,81 @@ def _align(left: list, right: list, terms: list[str]) -> dict | None:
     # Prefer changes surrounded by common text. A new header/footer alone
     # does not establish a revision. Offsets refer to the unmodified extract.
     best = None
-    for tag, i, j, k, l in seq.get_opcodes():
-        if tag == "equal" or not i or not k or j == len(left) or l == len(right):
+    ops = seq.get_opcodes()
+    for ix, (tag, i, j, k, l) in enumerate(ops):
+        if tag == "equal" or ix == 0 or ix == len(ops)-1 or max(j-i, l-k) > 20:
             continue
-        if max(j-i, l-k) > 48:
+        # Ignore unrelated stretches between tiny, incidental word matches.
+        flanks = i - ops[ix-1][1], ops[ix+1][2] - j
+        if min(flanks) < 3 or max(flanks) < 12:
             continue
         spans = [_span(left, i, j), _span(right, k, l)]
+        if any(end-start > 96 for start, end in spans):
+            continue
         contexts = []
         for tokens, (start, end) in zip((left, right), spans, strict=True):
             text = tokens[0].string
-            contexts.append(text[max(0, start-32):min(end+32, start+96)])
+            lo = max(text.rfind("\n", max(0, start-48), start)+1, start-48)
+            contexts.append(text[lo:min(end+72, start+128)])
+        if any("](" in c or "://" in c for c in contexts):
+            continue
         local = " ".join(contexts).casefold()
         score = (sum(term in local for term in terms), tag == "replace", -(j-i+l-k))
         if best is None or score > best:
             best = score
             item["difference"] = spans
     return item
+
+
+def _focus(text: str, terms: list[str]) -> dict:
+    """Locate query-bearing sentences even after long, unrelated preliminaries."""
+    lines = {}
+    if not terms:
+        return lines
+    for m in re.finditer(r"[^\n]+", text[:96000]):
+        if not 48 <= len(m[0]) <= 720 or "](" in m[0] or "://" in m[0]:
+            continue
+        lower = m[0].casefold()
+        score = sum(term in lower for term in terms)
+        if not score:
+            continue
+        tokens = list(_TOKEN.finditer(text, m.start(), m.end()))
+        if not 12 <= len(tokens) <= 300:
+            continue
+        key = tuple(t[0] for t in tokens[:3] + tokens[-3:])
+        # Ambiguous anchors cannot identify the corresponding line.
+        lines[key] = None if key in lines else (score, tokens)
+    return {k: v for k, v in lines.items() if v}
+
+
+def _focused_pair(left: dict, right: dict, terms: list[str]) -> dict | None:
+    keys = [k for k in left if k in right]
+    keys.sort(key=lambda k: left[k][0] + right[k][0], reverse=True)
+    for key in keys[:12]:
+        a, b = left[key][1], right[key][1]
+        if [m[0] for m in a] == [m[0] for m in b]:
+            continue
+        found = _align(a, b, terms)
+        if found and "difference" in found:
+            return found
+    return None
+
+
+def _coverage(pages: list[dict], terms: list[str]) -> list[dict]:
+    """Show which retrieved texts contain a query string, without interpreting absence."""
+    if len(pages) > _MAX_TEXTS:
+        return []
+    matches = {term: [] for term in terms}
+    for index, page in enumerate(pages, 1):
+        text = page["markdown"].casefold()
+        for term in matches:
+            if term in text:
+                matches[term].append(index)
+    groups = {}
+    for term, ids in matches.items():
+        if ids and len(ids) < len(pages):
+            groups.setdefault(tuple(ids), []).append(term)
+    return [{"terms": words, "citations": list(ids)} for ids, words in groups.items()]
 
 
 def compare_sources(pages: list[dict], terms: list[str]) -> dict:
@@ -71,16 +136,18 @@ def compare_sources(pages: list[dict], terms: list[str]) -> dict:
     pairs = []
     skipped = [g["citations"][0] for g in groups[_MAX_TEXTS:]]
     clipped = []
-    samples = {}
+    samples, focus = {}, {}
     if len(groups) > 1:
         for g in groups[:_MAX_TEXTS]:
             i = g["citations"][0]
-            samples[i], partial = _sample(pages[i-1]["markdown"])
+            text = pages[i-1]["markdown"]
+            samples[i], partial = _sample(text)
+            focus[i] = _focus(text, terms) if partial else {}
             if partial:
                 clipped.append(i)
     safe = {}
     for i, j in combinations(samples, 2):
-        pair = _align(samples[i], samples[j], terms)
+        pair = _focused_pair(focus[i], focus[j], terms) or _align(samples[i], samples[j], terms)
         if not pair:
             continue
         if "difference" in pair:
@@ -89,9 +156,10 @@ def compare_sources(pages: list[dict], terms: list[str]) -> dict:
                 text = pages[index-1]["markdown"]
                 if index not in safe:
                     safe[index] = scrub_credentials(text) == text
-                lo, hi = max(0, start-32), min(len(text), end+32, start+96)
-                excerpts.append({"start": lo, "end": hi, "excerpt": text[lo:hi]} if safe[index] else None)
+                lo, hi = max(0, start-32), min(len(text), end+72, start+128)
+                excerpts.append({"start": lo, "end": hi, "excerpt": text[lo:hi],
+                                 "value": text[start:end]} if safe[index] else None)
             pair["contexts"] = excerpts
         pairs.append({"citations": [i, j], **pair})
     return {"groups": groups, "overlaps": pairs, "partial": clipped, "not_aligned": skipped,
-            "independence": "unverified"}
+            "independence": "unverified", "query_strings": _coverage(pages, terms) if pairs else []}

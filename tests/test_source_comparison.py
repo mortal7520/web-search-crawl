@@ -32,7 +32,11 @@ def test_real_search_path_keeps_revisions_and_offsets(monkeypatch):
     assert pair["citations"] == [1, 3] and result["independence"] == "unverified"
     for i, (a, b), term in zip([0, 2], pair["difference"], ["120", "12"], strict=True):
         assert texts[i][a:b] == term
-    assert "提取文本完全相同" in research("东岸", rounds=1, brief=True)
+    view = research("东岸", rounds=1, brief=True)
+    assert "提取文本完全相同" in view and "上下文" in view
+    for (a, b), ctx, term in zip(pair["difference"], pair["contexts"], ["120", "12"], strict=True):
+        assert ctx["value"] == term and f"差异 {a}–{b}  {term}" in view
+        assert f"上下文 {ctx['start']}–{ctx['end']}" in view
     assert "evidence" not in json.loads(research("东岸", schema_version=1))
 
 
@@ -44,11 +48,31 @@ def test_full_text_not_preview_and_limited_alignment():
     assert not any("difference" in p for p in result["overlaps"])
 
 
+def test_recurring_words_still_align_after_a_different_first_character():
+    body = "早间值班人员记录所有班次客流数量并在结束后提交汇总。" * 15
+    pair, = compare_sources([dict(markdown=c + body) for c in "甲乙"], [])["overlaps"]
+    assert pair["shared"] == [(1, 391), (1, 391)]
+    assert "difference" not in pair
+
+
+def test_late_version_change_beats_link_churn():
+    line = "Updated in release 4.2.1: The exported table now contains one entry per station, including those with no data."
+    base = "[manual](https://docs.example.org/4.2/source)\n" + ("method " * 2000) + "\n" + line
+    newer = base.replace("4.2.1:", "4.3:").replace("4.2/source", "4.3/source")
+    result = compare_sources([dict(markdown=base), dict(markdown=newer)], ["station", "entry"])
+    pair, = result["overlaps"]
+    assert result["partial"] == [1, 2]
+    assert all(a > 6000 for a, _ in pair["difference"])
+    assert "4.2.1" in pair["contexts"][0]["excerpt"] and "4.3" in pair["contexts"][1]["excerpt"]
+
+
 def test_sensitive_context_and_short_matching_headlines():
     texts = [dict(markdown=BODY + " Bearer " + "a"*16),
              dict(markdown=BODY.replace("120", "22")), dict(markdown=BODY[:11])]
     pair, = compare_sources(texts, [])["overlaps"]
     assert pair["contexts"][0] is None and pair["contexts"][1]["excerpt"]
+    assert compare_sources(texts, ["东岸", "西岸"])["query_strings"] == [
+        {"terms": ["东岸", "西岸"], "citations": [1, 2]}]
 
 
 def test_source_pool_is_closed_even_for_empty_or_conflicting_requests(monkeypatch):

@@ -134,19 +134,25 @@ def _comparison_lines(data: dict) -> list[str]:
         if len(group["citations"]) > 1:
             refs = " ".join(f"[{i}]" for i in group["citations"])
             lines.append(f"{refs} 提取文本完全相同（{group['chars']} 字符），按一份看。")
+    for row in data.get("query_strings", [])[:3]:
+        refs = " ".join(f"[{i}]" for i in row["citations"])
+        words = "、".join(_clean(word) for word in row["terms"][:5])
+        lines.append(f"检索字串「{words}」只见于 {refs}（忽略大小写，可能含链接）。")
     for pair in data["overlaps"][:4]:
         first, second = pair["citations"]
         (a, b), (c, d) = pair["shared"]
         lines.append(f"[{first}] 字符 {a}–{b} 与 [{second}] 字符 {c}–{d} 有共同片段（忽略分词间空白）。")
         if "difference" in pair:
-            lines.append("两文有差异，需核对上下文和版本先后。")
+            lines.append("相同上下文中的文字差异，先后关系待核。")
             for i, (start, end), ctx in zip(pair["citations"], pair["difference"], pair["contexts"], strict=True):
-                value = _clean(ctx["excerpt"]) if ctx else "仅显示位置"
+                value = (_clean(ctx["value"]) if start < end else "此处无对应文字") if ctx else "仅显示位置"
                 lines.append(f"[{i}] 差异 {start}–{end}  {value}")
+                if ctx:
+                    lines.append(f"    上下文 {ctx['start']}–{ctx['end']}  {_clean(ctx['excerpt'])}")
     if len(data["overlaps"]) > 4:
         lines.append("其余共同片段见 JSON 的 evidence.source_comparison。")
     if data["partial"] or data["not_aligned"]:
-        lines.append("片段比对只覆盖前 8 份不同文本的开头各 1800 个词元，未列出不代表没有重复。")
+        lines.append("片段比对限前 8 份不同文本，检查开头及长文前 96000 字符中与问题相关的部分行，可能漏掉其他差异。")
     return lines
 
 
