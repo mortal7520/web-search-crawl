@@ -8,6 +8,57 @@ from difflib import SequenceMatcher
 from itertools import combinations, islice
 
 from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.standards import Standard
+
+
+_REFERENCE = re.compile(
+    r"(?i)(?:\bRFC[ -]?([1-9][0-9]{0,4})\b[ ,]*(?:section\s+|§\s*)"
+    r"|https://www\.rfc-editor\.org/rfc/rfc([1-9][0-9]{0,4})(?:\.html)?#section-)"
+    r"([1-9][0-9]{0,4}(?:\.[0-9]{1,4}){0,7})(?!\w|\.\d)"
+    r"|\b(?:doi:\s*|https://doi\.org/)(10\.[0-9]{4,9}/[-._;/a-z0-9]{1,128})(?=$|[\s\])>,])"
+    r"|\barxiv:\s*([0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}(?:v[1-9][0-9]{0,4})?)(?!\w)")
+
+
+def shared_references(pages, groups):
+    """Literal references in distinct extracts. Never infer copying or follow an address."""
+    references = {}
+    by_url = {page.get("url"): i for i, page in enumerate(pages, 1)}
+    for group in groups:
+        i = group["citations"][0]
+        text = pages[i-1]["markdown"]
+        for match in islice(_REFERENCE.finditer(text[:96000]), 96):
+            if match[4]:
+                key = ("doi", match[4].rstrip(".").lower())
+            elif match[5]:
+                key = ("arXiv", match[5].lower())
+            else:
+                key = ("RFC", match[1] or match[2], match[3])
+            references.setdefault(key, {}).setdefault(i, dict(citation=i, start=match.start(), end=match.end(),
+                                                             excerpt=scrub_credentials(match[0])))
+    rows = []
+    for key, points in references.items():
+        if len(points) < 2:
+            continue
+        row = dict(identifier=" ".join(key), mentions=list(points.values()))
+        if key[0] == "RFC":
+            standard = Standard(*key[1:])
+            index = by_url.get(standard.url)
+            if index and index not in points:
+                page = pages[index-1]
+                if (page.get("meta") or {}).get("final_url") == standard.url:
+                    proof = standard.locate(page["markdown"])
+                    if "error" not in proof:
+                        row["source"] = dict(citation=index, **proof)
+                        for paragraph in re.finditer(r"[^\n]+(?:\n[^\n]+)*", proof["excerpt"]):
+                            if re.search(r"\b(?:SHOULD|MUST)\s+NOT\b", paragraph[0]):
+                                start = proof["start"] + paragraph.start()
+                                row["qualification"] = dict(start=start, end=start+len(paragraph[0]),
+                                                            excerpt=paragraph[0])
+                                break
+        rows.append(row)
+        if len(rows) == 12:
+            break
+    return rows
 
 # Preserve case, punctuation, digits and negation. Align Han characters without
 # a dictionary. Only whitespace BETWEEN tokens is ignored for local alignment.
@@ -171,4 +222,5 @@ def compare_sources(pages: list[dict], terms: list[str]) -> dict:
             pair["contexts"] = excerpts
         pairs.append({"citations": [i, j], **pair})
     return {"groups": groups, "overlaps": pairs, "partial": clipped, "not_aligned": skipped,
+            "shared_references": shared_references(pages, groups),
             "independence": "unverified", "query_strings": _coverage(pages, terms, groups) if terms and len(groups) > 1 else []}

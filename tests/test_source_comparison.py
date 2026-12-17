@@ -12,6 +12,59 @@ from wsc.search.comparison import compare_sources
 from wsc.surfaces.mcp_search import research
 
 dr = importlib.import_module("wsc.search.deep_research")
+
+
+def test_shared_work_mentions_do_not_merge_editions_or_count_repeated_text():
+    a = "One doi:10.1234/ABC arXiv:2303.01234v1 RFC 80 section 2.4"
+    b = "Two https://doi.org/10.1234/abc arXiv:2303.01234v2 RFC 80 section 2.40"
+    refs = compare_sources([dict(markdown=s) for s in (a, a, b)], [])["shared_references"]
+    assert [r["identifier"] for r in refs] == ["doi 10.1234/abc"]
+    assert [p["citation"] for p in refs[0]["mentions"]] == [1, 3]
+    for p in refs[0]["mentions"]:
+        assert (a, a, b)[p["citation"]-1][p["start"]:p["end"]] == p["excerpt"]
+
+
+@pytest.mark.parametrize("mode", ["ok", "wrong", "denied", "redirected"])
+def test_two_accounts_refer_to_same_normative_section(monkeypatch, mode):
+    root = "https://www.rfc-editor.org/rfc/rfc4321"
+    a, b = "https://reports.example.org/a", "https://other.example.org/b"
+    hits = [dict(url=u, source="demo") for u in (a, b, root+".pdf")]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=hits))
+    paragraph = "   Readers SHOULD NOT assume the default unless explicitly permitted."
+    text = "Request for Comments: " + ("1234" if mode == "wrong" else "4321")
+    text += "\n\n3.2.  Limits\n\n" + paragraph + "\n\n3.3.  More\n\nOther."
+
+    def read(url, **opts):
+        assert opts["respect_robots"]
+        if url == root+".txt" and mode == "denied":
+            return Page(url=url, status=451, error="robots")
+        body = {a: "See RFC 4321 section 3.2 for defaults.",
+                b: f"Check the [defaults]({root}#section-3.2-1).", root+".txt": text}[url]
+        final = root+".html" if mode == "redirected" and url == root+".txt" else url
+        return Page(url=url, markdown=body, status=200, meta={"final_url":final})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research("defaults RFC 4321", rounds=1, max_fetch=3)
+    row, = result["evidence"]["source_comparison"]["shared_references"]
+    assert result["evidence"]["assessment"]["reads"] == 3
+    assert row["identifier"] == "RFC 4321 3.2"
+    if mode != "ok":
+        assert "source" not in row
+        return
+    note = row["qualification"]
+    assert text[note["start"]:note["end"]] == paragraph == note["excerpt"]
+    assert result["citations"][row["source"]["citation"]-1]["url"] == root+".txt"
+
+
+def test_edition_route_leaves_explicit_formats_domains_and_mixed_ids_untouched():
+    from wsc.search.standards import text_edition
+    rows = [{"url": "https://www.rfc-editor.org/rfc/rfc1234.pdf"}]
+    for q in ("RFC 1234 PDF", "RFC 1234 RFC 4321", "site:other.test RFC 1234", "RFC 4321"):
+        assert text_edition(q, rows) is rows
+    fake = [{"url": "https://www.rfc-editor.org.example/rfc/rfc1234.html"}]
+    assert text_edition("RFC 1234", fake) is fake
+
+
 BASE = "https://reports.example.org/"
 SOURCES = [BASE + "a", "https://other.example.org/b", BASE + "c"]
 BODY = ("首次调查覆盖多个片区。记录来自港口的人工巡查和车辆通行计数。"

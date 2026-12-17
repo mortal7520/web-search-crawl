@@ -15,6 +15,24 @@ _HEADING = re.compile(rf"^({_NUMBER}|Appendix [A-Z](?:\.[0-9]+)*)\.[ \t]+(\S[^\r
 REGISTRY = "https://www.iana.org/assignments/http-status-codes/http-status-codes-1.csv"
 
 
+def text_edition(query, hits):
+    """Prefer an RFC Editor text edition over sibling formats, never a page-supplied host."""
+    if not re.fullmatch(r"[\w ?？]+", query) or re.search(r"(?i)\b(?:pdf|html|not|or|and)\b|不要|排除|除了", query):
+        return hits
+    ids = re.findall(r"(?i)\bRFC[ ]?([1-9][0-9]{0,4})\b", query)
+    if len(ids) != 1:
+        return hits
+    root = f"https://www.rfc-editor.org/rfc/rfc{ids[0]}"
+    formats = {root + ext for ext in ("", ".html", ".pdf", ".txt")}
+    matching = [hit for hit in hits if hit.get("url") in formats]
+    if not matching:
+        return hits
+    first = matching[0]
+    return [dict(url=root + ".txt", source="firstparty:rfc", edition_of=first["url"]),
+            *(hit for hit in hits if hit.get("url") not in formats),
+            *(hit for hit in matching if hit["url"] != root + ".txt")]
+
+
 def status_hint(query):
     """Use the local HTTP vocabulary for routing only. Never search the registry with user text."""
     if (len(query) > 300 or not re.search(r"(?i)(?<![a-z])https?(?![a-z])|网页|服务器|响应|状态码|接口|浏览器", query)

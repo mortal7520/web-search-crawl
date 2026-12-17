@@ -740,6 +740,14 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
     if req.sites:
         hits = [hit for hit in hits if _in_scope(hit.get("url", ""), req.sites)]
     run.hits.extend(hits)
+    ranks = {}
+    if (step.action == "discover" and req.platform == "web" and not req.legacy and not req.target
+            and not req.sources and not req.terms and not req.sites and cap > 0):
+        reordered = standards.text_edition(task.question, hits)
+        if reordered is not hits:
+            ranks = {str(hit.get("url")): i for i, hit in enumerate(hits, 1)}
+            ranks[reordered[0]["url"]] = ranks[reordered[0]["edition_of"]]
+            hits = reordered
     fresh = []
     for rank, hit in enumerate(hits, 1):
         url = str(hit.get("url") or "")
@@ -748,7 +756,9 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
                 hit = {**hit, "also_seen_at": [u for u in hit["also_seen_at"]
                                                if isinstance(u, str) and _in_scope(u, scope)
                                                and (not host or directory.manual(u, host))]}
-            task.offer(hit, cur_query, rank, ridx)
+            task.offer(hit, cur_query, ranks.get(url, rank), ridx)
+            if ranks and rank == 1:
+                task.discovery[url]["edition_of"] = hit["edition_of"]
             if req.terms and not req.sources:
                 sample = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"[:2048]
                 hints = [term for term in req.terms if term in sample]

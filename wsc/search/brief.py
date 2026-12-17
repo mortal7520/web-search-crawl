@@ -126,6 +126,14 @@ def catalogue_lines(catalogue: dict) -> list[str]:
 def _comparison_lines(data: dict) -> list[str]:
     groups = data["groups"]
     lines = [f"按本次提取到的文本逐字比较，有 {len(groups)} 份不同文本。独立证据数未核实。"]
+    for row in data.get("shared_references", ())[:4]:
+        refs = " ".join(f"[{p['citation']}]" for p in row["mentions"])
+        lines.append(f"共同引用  {refs} 都提到 {_clean(row['identifier'])}，不能据此算作多次独立验证。")
+        if source := row.get("source"):
+            point = row.get("qualification", source)
+            label = "限制条件节选" if "qualification" in row else "本节开头" if source["partial"] else "本节"
+            lines.append(f"核对原文  [{source['citation']}] 字符 {point['start']}–{point['end']}（{label}）")
+            lines.append(_clean(point["excerpt"]))
     for group in groups:
         if len(group["citations"]) > 1:
             refs = " ".join(f"[{i}]" for i in group["citations"])
