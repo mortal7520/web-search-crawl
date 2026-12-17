@@ -176,3 +176,33 @@ def test_only_link_labels_do_not_trigger_claim_extraction(monkeypatch):
         runner.send(None)
     r = done.value.value["research"]
     assert r["criteria"][0]["state"] == "link_only" and not r["claims"]
+
+
+@pytest.mark.parametrize("purpose", ["compare", "investigate"])
+def test_link_only_is_not_coverage_and_does_not_displace_related_prose(monkeypatch, purpose):
+    label = "[Total hours](/more)"
+    body = "Total processing time is currently under review."
+    pages = {A: label, B: body, C: label + "\n" + body}
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=pages[u], meta={"final_url":u}))
+    d = dr.deep_research("Total", sources=[A, B, C], purpose=purpose, needs=["Total hours"])
+    report = d["research"]
+    c, = report["criteria"]
+    assert c["state"] == "related"
+    assert [(a["citation"], a["excerpt"]) for a in report["anchors"]
+            if a["anchor_id"] in c["anchors"] and a["role"] != "link_label"] == [(2, body), (3, body)]
+    assert "仅链接 " in render_brief(d)
+    if purpose == "compare":
+        assert [c["state"] for c in report["matrix"][0]["cells"]] == ["link_only", "related", "related"]
+
+
+def test_plain_heading_long_destination_and_literal_word_wrap_are_distinct():
+    from wsc.search.aliases import locate_title
+
+    def find(text):
+        return locate_title(text, "Total hours", exact=True, whole=True)
+
+    assert "match" not in find("# Total hours")
+    assert find("Total\nhours are tracked.")["match"] == "soft_wrap"
+    assert find("[Total hours](/" + "x" * 280 + ")")["link_only"]
+    assert find("[Total\nhours](/faq)\n# Total hours")["excerpt"] == "# Total hours"
+    assert find("# Total hours\n\nThe Total\nhours depend on timing.")["match"] == "soft_wrap"

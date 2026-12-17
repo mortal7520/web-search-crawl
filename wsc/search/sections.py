@@ -57,6 +57,16 @@ def link_label_only(raw: str) -> bool:
                 and not any(_visible(parser, row.content) for row in inline))
 
 
+def label_span(text: str, start: int, end: int) -> bool:
+    """A clipped excerpt or proposal can omit the link destination on its own line."""
+    if link_label_only(text[start:end]):
+        return True
+    left = text.rfind("\n", 0, start) + 1
+    right = text.find("\n", end)
+    right = len(text) if right < 0 else right
+    return (left != start or right != end) and link_label_only(text[left:right])
+
+
 def main_heading(text: str) -> dict | None:
     """First top-level H1 and its Markdown span, excluding quoted or fenced examples."""
     sample = text[:16384]

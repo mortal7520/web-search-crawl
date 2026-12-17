@@ -15,7 +15,7 @@ from wsc.search.comparison import compare_full_pair, source_relations
 from wsc.search.criteria import literal_spans
 from wsc.search.decisions import check_contrasts, grounded_connection, matrix
 from wsc.search.providers import _domain
-from wsc.search.sections import link_label_only
+from wsc.search.sections import label_span
 
 if TYPE_CHECKING:
     from wsc.search.observation import EvidenceGraph
@@ -74,7 +74,7 @@ def _anchor(page, point, citation, role):
     if not raw.strip() or raw != point.get("excerpt") or raw != scrub_credentials(raw):
         return
     return dict(citation=citation, start=start, end=end, excerpt=raw,
-                role="link_label" if link_label_only(raw) else role,
+                role="link_label" if point.get("link_only") or label_span(body, start, end) else role,
                 coordinate="extracted_text", anchor_verified=True)
 
 
@@ -121,8 +121,8 @@ class ResearchResult:
                     points.append((point["url"], check["kind"], "", point))
         for term, matches in self.graph.conditions.items():
             points.extend((p["url"], "criterion", term, p) for p in matches)
-            if not matches or self.spec.purpose == "compare":
-                found = {p["url"] for p in matches}
+            found = {p["url"] for p in matches if not p.get("link_only")}
+            if not found or self.spec.purpose == "compare":
                 for url, (_, page) in pages.items():
                     if url in found:
                         continue
@@ -168,7 +168,8 @@ class ResearchResult:
             if term not in self.graph.conditions:
                 exact = [k for k, a in self.graph.anchors.items()
                          if a["citation"] in allowed and a["role"] != "link_label"
-                         and locate_title(a["excerpt"], term, exact=True, whole=True)]
+                         and (match := locate_title(a["excerpt"], term, exact=True, whole=True))
+                         and not match.get("link_only")]
             refs = exact or related.get(term, [])
             links = refs and all(self.graph.anchors[k]["role"] == "link_label" for k in refs)
             self.criteria.append(dict(term=term, origin="user" if term in self.spec.user_needs else "proposal",
@@ -196,7 +197,7 @@ class ResearchResult:
         quote = proposal["quote"]
         excerpt = point["excerpt"]
         offset = excerpt.find(quote)
-        if offset < 0 or excerpt.find(quote, offset + 1) >= 0:
+        if offset < 0 or excerpt.find(quote, offset + 1) >= 0 or label_span(excerpt, offset, offset + len(quote)):
             return False
         start = point["start"] + offset
         citation = point["citation"]

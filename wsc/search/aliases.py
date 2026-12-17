@@ -9,7 +9,7 @@ from markdown_it.helpers import parseLinkDestination
 from selectolax.lexbor import LexborHTMLParser
 
 from wsc.kernel.net_guard import scrub_credentials
-from wsc.search.sections import link_label_only
+from wsc.search.sections import label_span
 
 
 def _article(url: str) -> tuple[str, str] | None:
@@ -123,7 +123,14 @@ def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = Fal
                  whole: bool = False, body_start: int = 0) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
     heading = label = None
-    for pos, end in _mentions(text, title, exact, wrap=wrap):
+    def matches():
+        yield from _mentions(text, title, exact, wrap=wrap)
+        if exact and not wrap and re.fullmatch(r"\S+(?: \S+)+", title):
+            for a, b in _mentions(text, title, True, wrap=True):
+                if "\n" in text[a:b]:
+                    yield a, b
+
+    for pos, end in matches():
         if whole:
             # Whole identifier checks must not break exact fragment searches
             # or require spaces between a Chinese sentence and a Latin name.
@@ -134,18 +141,16 @@ def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = Fal
         stop = text.find("\n", end)
         stop = min(stop if stop >= 0 else len(text), end + 150)
         point = {"start": start, "end": stop, "excerpt": scrub_credentials(text[start:stop])}
-        if wrap:
+        if "\n" in text[pos:end]:
             point["match"] = "soft_wrap"
         if whole:
-            if link_label_only(point["excerpt"]):
+            if label_span(text, start, stop):
                 label = label or {**point, "link_only": True}
                 continue
             if start < body_start or point["excerpt"].lstrip().startswith("#"):
                 heading = heading or point
                 continue
         return point
-    if exact and not wrap and re.fullmatch(r"\S+(?: \S+)+", title):
-        return locate_title(text, title, exact=True, wrap=True, whole=whole, body_start=body_start) or heading or label
     return heading or label
 
 

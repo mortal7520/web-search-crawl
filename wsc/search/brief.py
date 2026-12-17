@@ -8,7 +8,7 @@ from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.criteria import literal_spans
-from wsc.search.sections import locate, terms as _terms
+from wsc.search.sections import label_span, locate, terms as _terms
 
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
@@ -56,7 +56,7 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
             hits = ranked(words)
             if not hits:
                 return None
-            start, end = spans[hits[0]]
+            start, end = next((spans[i] for i in hits if not label_span(text, *spans[i])), spans[hits[0]])
             raw = text[start:end]
             tokens = dict.fromkeys(_terms(raw))
             result = {"start": start, "end": end, "excerpt": scrub_credentials(raw),
@@ -732,7 +732,8 @@ def _research_lines(report):
             keys = [*check["anchors"], *check.get("nearby", ())]
             for key in keys if report.get("matrix") else keys[:2]:
                 a = anchors[key]
-                tag = "仅相关 " if key in check.get("nearby", ()) else ""
+                tag = ("仅链接 " if a["role"] == "link_label" else
+                       "仅相关 " if key in check.get("nearby", ()) else "")
                 lines.append(f"    {tag}{key} [{a['citation']}] 字符 {a['start']}–{a['end']}  {_clean(a['excerpt'])[:420]}")
     inputs = report["reads"]["inputs"]
     if any("same_as" in item or item["state"] != "cited" for item in inputs):
