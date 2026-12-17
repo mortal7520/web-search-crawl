@@ -529,9 +529,13 @@ def deep_research(
                 cur_query = q
                 if (ridx == 1 and fetch_budget and name in q.split()
                         and re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]{2,99}", name)
-                        and all(t == name or t.isalpha() for t in q.split())
-                        and not any(repository_matches(u, name) for u in task.discovery)):
-                    references = [u for u in task.links if repository_matches(u, name)]
+                        and all(t == name or t.isalpha() for t in q.split())):
+                    # Compare individual GitHub routes. A different owner may
+                    # be the missing upstream even if a namesake was read.
+                    known = {u.rstrip("/").casefold() for u in (*task.discovery, *task.seen)
+                             if repository_matches(u, name)}
+                    references = [u for u in task.links if repository_matches(u, name)
+                                  and u.rstrip("/").casefold() not in known]
                     if references:
                         linked_name = name
                         cur_query = f"{name} in:name"

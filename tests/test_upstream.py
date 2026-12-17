@@ -99,10 +99,16 @@ def test_linked_namesake_requires_second_hit_and_read(gh, monkeypatch, indexed):
 def test_non_fork_alternatives_survive_full_primary(gh, primary):
     calls, replies = gh
     replies[:] = [primary, [ROOT, "other/InkMill"]]
-    rows = providers.search_github(QUERY, 2)
+    limit = 2 if primary[0].startswith("fork/") else 3
+    rows = providers.search_github(QUERY, limit)
     assert len(calls) == 2
-    assert [r["title"] for r in rows] == [ROOT, "other/InkMill"]
-    assert all(r["repo_match"] == "name" for r in rows)
+    assert [r["title"] for r in rows if r.get("repo_match")] == [ROOT, "other/InkMill"]
+
+
+def test_keep_an_original_hit_when_namesakes_overflow(gh):
+    _, replies = gh
+    replies[:] = [[WRAPPER, "others/inkmill-sdk"], [ROOT, "other/InkMill"]]
+    assert [r["title"] for r in providers.search_github(QUERY, 2)] == [ROOT, WRAPPER]
 
 
 def test_readme_can_reveal_the_project_family(gh):
@@ -143,3 +149,26 @@ def test_do_not_drop_a_version_to_follow_a_link(gh, monkeypatch):
     monkeypatch.setattr(dr, "fetch", read)
     dr.deep_research(QUERY + " v2.1", platform="github", max_fetch=1)
     assert all("v2.1" in cmd for cmd, _ in calls)
+
+
+def test_wrong_namesake_does_not_block_corroborated_project(gh, monkeypatch):
+    calls, replies = gh
+    replies[:] = [[WRAPPER, "other/InkMill"], [ROOT]]
+    reads = []
+
+    def read(url, **kw):
+        reads.append(url)
+        link = BASE + ROOT
+        return Page(url=url, status=200, markdown=f"Paper conversion uses [InkMill]({link})",
+                    links=[link] if url.endswith(WRAPPER) else [], meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    data = dr.deep_research(QUERY, platform="github", max_fetch=2)
+    assert BASE + ROOT in reads and calls[-1][0][-1] == "in:name"
+    assert data["evidence"]["discoveries"][0]["to"] == BASE + ROOT
+
+
+def test_ambiguous_families_do_not_prove_a_transfer():
+    hits = [{"url": BASE + name, "source": "gh_cli"} for name in
+            [ROOT, "other/InkMill", "authors/InkMill-py", "other/InkMill-rs"]]
+    assert not dr._linked_projects(hits, "InkMill", [BASE + "legacy/InkMill"])

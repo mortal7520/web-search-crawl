@@ -217,7 +217,7 @@ def render_brief(result: dict[str, Any]) -> str:
                 route = "已读页面链接与仓库搜索均指向"
             elif how["repo_match"] == "same_owner_family":
                 route = "同一账号另有相似仓库名，找到"
-                for url in how["unresolved_links"]:
+                for url in how.get("unresolved_links", ()):
                     lines.append(f"原文另指向 {_clean(url)}，与 [{c['index']}] 的地址关系未核实。")
             flag = "，标为 fork" if how.get("is_fork") else ""
             lines.append(f"[{c['index']}] {route}同名候选 {_clean(c['input_url'])}{flag}，上游身份待核。")
