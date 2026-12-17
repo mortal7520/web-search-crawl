@@ -20,35 +20,70 @@ def literal_spans(assessment, *, include_candidates=False):
     return spans.values()
 
 
+_QUOTED = r'“[^\r\n“”]*”|"[^\r\n"]*"'
+_CONTROL = r"(?:请)?(?:帮我)?"
+_DOMAIN = r"[\w.-]+\.[\w-]+"
+_BODY = r"(?:正文|同一页)(?:中|里|内)?(?:必须|需要|要|得)(?:同时)?(?:包含|出现|有)"
+_DIGITS = "零一二三四五六七八九十"
+
+
+def _clauses(text: str):
+    """Keep separators on topical clauses and never interpret controls inside quotes."""
+    start, sep = 0, ""
+    for token in re.finditer(rf'{_QUOTED}|[,，;；]', text):
+        if token[0][0] in '“"':
+            continue
+        yield sep, text[start:token.start()]
+        start, sep = token.end(), token[0]
+    yield sep, text[start:]
+
+
 def request_limits(text: str) -> tuple[str, str, int | None, tuple[str, ...]]:
-    """Separate explicit controls from the user's topic. Never guess a domain or a budget."""
-    host, ceiling = "", None
-    budget = re.search(r"[,，;；]\s*(?:总共|一共)?最多(?:读取|读)\s*([0-9]{1,6})\s*页[。.]?$", text)
-    if budget:
-        ceiling = int(budget[1])
-        text = text[:budget.start()].strip()
-    # Do not interpret a quoted example, URL path, or a list as a single host.
-    prefix = re.match(r"^(?:请)?(?:帮我)?只在\s*([\w.-]+\.[\w-]+?)\s*(?:搜索|查询|查找|查|找|搜)(?:一下)?[：:\s]*", text)
-    if prefix:
-        host = prefix[1].lower()
-        text = text[prefix.end():].strip()
-        if re.search(r"(?i)(?:^|\s)site:", text):
+    """Consume whole controls in any order. Preserve all other query text."""
+    host, ceiling, terms, topic = "", None, (), ""
+    for sep, raw in _clauses(text):
+        clause = raw.strip()
+        budget = re.match(rf"{_CONTROL}(?:总共|一共)?最多(?:读取|读|看|浏览)\s*", clause)
+        if budget and "页" in clause:
+            value = re.fullmatch(rf"([0-9]{{1,6}}|[{_DIGITS}两])\s*页[。.]?", clause[budget.end():])
+            if not value or ceiling is not None:
+                raise ValueError("invalid_read_limit")
+            n = value[1].replace("两", "二")
+            ceiling = int(n) if n.isdecimal() else _DIGITS.index(n)
+            continue
+        prefix = re.match(rf"{_CONTROL}只在\s*({_DOMAIN}?)\s*(?:搜索|查询|查找|查|找|搜)(?:一下)?[：:\s]*", clause)
+        domain = re.fullmatch(rf"{_CONTROL}(?:只看|只查|只搜|仅限|只在)\s*({_DOMAIN})[。.]?", clause)
+        if prefix or domain:
+            if host:
+                raise ValueError("invalid_site_scope")
+            host = (prefix or domain)[1].lower()
+            if not prefix:
+                continue
+            raw = clause[prefix.end():]
+            clause = raw.strip()
+        elif re.match(rf"{_CONTROL}(?:只在|只看|只查|只搜|仅限)\s*(?:(?i:https?)://|[\w-]+\.)", clause):
             raise ValueError("invalid_site_scope")
-    elif re.match(r"^(?:请)?(?:帮我)?只在\s*(?:(?i:https?)://|[\w-]+\.)", text):
+        body = re.match(rf"{_BODY}\s*", clause)
+        if body:
+            content = clause[body.end():]
+            if terms or not re.fullmatch(rf'(?:{_QUOTED})(?:\s*[和与、]\s*(?:{_QUOTED})){{0,7}}[。.]?', content):
+                raise ValueError("invalid_body_requirement")
+            words = [t[1:-1] for t in re.findall(_QUOTED, content)]
+            if any(not word.strip() or len(word) > 128 for word in words):
+                raise ValueError("invalid_body_requirement")
+            terms = tuple(dict.fromkeys(words))
+            continue
+        if terms and topic.strip():
+            raise ValueError("invalid_body_requirement")
+        topic += (sep if topic else "") + raw
+    topic = topic.strip()
+    if host and re.search(r"(?i)(?:^|[\s,，;；])site:", topic):
         raise ValueError("invalid_site_scope")
-    if not text or re.search(r"[,，;；]\s*(?:总共|一共)?最多(?:读取|读)\s*[^,，;；]*页[。.]?$", text):
+    if not topic:
+        if terms:
+            raise ValueError("invalid_body_requirement")
         raise ValueError("invalid_read_limit")
-    topic, *clauses = re.split(r"[,，;；]\s*正文必须包含\s*", text)
-    terms = ()
-    if clauses:
-        quoted = r'“[^\r\n“”"]{1,128}”|"[^\r\n“”"]{1,128}"'
-        if (not topic.strip() or len(clauses) != 1
-                or not re.fullmatch(rf'(?:{quoted})(?:\s*[和与、]\s*(?:{quoted})){{0,7}}[。.]?', clauses[0])):
-            raise ValueError("invalid_body_requirement")
-        terms = tuple(dict.fromkeys(t[1:-1] for t in re.findall(quoted, clauses[0])))
-        if any(not term.strip() for term in terms):
-            raise ValueError("invalid_body_requirement")
-    return topic.strip(), host, ceiling, terms
+    return topic, host, ceiling, terms
 
 
 def version_request(text: str) -> str:

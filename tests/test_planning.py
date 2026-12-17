@@ -437,6 +437,32 @@ def test_partial_witnesses_retain_original_positions_and_one_real_gap(monkeypatc
         assert bodies[p["url"]][p["start"]:p["end"]] == p["excerpt"]
 
 
+@pytest.mark.parametrize("budget", ["零", "一", "两"])
+def test_natural_scope_controls_real_research_loop(monkeypatch, budget):
+    q = f"最多看{budget}页，calibration，只看 sample.example，同一页要有“quartz”和“shift”"
+    read = []
+
+    def search(query, **kwargs):
+        assert query == "site:sample.example calibration" + (' "quartz" "shift"' if read else "")
+        return {"ok": True, "results": [{"url": u} for u in ["https://sample.example.invalid/x", *URLS[:3]]]}
+
+    def fetch(u, **kwargs):
+        assert kwargs["respect_robots"] and kwargs["exact_url"]
+        read.append(u)
+        return Page(url=u, status=200, markdown="quartz shift" if u == URLS[1] else "quartz",
+                    meta={"final_url": u})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", fetch)
+    result = dr.deep_research(q, rounds=3, max_fetch=1)
+    assessment = result["evidence"]["assessment"]
+    assert result["query"] == q
+    assert assessment["sites"] == ["sample.example"]
+    assert assessment["total_read_limit"] == "零一两".index(budget)
+    assert read == URLS[:assessment["total_read_limit"]]
+    assert assessment["supported_by"] == (URLS[1:2] if budget == "两" else [])
+
+
 def test_exact_text_can_stop_or_trigger_scoped_search(monkeypatch):
     q = "只在 sample.example 搜 calibration，正文必须包含“phase shift”"
     queries = []

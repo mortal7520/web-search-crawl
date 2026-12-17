@@ -9,10 +9,34 @@ import pytest
 
 from wsc.search import catalogue
 from wsc.search.brief import render_brief
-from wsc.search.criteria import _year, version_request, work_request
+from wsc.search.criteria import _year, request_limits, version_request, work_request
 from wsc.surfaces.mcp_search import research
 
 dr = importlib.import_module("wsc.search.deep_research")
+
+
+def test_scoped_conditions_compose_in_any_order():
+    from itertools import permutations
+
+    parts = ["最多看两页", "只查 lab.example", "quartz", "同一页要有“a，最多读 0 页”和“b”"]
+    for order in permutations(parts):
+        assert request_limits("，".join(order)) == ("quartz", "lab.example", 2, ("a，最多读 0 页", "b"))
+    assert request_limits("只在例子.中国搜 quartz，最多读一页，正文里要同时出现“a”和“b”") == (
+        "quartz", "例子.中国", 1, ("a", "b"))
+    plain = 'notes, "a，最多读 2 页"，x；y'
+    assert request_limits(plain) == (plain, "", None, ())
+
+
+@pytest.mark.parametrize("query", [
+    "最多看一页，报告，最多读两页", "报告，只查 lab.example，只看 other.example",
+    "只查 lab.example/private，报告", "报告，同一页要有“a”或“b”",
+    "报告，正文要有“a”，正文要有“b”", "报告，只看 lab.example，site:other.example",
+    "报告，最多看十几页，正文要有“a”",
+])
+def test_conflicting_controls_are_rejected_before_discovery(query, monkeypatch):
+    monkeypatch.setattr(dr, "_execute", lambda *args: pytest.fail("unexpected request"))
+    assert dr.deep_research(query)["error"] in {
+        "invalid_body_requirement", "invalid_read_limit", "invalid_site_scope"}
 
 
 @pytest.mark.parametrize("q", ["帮我找 arXiv:2306.12345 的第 3 版", "只要 arXiv 2306.12345v3 的原文",
