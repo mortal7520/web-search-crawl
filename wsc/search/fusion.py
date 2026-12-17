@@ -23,7 +23,7 @@ def _tokenize_for_rensa(text: str) -> list[str]:
     return toks or cjk
 
 
-def _canon_url(raw: str) -> str:
+def candidate_key(raw: str) -> str:
     """Lowercase scheme and host only; preserve case-sensitive path and query (e.g., YouTube/shortlink IDs)."""
     s = str(raw or "").strip()
     if not s:
@@ -32,7 +32,7 @@ def _canon_url(raw: str) -> str:
         sp = urllib.parse.urlsplit(s)
         if not sp.scheme or not sp.netloc:
             return s.rstrip("/")
-        path = sp.path.rstrip("/") or "/"
+        path = sp.path or "/"
         return urllib.parse.urlunsplit((sp.scheme.lower(), sp.netloc.lower(), path, sp.query, ""))
     except ValueError:
         return s.rstrip("/")
@@ -54,7 +54,7 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
     for src, items in grouped.items():
         seen_in_src: set[str] = set()
         for local_rank, r in enumerate(items, 1):
-            u = _canon_url(str(r.get("url") or ""))
+            u = candidate_key(str(r.get("url") or ""))
             if not u or u in seen_in_src:
                 continue
             seen_in_src.add(u)
@@ -64,6 +64,7 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
                 sources_by_url[u].append(src)
             if u not in by_url or len(str(r.get("snippet") or "")) > len(str(by_url[u].get("snippet") or "")):
                 by_url[u] = dict(r)
+                by_url[u].pop("also_seen_at", None)  # Only local fusion may supply alternatives.
 
     uniq: list[dict[str, Any]] = []
     for u, item in sorted(by_url.items(), key=lambda kv: rrf.get(kv[0], 0.0), reverse=True):
@@ -72,7 +73,7 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
             item["sources"] = sources_by_url[u]
         uniq.append(item)
 
-    if len(uniq) <= 2:
+    if len(uniq) < 2:
         return uniq
     try:
         from rensa import RMinHash, RMinHashLSH
@@ -82,12 +83,19 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
         # Shared boilerplate can dominate the fingerprint, especially when
         # titles use scripts outside the tokenizer. Require title agreement.
         titles = [" ".join(str(row.get("title") or "").split()) for row in uniq]
+        snippets = [" ".join(str(row.get("snippet") or "").split()) for row in uniq]
         for idx, r in enumerate(uniq):
             mh = RMinHash(num_perm=64, seed=42)
             toks = _tokenize_for_rensa(f"{r.get('title', '')} {r.get('snippet', '')}")
-            if toks:
+            if toks and titles[idx] and len(snippets[idx]) >= 16:
                 mh.update(toks)
-                if not titles[idx] or not any(titles[j] == titles[idx] for j in lsh.query(mh)):
+                # LSH collisions and shared boilerplate cannot establish
+                # identity. Preserve even a small change of version or value.
+                duplicate = next((j for j in lsh.query(mh) if titles[j] == titles[idx]
+                                  and snippets[j] == snippets[idx]), None)
+                if duplicate is not None:
+                    uniq[duplicate].setdefault("also_seen_at", []).append(r["url"])
+                else:
                     lsh.insert(idx, mh)
                     kept.append(r)
             else:
@@ -95,6 +103,34 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
         return kept
     except Exception:
         return uniq
+
+
+def requested_title(query: str) -> str:
+    title = " ".join(query.split())
+    if title.startswith('"') and title.endswith('"'):
+        return title[1:-1].strip()
+    return title
+
+
+def preserve_title(query: str, candidates: list[dict[str, Any]], ranked: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one exact title when repeated engine votes crowd it out. Never replace the top hit."""
+    if len(ranked) < 2:
+        return ranked
+    # Do not displace the only lead from a different set of providers.
+    votes = ranked[-1].get("sources") or []
+    if len(votes) < 2 or not any(r.get("sources") == votes for r in ranked[:-1]):
+        return ranked
+    title = requested_title(query)
+
+    def matches(row: dict[str, Any]) -> bool:
+        return " ".join(str(row.get("title") or "").split()) == title
+
+    if not title or any(map(matches, ranked)):
+        return ranked
+    exact = next(filter(matches, candidates), None)
+    if not exact:
+        return ranked
+    return [*ranked[:-1], {**exact, "selection_reason": "exact_title"}]
 
 
 def _get_flashrank() -> Any:
