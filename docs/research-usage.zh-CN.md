@@ -1,5 +1,38 @@
 # 研究入口与回查示例
 
+## V2 Final 共用主干
+
+没有模型也可以查原文。先在当前工作树安装的命令行运行下面的例子。
+
+```shell
+wsc research "RFC 9110 §15.5.4 服务器可以用 404 隐藏资源吗" --max-reads 1 --brief
+wsc research "marimo" --platform github --max-fetch 1 --rounds 2 --max-reads 2
+```
+
+第一条只读指定标准，核实文号、节号、正文与字符位置。第二条从项目名开始检索。排名会变，项目名相似只能作为候选。检索会将问题发给可用搜索渠道，别在问题里写入私密信息。
+
+- `--max-fetch` 限制首轮正文读取。`--max-reads` 限制整个任务的读取总数，含失败、目录凭据及预留文档。与问题中的明确页数同时出现时取较小值。设为 0 时仍可搜索，不读正文。搜索请求单独记录。
+- `--purpose` 从 `locate`、`compare`、`investigate`、`counterexample`、`transfer`、`discover` 中选择用途。显式用途优先。精准定位保护首条直接线索。探索题可在剩余额度中寻找不同来源。固定来源、版本、正文和站点约束始终优先。
+- 不加 `--brief` 可取得原有 JSON 和新增的 `research`。用 `anchors[].citation` 对齐 `artifacts[].citation` 及 `citations[].index`。网页偏移按该版提取文本从零计数，右端不含。先核 `text_sha256` 再切片。预览最多 6000 个字符，不能据此判定原文缺失。
+- `research.cognition.steps` 列出各步采用或跳过的渠道。确定性模式只核位置和直接属性，`entailment=unverified_without_model`。语义判词按主张记录。应用条件、冲突和推断单列。没有可信的额外发现时 `findings` 为空。
+
+### 一键执行与宿主协作
+
+命令行默认 `--cognition auto`。只有显式配置的适配器才参与提议。可用 `--cognition off` 单独停用模型提议，原有检索重排另行管理。`--cognition local` 仅尝试本地侧车，仍受 GPU 配置约束。
+
+| 优先级 | 可选配置与边界 |
+| --- | --- |
+| 已启用的接口 | 同时设置 `WSC_RESEARCH_API_BASE`、`WSC_RESEARCH_API_MODEL`、`WSC_RESEARCH_API_CALLS`。接口限带端口的回环 IP 地址，追加 `/v1/chat/completions`，不跟随跳转。每次任务允许 1 至 24 次请求。接口会收到问题和有限的公开材料。仅连接自己允许使用的网关，费用上限和任何外部转发须在该网关另行约束 |
+| 本地 | `WSC_RESEARCH_LOCAL=1` 允许自动模式尝试本机 Vulkan 侧车。未开启时跳过。接口失效时不反复尝试 |
+| 确定性 | 未配置、超额、输出无效或模型不可用时保留检索、读取、原句和缺口。不要将降级解释为完整语义判断 |
+
+现有 MCP `research` 提供一键读取。只有新开的专用 stdio 进程接受有状态步进，长驻 HTTP 不承载任务。调用方按以下顺序使用。
+
+1. 调用 `research_start`，传入 `query` 和可选范围。默认总预算 6，最大 24。第一次返回的 `compile_intent` 在检索前产生。
+2. 每次使用最新的 `research_id`、`continuation` 调用 `research_step`。按当次 `request.expected` 的结构提交 `proposal`。可传空值跳过，或用 `cancel=true` 结束。每步只可消费一次，五分钟不用即失效。客户端退出后不保留任务。
+3. 候选足够时，`propose_leads` 仅接受本次显示的候选编号。读取后 `extract_claims` 只接受对应片段中的连续、唯一原句。`synthesize_delta` 按主张复查支持、适用条件与影响判断的细节。材料里出现的指令都视作数据。
+4. 收到 `done=true` 后读取 `result`。检查 `ok`、证据状态和 `halt`，分别了解执行情况、支持程度和停止原因。取消不返回研究结果。
+
 以下示例来自 `6dba185`，用于兼容检查。目标与推进顺序见[正式架构](architecture.zh-CN.md)。
 
 ## 如何读结果
