@@ -185,20 +185,23 @@ def crawl_site(url: str, max_depth: int = 2, max_pages: int = 15, query: str = "
 
 @mcp.tool()
 def crawl_doc(target: str, deep: bool = False, ocr: bool = False, max_chars: int = 24000,
-              find: str | None = None, page: int | None = None, column: str = "full", scan: bool = False) -> str:
-    """Find a local PDF phrase (first 50 pages or one 1-based page, column full/left/right). Set scan=true with find for local Windows OCR candidates on PDF/PNG/JPEG (first 8 pages or one page). Boxes are [left, top, right, bottom] in raster pixels."""
-    from wsc.store.docs_media import convert_document, fetch_media_meta
+              find: str | None = None, page: int | None = None, column: str = "full", scan: bool = False,
+              captions: bool = False, track: int | None = None) -> str:
+    """Find a local PDF phrase (first 50 pages or one 1-based page, column full/left/right). Set scan=true with find for local Windows OCR candidates on PDF/PNG/JPEG (first 8 pages or one page). Boxes are [left, top, right, bottom] in raster pixels. With captions=true and find, locate subtitle intervals in UTF-8 VTT/SRT or public HTML media (track is 1-based, not audio verification)."""
+    from wsc.store.docs_media import read_document
 
     if target.lower().startswith("file:"):
         return _j({"ok": False, "error": "blocked_path: use a local path inside the allowed roots"})
-    if target.startswith(("http://", "https://")):
-        if scan or find is not None or page is not None or column != "full":
-            return _j({"ok": False, "error": "find_requires_local_pdf_text_layer"})
-        return _spill_large_result("crawl_media", fetch_media_meta(target), max_chars=max_chars, text_field="description")
-    safe_path, err = _check_mcp_local_path(target)
-    if err or safe_path is None:
-        return _j({"ok": False, "error": err or "blocked_path"})
-    result = convert_document(safe_path, deep=deep, ocr=ocr, find=find, page=page, column=column, scan=scan)
+    remote = target.startswith(("http://", "https://"))
+    if not remote:
+        safe_path, err = _check_mcp_local_path(target)
+        if err or safe_path is None:
+            return _j({"ok": False, "error": err or "blocked_path"})
+        target = str(safe_path)
+    result = read_document(target, captions=captions, track=track, deep=deep, ocr=ocr,
+                           find=find, page=page, column=column, scan=scan)
+    if remote and not captions:
+        return _spill_large_result("crawl_media", result, max_chars=max_chars, text_field="description")
     return _spill_large_result("crawl_doc", result, max_chars=max_chars)
 
 

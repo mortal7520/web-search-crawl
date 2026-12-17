@@ -89,6 +89,25 @@ def _ocr_pdf_gpu(path: Path, *, max_pages: int = 8) -> dict[str, Any] | None:
     }
 
 
+def read_document(target: str | Path, *, captions=False, track=None, **opts):
+    """Shared dispatch after the caller's local path check."""
+    if captions or track is not None:
+        from wsc.store.captions import find_caption
+
+        if not is_module_enabled("doc_rust"):
+            return {"ok": False, "error": "detached: doc_rust disabled"}
+        if (not captions or any(opts.get(k) for k in ("scan", "ocr", "deep"))
+                or opts.get("page") is not None or opts.get("column", "full") != "full"):
+            return {"ok": False, "error": "invalid_caption_scope"}
+        return find_caption(str(target), opts.get("find"), track)
+    if str(target).startswith(("http://", "https://")):
+        if (opts.get("scan") or opts.get("find") is not None or opts.get("page") is not None
+                or opts.get("column", "full") != "full"):
+            return {"ok": False, "error": "find_requires_local_pdf_text_layer"}
+        return fetch_media_meta(str(target))
+    return convert_document(target, **opts)
+
+
 def convert_document(path: str | Path, *, deep: bool = False, ocr: bool = False,
                      find: str | None = None, page: int | None = None, column: str = "full",
                      scan: bool = False) -> dict[str, Any]:

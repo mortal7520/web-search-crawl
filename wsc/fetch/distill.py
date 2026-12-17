@@ -37,6 +37,8 @@ _WAF_SHELL_PATTERNS = (
 )
 _PASSTHROUGH_CTYPES = (
     "text/plain",
+    "text/vtt",
+    "application/x-subrip",
     "text/x-component",
     "application/json",
     "application/ld+json",
