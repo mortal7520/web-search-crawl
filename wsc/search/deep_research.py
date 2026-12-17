@@ -22,6 +22,7 @@ from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, arxiv_version, verify_version
+from wsc.search.provenance import declarations
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
@@ -286,13 +287,14 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
 
 
 def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str,
-                    question: str = "") -> dict[str, Any]:
+                    question: str = "", *, provenance: bool = False) -> dict[str, Any]:
     """Perform one bounded read. A link, failed redirect or partial body cannot be evidence."""
     raw = None
     if version:
         page = _read_version(version, timeout)
     elif platform == "supplied":
-        page = fetch(url, engine="http", exact_url=True, timeout=timeout, respect_robots=True).to_dict()
+        raw = fetch(url, engine="http", exact_url=True, timeout=timeout, respect_robots=True)
+        page = raw.to_dict()
         if _usable(page) and (page["url"] != url or page["meta"].get("final_url") != url):
             page["error"] = "unverified_final_url"
     else:
@@ -310,6 +312,8 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
             page["error"] = "unverified_final_url"
         else:
             page["url"] = final or page["url"]
+            if provenance and final and getattr(raw, "html", ""):
+                page["_declarations"] = declarations(final, raw.html)
             if question and final and (names := language_titles(final, getattr(raw, "html", ""), question)):
                 page["language_titles"] = names
     return page
@@ -446,7 +450,8 @@ def deep_research(
                 if not to_fetch:
                     break
                 allowance = timeout if not fetched else max(0.0, deadline - time.monotonic())
-                pages = ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform, title_query), to_fetch)
+                pages = ex.map(lambda url: _read_candidate(url, allowance, sites, version, platform, title_query,
+                                                           provenance=int(schema_version) > 1), to_fetch)
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested

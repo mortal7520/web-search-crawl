@@ -12,6 +12,7 @@ from wsc.search.brief import _terms, passage
 from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
+from wsc.search.provenance import preferred, trace
 
 
 def arxiv_version(query: str) -> str:
@@ -62,6 +63,7 @@ class Observation:
         self.seen: set[str] = set()
         self.links: dict[str, str] = {}
         self.originals: dict[str, dict[str, Any]] = {}
+        self.origins: dict[tuple[str, str], dict] = {}
         self.matches: list[str] = []
         self.attempted: set[str] = set()
         self.context: dict[tuple[str, str], dict[str, Any]] = {}
@@ -141,10 +143,25 @@ class Observation:
                 take(exact, "target_candidate")
                 if candidate_key(exact) in self.links:
                     self.discovery[exact]["linked_from"] = self.links[candidate_key(exact)]
-        # Body references take priority over navigation-only links.
+        # A preferred display URL may refer to a different edition. Keep a
+        # directly relevant cited passage ahead of such a hint.
         references = {key for _, key in self.context}
-        linked = next((u for u in pending if candidate_key(u) not in self.seen
-                       and candidate_key(u) in references), None)
+        terms = set(_terms(self.question[:512]))
+        relevant = {key for (_, key), ctx in self.context.items()
+                    if terms.intersection(_terms(ctx["excerpt"]))}
+
+        def linked_to(keys):
+            return next((u for u in pending if candidate_key(u) not in self.seen
+                         and candidate_key(u) in keys), None)
+
+        if self.origins and len(chosen) < cap and self.platform == "web" and not self.target:
+            upstream = preferred(self.origins, pending, self.seen)
+            if upstream:
+                u, claim = upstream
+                if claim["kind"] != "canonical" or not linked_to(relevant):
+                    take(u, "declared_source")
+                    self.discovery[u].update(linked_from=claim["from"], declaration=claim["kind"])
+        linked = linked_to(relevant) or linked_to(references)
         if not linked and not self.context:
             linked = next((u for u in pending if candidate_key(u) not in self.seen
                            and candidate_key(u) in self.links), None)
@@ -176,9 +193,12 @@ class Observation:
         url = page["url"]
         key = candidate_key(url)
         self.seen.add(key)
+        declarations = page.pop("_declarations", ())
         if key in self.originals:
             return
         self.originals[key] = page
+        for claim in declarations:
+            self.origins[url, claim["key"]] = {"from": url, **claim}
         self.aliases.extend(page.get("language_titles", ()))
         selected = passage(page["markdown"], self.question)
         if selected and "error" in selected:
@@ -265,6 +285,8 @@ class Observation:
         # not a second independent confirmation or a claim of authorship.
         destinations = {candidate_key(p["input_url"]): p for p in self.originals.values()}
         destinations.update(self.originals)
+        if self.origins and (rows := trace(self.origins, self.discovery, self.seen, destinations)):
+            evidence["source_traces"] = rows
         discoveries = []
         for (origin, link), proof in self.context.items():
             item = destinations.get(link)

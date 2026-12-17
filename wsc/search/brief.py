@@ -167,6 +167,16 @@ def render_brief(result: dict[str, Any]) -> str:
     failed = result["failed_fetches"]
     lines = [_clean(result["query"]), "",
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    if evidence.get("source_traces"):
+        lines += ["", "页面标注的出处（不能据此断定首发或作者）"]
+        names = {"isBasedOn": "依据材料", "dc.source": "来源", "codeRepository": "源码库",
+                 "canonical": "首选网址", "cite-as": "建议引用地址", "blockquote": "引文来源", "q": "引文来源"}
+        states = {"matched_url": "已读到该地址", "redirected": "发生跳转，原址未核",
+                  "unknown_landing": "落点未核", "unconfirmed": "未取得可核正文", "unread": "候选未读"}
+        for row in evidence["source_traces"][:8]:
+            dest = f"[{by_url[row['to']]}]" if "to" in row else _clean(row["requested"])
+            lines.append(f"[{by_url[row['from']]}] {names[row['kind']]} → {dest}  "
+                         f"{states[row['state']]}  ·  {row['field']}")
     if evidence.get("source_comparison"):
         lines.extend(_comparison_lines(evidence["source_comparison"]))
     catalogue = evidence.get("catalogue", {})
