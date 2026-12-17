@@ -14,7 +14,7 @@ from wsc.search.providers import clean_rows, target_sites
 
 SOURCE = "firstparty:directory"
 _INDEXES = {
-    "docs.python.org": ("python", "/3/contents.html", r"(?:/3/)?[\w-][\w/-]*\.html"),
+    "docs.python.org": ("python", "/3/contents.html", r"(?:/3/)?(?:[\w-]+/)*[\w-]+(?:\.[\w-]+)*\.html"),
     "sqlite.org": ("sqlite", "/doclist.html", r"/?[\w-]+\.html"),
     "developer.mozilla.org": ("mdn", "/en-US/search-index.json", r"/en-US/docs/[\w./-]+"),
 }

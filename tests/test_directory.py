@@ -104,6 +104,19 @@ def test_json_catalogue(route):
     assert dr.federated_search("MDN Intersection Observer API")["directory_status"] == "no_usable_match"
 
 
+def test_dotted_modules_keep_their_own_page(route):
+    page, _ = route
+    page.html = '<div role="main">' + "".join(
+        f'<a href="{path}">Mapping</a>' for path in [
+            "library/collections.abc.html#other", "/3/library/collections.abc.html",
+            "library/./collections.abc.html", "/2/library/collections.abc.html",
+            "/3/../2/library/collections.abc.html", "./library/collections.abc.html",
+            "library/collections.abc.html?download", "library/collections.abc.html.exe",
+        ]) + "</div>"
+    hit, = dr.federated_search("site:docs.python.org collections.abc")["results"]
+    assert hit["url"] == "https://docs.python.org/3/library/collections.abc.html"
+
+
 def test_strong_lead_survives_rerank_cutoff_only_on_requested_site(route, monkeypatch):
     other = "https://docs.python.org/3/library/glob.html"
     monkeypatch.setattr(dr, "search_ddgs", lambda *_: [{"url": other}])
