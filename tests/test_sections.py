@@ -89,6 +89,8 @@ def test_parent_with_shorter_name_and_other_chapter_with_full_identity():
 @pytest.mark.parametrize("wanted,other", [
     ("Tira-X", "Tira-Y"), ("Tira-X", "Tira"), ("Foo.X", "Foo.Y"),
     ("Atlas 2.0", "Atlas 1.0"), ("Atlas 2.0", "Atlas"), ("Atlas 2", "Atlas 1"),
+    ("Atlas 2", "Atlas 1.0"), ("Atlas 2", "Atlas v1"), ("Atlas v2", "Atlas 1"),
+    ("Atlas 2.1", "Atlas 2.10"), ("Atlas 2", "Atlas 2.1"),
 ])
 def test_wrong_identity_gap_identifies_only_affected_source(monkeypatch, wanted, other):
     pages = {URL: f"## {other}\n\nA thermal cutoff is not supported.",

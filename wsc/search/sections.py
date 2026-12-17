@@ -86,7 +86,7 @@ def _scoped_terms(text):
 
 
 def _numbered(text):
-    return re.findall(r"\b([^\W\d_]\w*)\s+(\d+)\b(?!\.\d)", text.casefold())
+    return re.findall(r"\b([^\W\d_]\w*)\s+(v?\d+(?:\.\d+)*)\b", text.casefold())
 
 
 def _conflict(names, numbered, path):
@@ -96,7 +96,8 @@ def _conflict(names, numbered, path):
             continue
         title = re.sub(r"^\d+(?:\.\d+)*\.\s+", "", heading["title"])
         # A missing count or year is a coverage gap. Only reject a different
-        # bare number when both texts attach it to the same label.
+        # number when both texts attach it to the same label. Compare the
+        # complete literal; a release family need not name a specific build.
         if any(k in numbered and v not in numbered[k] for k, v in _numbered(title)):
             return True
         labels = _names(title)
