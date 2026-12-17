@@ -14,7 +14,7 @@ from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.papers import proposal
 from wsc.search.providers import is_cjk_query, repository_matches
-from wsc.search.qualifications import limitation_query, writer_limits
+from wsc.search.qualifications import limitation_query
 from wsc.search.sections import main_heading
 
 
@@ -192,6 +192,7 @@ class ResearchPlan:
         if req.target and not req.required_text:
             check("target", task.matches, candidate=req.platform != "github" or "/" not in req.target)
         if task.writer_comparison and task.rounds and task.rounds[0].get("action") == "paired_indexes":
+            from wsc.search.connectors.writers import writer_limits
             points = writer_limits(task.manuals().values())
             check("writer_limits", [p["url"] for p in points], points=points)
         elif self.origin_topic:

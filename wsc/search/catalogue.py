@@ -14,12 +14,88 @@ import unicodedata
 from contextlib import closing
 
 from wsc.kernel.config import STATE_DIR
-from wsc.search.criteria import evaluate, work_request
+from wsc.kernel.registry import is_module_enabled
+from wsc.search.criteria import _ACTION
 
 _REV = "b33c6bc362913b28fd0943d05c65a881bfe3e573"
 _DIGEST = "8b32f47ee79a8d2c5f908affa660dbde9ed1285ca15df28eae00ee8966114f90"
 _SOURCE = f"https://github.com/MuseumofModernArt/collection/blob/{_REV}/Artworks.csv"
 _INDEX = STATE_DIR / "catalogues" / f"moma-{_REV}.sqlite3"
+
+
+def work_request(text: str) -> dict[str, str]:
+    """Reject partial interpretations. Multiple or unknown constraints stay on the ordinary web path."""
+    if len(text) > 160 or "《" not in text or re.search(r"不要|排除|不是|除了|\b(?:AND|OR|NOT)\b", text, re.I | re.ASCII):
+        return {}
+    match = re.fullmatch(_ACTION + r"(?:([\w '’·]+?)(?:画的|创作的))?"
+                         r"《([\w '’·-]{1,96})》([^《》]*)", text.rstrip("。？"))
+    if not match or not match[2].strip():
+        return {}
+    terms = {"title": match[2].strip()}
+    if match[1]:
+        if not match[1].strip():
+            return {}
+        terms["artist"] = match[1].strip()
+    for part in re.split(r"[,，、；;]", match[3]):
+        if not part.strip():
+            continue
+        part = part.strip().removeprefix("只要").strip()
+        if m := re.fullmatch(r"(?:作者|画家)(?:是|为|[:：])?\s*([\w '’·]+)", part):
+            key, value = "artist", m[1].strip()
+        elif m := re.fullmatch(r"([1-9][0-9]{3})年(?:创作)?", part):
+            key, value = "year", m[1]
+        elif part in ("油画", "版画", "绘画", "素描", "石版画", "摄影"):
+            key, value = "medium", part
+        else:
+            return {}
+        if key in terms or not value:
+            return {}
+        terms[key] = value
+    return terms
+
+
+def _year(value: str) -> str:
+    # A signing date and a creation date need not agree.
+    date = value.split("; signed ")[0].strip()
+    match = re.fullmatch(r"(?:(?:[^\W\d_]+(?:[ '-][^\W\d_]+)*, )?"
+                         r"(?:January|February|March|April|May|June|July|August|September|"
+                         r"October|November|December) )?([0-9]{4})", date, re.I)
+    return match[1] if match else ""
+
+
+def _medium(row: dict, expected: str) -> str:
+    kind = row["classification"]
+    material = row.get("medium", "").casefold()
+    if expected == "油画":
+        if kind in {"Print", "Drawing", "Photograph"}:
+            return "conflict"
+        if kind == "Painting" and re.match(r"oil on\b", material):
+            return "match"
+        return "unknown"
+    if expected == "石版画":
+        return "match" if material == "lithograph" else "conflict" if kind == "Painting" else "unknown"
+    types = {"绘画": "Painting", "版画": "Print", "素描": "Drawing", "摄影": "Photograph"}
+    if kind not in types.values():
+        return "unknown"
+    return "match" if kind == types[expected] else "conflict"
+
+
+def evaluate(row: dict, terms: dict, artists: set[str], key) -> None:
+    checks = {}
+    if "artist" in terms:
+        name = key(row["artist"])
+        if not name or not artists:
+            checks["artist"] = "unknown"
+        else:
+            checks["artist"] = "match" if name in artists else "conflict"
+    if "year" in terms:
+        year = _year(row["date"])
+        checks["year"] = ("unknown" if not year else "match" if year == terms["year"] else "conflict")
+    if "medium" in terms:
+        checks["medium"] = _medium(row, terms["medium"])
+    row["checks"] = checks
+    values = checks.values()
+    row["verdict"] = "conflict" if "conflict" in values else "unknown" if "unknown" in values else "match"
 
 
 def _key(value: str) -> str:
@@ -107,6 +183,8 @@ def _constrained(db: sqlite3.Connection, terms: dict, cap: int, leads: list[dict
 
 def lookup(question: str, limit: int, *, title_leads: list[dict] | None = None) -> dict:
     """Preserve every query word in order within a field. No operators or URL traversal."""
+    if not is_module_enabled("research_catalogue"):
+        return {}
     terms = work_request(question)
     if not 0 < len(question) <= 160 or limit <= 0 or (not terms and not re.fullmatch(r"[\w][\w '’·]*", question)):
         return {}

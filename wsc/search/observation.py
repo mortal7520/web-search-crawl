@@ -16,8 +16,8 @@ from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
 from wsc.search.qualifications import (
-    aligned_items, compare_statements, comparison_subjects, concurrent_writers, decision_note, other_scenario,
-    deployment_condition, side_by_side, statements,
+    aligned_items, compare_statements, comparison_subjects, decision_note, other_scenario,
+    side_by_side, statements,
 )
 from wsc.search.sections import section_topic, topic_terms
 
@@ -72,7 +72,10 @@ class Observation:
         self.subjects = (comparison_subjects(query) if not target and platform in {"web", "supplied"}
                          and not catalogue else ())
         self.publishers = directory.publishers(query, self.subjects) if platform == "web" else {}
-        self.writer_comparison = directory.covers_pair(self.publishers) and concurrent_writers(query)
+        self.writer_comparison = ()
+        if directory.covers_pair(self.publishers):
+            from wsc.search.connectors.writers import topics
+            self.writer_comparison = topics(query)
         self.deferred: set[str] = set()
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
@@ -644,6 +647,7 @@ class Observation:
                     for case in scenarios:
                         if (reference["from"] == case["url"] and case["start"] <= reference["start"] < case["end"]
                                 and directory.manual(page["url"], self.publishers.get(case["subject"], ""))):
+                            from wsc.search.connectors.writers import deployment_condition
                             if condition := deployment_condition(page, case["subject"]):
                                 case["deployment"] = condition
             if not all("qualification" in row for row in rows):

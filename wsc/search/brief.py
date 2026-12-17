@@ -308,28 +308,9 @@ def _outcome(result, by_url):
     """Project the existing assessment, never infer task success from transport status."""
     evidence = result["evidence"]
     lines = [_clean(result["query"])]
-    if limits := evidence.get("writer_limits"):
-        if len(limits) == 2:
-            lines.append("选择建议（推断）  如果要求两个进程同时直接写同一文件，两份手册所述模式都不能支持这个选择。"
-                         "可先评估由单个写入进程接收数据。")
-        else:
-            lines.append("只核到一方的写入限制，另一方仍缺依据。")
-        for item in limits:
-            meaning = "同一时刻只有一个写事务" if item["bound"] == "transaction" else "写入限于一个进程，线程数不能当成进程数"
-            lines.append(f"[{by_url[item['url']]}] {item['subject']}  {meaning}")
-            lines.append(f"字符 {item['start']}–{item['end']}  {_clean(item['excerpt'])}")
-        for point in evidence.get("other_scenarios", ()):
-            if not any(item["url"] == point["url"] for item in limits):
-                continue
-            lines.append(f"换一种使用方式  [{by_url[point['url']]}] {point['subject']}  "
-                         f"{_clean(point['other_heading']['title'])}，字符 {point['start']}–{point['end']}")
-            lines.append(_clean(point["excerpt"]))
-            if server := point.get("deployment"):
-                lines.append(f"部署条件  [{by_url[server['url']]}] 字符 {server['start']}–{server['end']}  "
-                             + _clean(server["excerpt"]))
-                lines.append("若能部署服务，可继续评估客户端与服务器的方案。这会改变直接打开文件的前提。")
-            else:
-                lines.append("需要另核该模式的部署条件，不能把它直接套在原来的文件写入方式上。")
+    if evidence.get("writer_limits"):
+        from wsc.search.connectors.writers import render_limits
+        lines.extend(render_limits(evidence, by_url))
     if assessment := evidence.get("assessment"):
         refs = [by_url[u] for u in assessment.get("supported_by", ()) if u in by_url]
         lines.append(_status_label(assessment) + "".join(f" [{i}]" for i in refs))

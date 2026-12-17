@@ -9,6 +9,7 @@ from threading import Event
 from urllib.parse import urljoin
 
 from wsc.fetch.router import fetch
+from wsc.kernel.registry import is_module_enabled
 from wsc.search.brief import _clean, _terms
 from wsc.search.catalog import PLATFORM_CATALOG
 from wsc.search.providers import clean_rows, target_sites
@@ -33,6 +34,8 @@ _MANUALS.update({k.removesuffix("_docs"): v["domain"] for k, v in PLATFORM_CATAL
 
 def publishers(query: str, subjects: tuple[str, ...]) -> dict[str, str]:
     """Route only plain paired requests to documentation hosts we know."""
+    if not is_module_enabled("research_directories"):
+        return {}
     if (len(subjects) != 2 or re.search(r"[^\w\s?？，,。]|\d|(?:^|\s)(?:AND|OR|NOT)\b|版本|最新版", query)
             or len(query) > 512):
         return {}
@@ -145,6 +148,8 @@ def companion_document(host: str, other: str, query: str, cancel: Event, topics=
 
 def select_index(query: str) -> tuple[str, list[str]] | None:
     """Choose one known title index from the original search, never a page's outbound links."""
+    if not is_module_enabled("research_directories"):
+        return None
     sites = target_sites(query)
     text = re.sub(r"(?:^|\s)site:[\w.-]+(?=\s|$)", " ", query, flags=re.I)
     if (len(sites) > 1 or re.search(r"[^\w\s.?!，。？-]|(?:^|\s)-|\b(?:AND|OR|NOT)\b", text)
@@ -185,7 +190,7 @@ def _entries(page, index: str):
 def _documents(host: str, cancel: Event) -> list[tuple[str, str, str]]:
     _, path, allowed = (_INDEXES.get(host) or _REFERENCE_INDEXES[host])
     index = f"https://{host}{path}"
-    if cancel.is_set():
+    if cancel.is_set() or not is_module_enabled("research_directories"):
         return []
     page = fetch(index, engine="http", archive=False, respect_robots=True, exact_url=True,
                  prefer_html=True, timeout=8)

@@ -184,6 +184,32 @@ verify_cmd = "pytest -q tests/test_search_and_bandit.py"
 upgrade_policy = "minor-pin"
 kill_switch = "WSC_DISABLE_MODULES=search_oss"
 
+[modules.research_catalogue]
+slot = "search"
+upstream = "Optional local artwork index rules"
+upstream_url = "https://github.com/mortal7520/web-search-crawl"
+version = "4.2.0"
+license = "MIT"
+enabled = true
+depends_on = ["search_oss"]
+required_paths = ["wsc/search/catalogue.py"]
+verify_cmd = "pytest -q tests/test_connector_boundary.py"
+upgrade_policy = "manual"
+kill_switch = "WSC_DISABLE_MODULES=research_catalogue"
+
+[modules.research_directories]
+slot = "search"
+upstream = "Publisher indexes and comparison rules"
+upstream_url = "https://github.com/mortal7520/web-search-crawl"
+version = "4.2.0"
+license = "MIT"
+enabled = true
+depends_on = ["search_oss"]
+required_paths = ["wsc/search/directory.py", "wsc/search/connectors/writers.py"]
+verify_cmd = "pytest -q tests/test_connector_boundary.py"
+upgrade_policy = "manual"
+kill_switch = "WSC_DISABLE_MODULES=research_directories"
+
 [modules.warc_io]
 slot = "archive"
 upstream = "webrecorder/warcio 1.8.2 (ISO 28500 single-truth archive)"

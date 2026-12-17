@@ -16,7 +16,7 @@ from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
 from wsc.search import directory, standards
 from wsc.search.aliases import language_titles, work_locator
-from wsc.search.criteria import request_limits, work_request
+from wsc.search.criteria import request_limits
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
@@ -399,7 +399,7 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         # each a slot even when the other returns many similar entries.
         missing = list(scope)
         cancel = threading.Event()
-        topics = ("concurrency", "transaction") if plan.task.writer_comparison else ()
+        topics = plan.task.writer_comparison
         jobs = {h: (lambda h=h, other=other: directory.companion_document(h, other, q, cancel, topics))
                 for h, other in (missing, missing[::-1])}
         reports = {}
@@ -615,8 +615,9 @@ def _prepare(req: ResearchRequest) -> ResearchRun:
         else:
             registry = {"url": standards.REGISTRY, "error": "unverified_reference"}
     topic = origin_topic(q) if eligible and not standard else ""
-    if eligible and not standard and not topic and (title_query or "《" in q):
-        from wsc.search.catalogue import lookup
+    if (eligible and not standard and not topic and (title_query or "《" in q)
+            and is_module_enabled("research_catalogue")):
+        from wsc.search.catalogue import lookup, work_request
 
         catalogue = lookup(q, limit)
         if not catalogue or catalogue.get("error") == "title_not_resolved":
