@@ -260,3 +260,15 @@ def test_linked_negation_and_tag_free_offsets():
     assert got.get("qualification") and not got.get("capability")
     assert "qualification" in statements("LUMA parallel exports [only work on Linux](note).", Q)
     assert "qualification" in statements("LUMA parallel exports [no need](note) require Linux.", Q)
+
+
+@pytest.mark.parametrize("text", ["[LUMA parallel exports support](a)", "[How LUMA supports parallel exports](a)",
+                                  "See [LUMA parallel exports requires Linux](a)."])
+def test_navigation_does_not_qualify_as_a_statement(text):
+    assert not statements(text, Q)
+
+
+def test_break_tag_and_noun_support():
+    assert "capability" in statements("LUMA has support for parallel exports.", Q)
+    assert "qualification" in statements("LUMA<br>[does not](a) support parallel exports.", Q)
+    assert "qualification" not in statements("LUMA has [no need to](a) require special parallel exports.", Q)

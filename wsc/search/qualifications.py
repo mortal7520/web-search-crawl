@@ -21,7 +21,7 @@ _LIMIT = re.compile(
 _CONTRAST = re.compile(r"\b(?:whereas|but) [^.!?]{1,100}\b(?:does|do|is|are) not(?: yet| currently| today)?[.!?]?$", re.I)
 _CONDITION = re.compile(r"\b(?:requires?|must|unless|except when|only if)\b|必须|需要|除非|仅当", re.I)
 _CAPABILITY = re.compile(
-    r"\b(?:supports|support(?! (?:for|on|of|in)\b)|(?:are|is) available (?:on|for)|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
+    r"\b(?:(?:have|has) support for|supports|support(?! (?:for|on|of|in)\b)|(?:are|is) available (?:on|for)|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
     r"|支持|能够|可用于|可以|允许|提供", re.I)
 _STOP = set("the and for with from has have does can are how what this that only supports support "
             "work works use using will you limitations 支持 可以 能否 是否 什么 如何 使用".split())
@@ -109,8 +109,23 @@ def statements(text: str, query: str) -> dict:
             # Retain the visible words, including linked negations. A linked
             # navigation title alone is not an assertion of support.
             tokens = parser.parseInline(visible)[0].children or ()
-            visible = "".join(t.content for t in tokens if t.type in {"text", "code_inline"})
-            visible = " ".join(visible.split())
+            words, outside = [], []
+            linked = False
+            for token in tokens:
+                if token.type in {"link_open", "link_close"}:
+                    linked = token.type == "link_open"
+                elif token.type in {"text", "code_inline", "html_inline"}:
+                    word = " " if token.type == "html_inline" else token.content
+                    words.append(word)
+                    if not linked:
+                        outside.append(word)
+            prose = " ".join(outside).strip()
+            # A subject can link to its predicate or vice versa. When both
+            # are inside a title, require separate evidence in the prose.
+            if not (terms.intersection(_terms(prose)) or _CAPABILITY.search(prose)
+                    or _CONDITION.search(prose) or _LIMIT.search(prose)):
+                continue
+            visible = " ".join("".join(words).split())
         if _CONTRAST.search(visible) or (_LIMIT.search(visible) and _CONDITION.search(visible)):
             role, strength = "qualification", 3
         elif _LIMIT.search(visible):
