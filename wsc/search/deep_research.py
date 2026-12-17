@@ -56,7 +56,7 @@ _PAPER_INTENT_RE = re.compile(
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
     version = "v8" if plat == "github" else "v6"
     if "directory" in engines:
-        version = "v9"
+        version = "v10"
     raw = f"{version}|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -163,12 +163,17 @@ def federated_search(
         # Fusion may have selected another provider's longer snippet.
         matches = {candidate_key(r["url"]): r for r in grouped.get(directory.SOURCE, ())}
         # The general reranker sees a short label, often without the terms
-        # in the filename. Keep one strong first-party lead for an explicit site.
-        if sites and matches:
+        # in the filename. On open questions preserve its winner and require
+        # an exact document name to make room for the original alongside it.
+        if matches:
             key, lead = next(iter(matches.items()))
-            if directory.strong_lead(lead, index[1]):
+            slot = 0 if sites else 1
+            strong = directory.strong_lead(lead, index[1]) if sites else lead["snippet"].casefold() in index[1]
+            if strong and slot < limit and not any(candidate_key(r["url"]) == key for r in ranked[:slot + 1]):
                 top = next((r for r in [*ranked, *deduped] if candidate_key(r["url"]) == key), lead)
-                ranked = [top, *(r for r in ranked if candidate_key(r["url"]) != key)][:limit]
+                ranked = [r for r in ranked if candidate_key(r["url"]) != key]
+                ranked.insert(slot, top)
+                ranked = ranked[:limit]
         for hit in ranked:
             if match := matches.get(candidate_key(hit["url"])):
                 hit.update(directory=match["directory"], entry=match["entry"])

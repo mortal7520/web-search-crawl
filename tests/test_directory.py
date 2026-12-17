@@ -129,3 +129,17 @@ def test_strong_lead_survives_rerank_cutoff_only_on_requested_site(route, monkey
                         ("site:docs.python.org comparing obscure", other)]:
         hit, = dr.federated_search(q, limit=1)["results"]
         assert hit["url"] == expected
+
+
+def test_open_question_preserves_first_result_and_one_exact_module(route, monkeypatch):
+    first = "https://one.example/guide"
+    second = "https://two.example/guide"
+    monkeypatch.setattr(dr, "search_ddgs", lambda *_: [{"url": first}, {"url": second}])
+    monkeypatch.setattr(dr, "rerank", lambda q, rows, top_k:
+                        ([{"url": first}, {"url": second}][:top_k], "fixture"))
+    for q, expected in [("Python pathlib 是怎么匹配文件的？", DOC), ("Python comparing glob", second)]:
+        hits = dr.federated_search(q, limit=2)["results"]
+        assert [h["url"] for h in hits] == [first, expected]
+    result = dr.deep_research("Python pathlib 是怎么匹配文件的？", rounds=1, limit=2, max_fetch=2)
+    assert [c["url"] for c in result["citations"]] == [first, DOC]
+    assert result["citations"][1]["discovery"]["directory"] == INDEX
