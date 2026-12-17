@@ -119,3 +119,13 @@ def test_failed_representative_leaves_a_route_to_the_other_source(monkeypatch):
     assert [p["url"] for p in result["fetched"]] == urls
     assert result["citations"][0]["discovery"]["alternative_to"] == urls[0]
     assert result["citations"][0]["url"] == urls[1]
+
+
+def test_title_only_grouping_retains_paths_and_keeps_query_and_publisher_boundaries():
+    urls = ["https://example.org/a", "https://example.org/b", "https://example.net/b",
+            "https://example.org/a?v=X", "https://example.org/a?v=x"]
+    rows = [dict(title="Record", url=url) for url in urls]
+    assert len(fuse_and_deduplicate(rows)) == len(urls)
+    pool = fuse_and_deduplicate({"one": rows, "two": rows})
+    assert [r["url"] for r in pool] == [urls[0], *urls[2:]]
+    assert pool[0]["also_seen_at"] == [urls[1]]

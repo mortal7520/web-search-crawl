@@ -69,6 +69,7 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
     uniq: list[dict[str, Any]] = []
     for u, item in sorted(by_url.items(), key=lambda kv: rrf.get(kv[0], 0.0), reverse=True):
         item["rrf_score"] = round(rrf.get(u, 0.0), 6)
+        item.pop("sources", None)
         if len(sources_by_url.get(u, [])) > 1:
             item["sources"] = sources_by_url[u]
         uniq.append(item)
@@ -87,12 +88,23 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
         for idx, r in enumerate(uniq):
             mh = RMinHash(num_perm=64, seed=42)
             toks = _tokenize_for_rensa(f"{r.get('title', '')} {r.get('snippet', '')}")
-            if toks and titles[idx] and len(snippets[idx]) >= 16:
+            if toks and titles[idx]:
                 mh.update(toks)
-                # LSH collisions and shared boilerplate cannot establish
-                # identity. Preserve even a small change of version or value.
-                duplicate = next((j for j in lsh.query(mh) if titles[j] == titles[idx]
-                                  and snippets[j] == snippets[idx]), None)
+                duplicate = None
+                for j in lsh.query(mh):
+                    if titles[j] != titles[idx] or snippets[j] != snippets[idx]:
+                        continue
+                    if len(snippets[idx]) < 16:
+                        # Weak title-only matches can share a display slot
+                        # only when the same engines returned both paths
+                        # on one origin. Preserve every parameterized URL.
+                        if not r.get("sources") or r["sources"] != uniq[j].get("sources"):
+                            continue
+                        a, b = (urllib.parse.urlsplit(row["url"]) for row in (r, uniq[j]))
+                        if a.query or b.query or (a.scheme, a.netloc) != (b.scheme, b.netloc):
+                            continue
+                    duplicate = j
+                    break
                 if duplicate is not None:
                     uniq[duplicate].setdefault("also_seen_at", []).append(r["url"])
                 else:
