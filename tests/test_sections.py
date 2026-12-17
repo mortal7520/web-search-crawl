@@ -79,6 +79,15 @@ def test_counts_and_dates_leave_relevant_sources_visible():
     assert passage(full, "Caldera storage 2026")["section"][-1]["title"] == "Notes"
 
 
+@pytest.mark.parametrize("version", ["2", "2.0", "2.1.4"])
+def test_complete_version_labels(version):
+    for given, printed in [(version, "v" + version), ("v" + version, version)]:
+        p = passage(f"# Atlas {printed}\n\nThermal cutoff works.", f"Atlas {given} thermal cutoff")
+        assert p["section"][0]["title"] == "Atlas " + printed and "unmatched_terms" not in p
+    assert "error" in passage("# Atlas 2.0rc1\n\nThermal cutoff works.", f"Atlas {version} thermal cutoff")
+    assert "error" in passage(f"# Atlas {version}\n\nThermal cutoff works.", "Atlas 2.0rc1 thermal cutoff")
+
+
 def test_parent_with_shorter_name_and_other_chapter_with_full_identity():
     t = "# Tira\n\n## Tira-X\n\nThermal cutoff works."
     assert passage(t, "Tira-X thermal cutoff")["excerpt"] == "Thermal cutoff works."

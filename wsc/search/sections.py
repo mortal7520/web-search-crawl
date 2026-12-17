@@ -77,16 +77,23 @@ def _blocks(text, wanted, names):
                 start = stop
 
 
-def _names(text):
-    return set(re.findall(r"(?<!\w)(?:\w+(?:[.-]\w+)+|v\d+)(?!\w)", text.casefold()))
+_VERSION = re.compile(r"(?<![\w.-])v(\d+(?:\.\d+)*)(?!\w|[.-]\w)", re.I)
+
+
+def _names(text, *, question=False):
+    # Match the full suffix, including prerelease labels. A bare count in a
+    # question stays optional; an explicit version needs a literal witness.
+    values = re.findall(r"(?<!\w)(?:\w+(?:[.-]\w+)+|v?\d+)(?!\w)", text.casefold())
+    return {_VERSION.sub(r"\1", v) for v in values if not question or not v.isdecimal()}
 
 
 def _scoped_terms(text):
+    text = _VERSION.sub(r"\1", text)
     return terms(text) + re.findall(r"(?<![\w.])\d(?![\w.])", text)
 
 
 def _numbered(text):
-    return re.findall(r"\b([^\W\d_]\w*)\s+(v?\d+(?:\.\d+)*)\b", text.casefold())
+    return re.findall(r"\b([^\W\d_]\w*)\s+(v?\d\w*(?:[.-]\w+)*)\b", _VERSION.sub(r"\1", text.casefold()))
 
 
 def _conflict(names, numbered, path):
@@ -114,7 +121,7 @@ def locate(text: str, question: str) -> dict | None:
     """Use title context only for queries that actually name a section."""
     if len(text) > 800_000 or not re.search(r"(?m)^ {0,3}(?:#|---|===)", text):
         return None
-    names = _names(question[:512])
+    names = _names(question[:512], question=True)
     numbered = {}
     for key, value in _numbered(question):
         numbered.setdefault(key, set()).add(value)
