@@ -49,7 +49,9 @@ def language_titles(url: str, html: str, question: str) -> list[dict[str, str]]:
 
 def locate_title(text: str, title: str) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
-    links = iter(re.finditer(r"(?:https?://|www\.)[^\s<>]+|\]\([^)\n]*\)", text, re.I))
+    # Conservatively skip a complete link destination including nested
+    # parentheses and any fragment, not only up to the first closing ')'.
+    links = iter(re.finditer(r"(?:https?://|www\.|\]\()[^\s<>]+", text, re.I))
     link = next(links, None)
     for match in re.finditer(re.escape(title), text, re.I):
         pos, end = match.span()
@@ -87,18 +89,23 @@ def compare_titles(leads: list[dict[str, str]], pages: list[dict]) -> dict:
     """Compare non-encyclopedia records after all permitted reads, in either arrival order."""
     mentions = []
     groups: dict[tuple[str, str], list[dict]] = {}
+    titles = {}
+    for name in leads:
+        titles.setdefault(name["title"].casefold(), name)
     for page in pages:
         url = page["url"]
         host = (urlsplit(url).hostname or "").rstrip(".")
         if host == "wikipedia.org" or host.endswith(".wikipedia.org"):
             continue
-        for name in leads:
+        fields = None
+        for name in titles.values():
             title = name["title"]
             if proof := locate_title(page["markdown"], title):
                 mentions.append({"url": url, "title": title, "from": name["from"], **proof})
-                for label, field in record_fields(page["markdown"]).items():
+                if fields is None:
+                    fields = record_fields(page["markdown"])
+                for label, field in fields.items():
                     groups.setdefault((title, label), []).append({"url": url, **field})
-                break
     differences = [
         {"title": title, "field": label, "records": records}
         for (title, label), records in groups.items() if len({r["value"] for r in records}) > 1

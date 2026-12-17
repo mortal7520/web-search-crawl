@@ -5,7 +5,7 @@ from urllib.parse import quote
 import pytest
 
 from wsc.kernel.models import Page
-from wsc.search.aliases import language_titles
+from wsc.search.aliases import compare_titles, language_titles, locate_title
 from wsc.search.brief import render_brief
 
 dr = importlib.import_module("wsc.search.deep_research")
@@ -94,3 +94,15 @@ def test_openserp_reuses_one_route(monkeypatch, q, expected):
     monkeypatch.setattr(dr, "search_openserp", lambda text, limit, engine, cancel_event: calls.append((text, engine)) or [])
     dr.federated_search(q, engines=("openserp",), cache_ttl=0)
     assert calls == [(q, expected)]
+
+
+def test_compare_each_shared_alias_once_without_url_fragments():
+    assert locate_title("[x](https://example.org/a_(1)#Alias)", "Alias") is None
+    leads = [dict(title=name, **{"from": PAGE}) for name in ("North", "South", "SOUTH")]
+    first = "North and South\n**Number:** 1"
+    second = "[x](/a_(1)#North) South\n**Number:** 2"
+    result = compare_titles(leads, [dict(url=RECORDS[0], markdown=first), dict(url=RECORDS[1], markdown=second)])
+    assert len(result["title_mentions"]) == 3
+    diff, = result["differences"]
+    assert diff["title"] == "South"
+    assert [r["value"] for r in diff["records"]] == ["1", "2"]
