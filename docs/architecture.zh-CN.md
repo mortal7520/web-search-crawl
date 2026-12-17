@@ -58,6 +58,20 @@ flowchart TD
 
 ## 如何读结果
 
+假设你想找做增量计算的 Salsa，也想知道别的语言有没有借鉴它。用名称和用途发起一次研究。
+
+```sh
+wsc-py research "incremental computation" --target Salsa --platform github --rounds 2 --limit 1
+```
+
+MCP 的 `research` 接受同名参数。第一轮按用途搜，可能先读到 [.NET 项目 Tacos](https://github.com/nuskey8/Tacos/blob/e83543b8d69d12b611cfe3a6a4f110bb081a4e87/README.md#L12)。缺少目标时，第二轮可以按名称补查。若候选里有多个同名仓库，优先读已读页面指向的那个。原文中的链接不会自行触发抓取。有站点或其他检索限定时，保留原查询。每轮的候选上限由 `limit` 控制，目标补查最多再读一个页面。
+
+沿 `evidence.direct` 找到 [Salsa](https://github.com/salsa-rs/salsa) 后，检查 `evidence.discoveries`。只有两端都读到且原文中能定位链接，才附上关联节选。`start` 从提取后完整 Markdown 的第 0 个字符起算，`end` 不含末端。两端之间有引用关系，不能算两份独立证明。对 .NET 开发者，移植方如何借用原项目的思路也值得读。
+
+只给仓库名时，`repository_name` 仅表示名称相符，`identity_unverified` 提醒仍需核对身份。知道所有者时可直接给 `--target salsa-rs/salsa`。在普通网页上，目标按页面标题匹配。显式目标没读到时返回 `ok=false` 和缺口，仍保留读到的旁支。省略目标沿用普通研究流程。
+
+若任务已给出明确版本，可以直接核对版本。
+
 ```sh
 wsc-py search arxiv 1706.03762v1 --limit 1 --no-cache
 wsc-py research 1706.03762v1 --rounds 2
