@@ -104,6 +104,7 @@ def test_compare_each_shared_alias_once_without_url_fragments():
     assert locate_title("[ref]()藍川", "藍川")
     assert locate_title("[x](\n/a#Alias)", "Alias") is None
     assert locate_title("[x](\r\n</a#Alias>)", "Alias") is None
+    assert locate_title("[x](\n\nAlias)", "Alias")
     assert locate_title("[x](https://example.org/a_(1)#Alias)", "Alias") is None
     leads = [dict(title=name, **{"from": PAGE}) for name in ("North", "South", "SOUTH")]
     first = "North and South\n**Number:** 1"
@@ -144,3 +145,14 @@ def test_read_one_numbered_record_within_budget_and_cite_only_visible_number(mon
     else:
         assert e["identifiers"] == [] and "1920.391" not in render_brief(result)
     assert dr.deep_research(title, rounds=1, max_fetch=1)["fetched"][0]["url"] == urls[0]
+
+
+@pytest.mark.parametrize("text", [
+    "## Details\n\n**Accession Number:** 1920.391",
+    "## Catalogue\n### Reference Number\n\n1920.391",
+])
+def test_heading_does_not_hide_nested_catalogue_fields(text):
+    from wsc.search.aliases import identifiers
+
+    item, = identifiers(dict(url=RECORDS[0], markdown=text))
+    assert text[item["start"]:item["end"]] == item["value"] == "1920.391"

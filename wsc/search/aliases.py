@@ -51,7 +51,7 @@ def language_titles(url: str, html: str, question: str) -> list[dict[str, str]]:
 def _destinations(text: str):
     # Keep offsets in the original Markdown. A closing ')' can be followed
     # directly by visible text in languages that do not separate words.
-    marker = re.compile(r"\]\([ \t\r\n]*|https?://|www\.", re.I)
+    marker = re.compile(r"\]\([ \t]*(?:\r?\n[ \t]*)?|https?://|www\.", re.I)
     token = re.compile(r"[^\s<>]*")
     pos = 0
     while link := marker.search(text, pos):
@@ -95,7 +95,8 @@ def record_fields(text: str) -> dict[str, dict]:
     repeated = set()
     for match in re.finditer(
         r"(?m)^(?:[ \t*-]*\*\*([^*:\r\n：]{2,42})[:：]\*\*[ \t]+"
-        r"|#{2,4} ([^#\r\n]{2,42})[ \t]*\r?\n(?:[ \t]*\r?\n)?)"
+        r"|#{2,4} ([^#\r\n]{2,42})[ \t]*\r?\n(?:[ \t]*\r?\n)?"
+        r"(?![ \t*-]*(?:#|\*\*)))"
         r"([^\n]{1,100})$", text
     ):
         label, value = (match[1] or match[2]).strip(), match[3].strip()
