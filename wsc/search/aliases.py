@@ -98,16 +98,19 @@ def record_fields(text: str) -> dict[str, dict]:
     # Look ahead at the value so a nested field always gets its own match.
     for match in re.finditer(rf"(?m)^(?:{inline}|{heading})(?=([^\n]{{1,100}})$)", text):
         label, value = (match[1] or match[2]).strip(), match[3].strip()
-        if re.match(inline, value) or re.match(r"#{1,6}(?:[ \t]|$)", value):
-            continue
         if not label or not value or not any(ch.isdigit() for ch in value) or "://" in value:
             continue
         if label in fields:
             repeated.add(label)
         start = match.start(3) + len(match[3]) - len(match[3].lstrip())
-        if re.fullmatch(r"\*\*[^*]+\*\*", value):
-            start += 2
-            value = value[2:-2]
+        if match[2]:
+            if re.fullmatch(r"\*\*[^*]+\*\*", value):
+                start += 2
+                value = value[2:-2]
+            # Heading values must be plain. Do not interpret the next
+            # heading, list or nested label as data belonging to this one.
+            if not re.fullmatch(r"#?[\w(][\w./:() –-]*", value) or value.endswith(":"):
+                continue
         fields[label] = {"value": scrub_credentials(value), "start": start, "end": start + len(value)}
     return {k: v for k, v in fields.items() if k not in repeated}
 

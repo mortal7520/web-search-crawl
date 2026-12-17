@@ -165,3 +165,12 @@ def test_catalogue_value_is_not_a_label(value):
     text = "## Reference Number\n\n" + value
     item, = identifiers(dict(url=RECORDS[0], markdown=text))
     assert text[item["start"]:item["end"]] == item["value"] == value.strip("*")
+
+
+def test_heading_filter_does_not_change_inline_field_syntax():
+    from wsc.search.aliases import record_fields
+
+    assert record_fields("**Box:** # 42")["Box"]["value"] == "# 42"
+    assert record_fields("**Outer:** **Inner:** 1920")["Outer"]["value"] == "**Inner:** 1920"
+    assert not record_fields("## Details\n\n**Object Number**: 1920.391")
+    assert not record_fields("## Reference Number\n\n**1920.391:**")
