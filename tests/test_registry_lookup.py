@@ -85,3 +85,13 @@ def test_numeric_and_label():
                                 "网页有 500 个引用", "HTTP 403 site:example.org", "HTTP 409 -blog"])
 def test_conflicts(q):
     assert status_hint(q) is None
+
+
+def test_registry_witness_survives_archiving(tmp_path):
+    from wsc.kernel.archive import read_markdown_blob, store_markdown_blob
+
+    text = HEADER + "100,Continue,[RFC 9110]\r\n" + ROW + "\r\n"
+    ref = store_markdown_blob(text, archive_dir=tmp_path)
+    _, proof = resolve_status(dict(markdown=text, meta={"archive_ref": ref}), "429")
+    saved = read_markdown_blob(proof["archive_ref"], archive_dir=tmp_path)
+    assert saved == text and saved[proof["start"]:proof["end"]] == ROW

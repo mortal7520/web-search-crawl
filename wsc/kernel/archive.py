@@ -69,7 +69,9 @@ def read_markdown_blob(ref: str, *, archive_dir: Path | None = None) -> str:
     if not target.is_file():
         return ""
     try:
-        return target.read_text(encoding="utf-8", errors="replace")
+        # Preserve the exact characters used for the digest and citation offsets.
+        with target.open(encoding="utf-8", errors="replace", newline="") as stream:
+            return stream.read()
     except OSError:
         return ""
 
