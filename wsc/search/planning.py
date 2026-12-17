@@ -13,6 +13,7 @@ from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.providers import is_cjk_query, repository_matches
 from wsc.search.qualifications import limitation_query
+from wsc.search.sections import main_heading
 
 
 @dataclass(frozen=True)
@@ -115,13 +116,23 @@ class ResearchPlan:
             # Require the landed address AND a title label. A mention, a provider
             # snippet, or a link to another document does not establish identity.
             label = req.document
-            pages = []
+            pages, conflicts = [], []
+            pattern = re.compile(rf"{re.escape(label)}(?:$|[\s:：|])", re.I)
             for page in task.originals.values():
-                title = (page.get("title") or "").strip()
-                if (self.document_path(page["url"])
-                        and re.match(rf"{re.escape(label)}(?:$|[\s:：|])", title, re.I)):
+                url = page["url"]
+                if not self.document_path(url) or not pattern.match((page.get("title") or "").strip()):
+                    continue
+                heading = main_heading(page["markdown"])
+                relations = sorted({claim["version_relation"] for (origin, _), claim in task.origins.items()
+                                    if origin == url and claim.get("version_relation")})
+                if heading and not pattern.match(heading["title"]):
+                    conflicts.append(dict(url=url, reason="heading_mismatch", heading=heading))
+                elif relations:
+                    conflicts.append(dict(url=url, reason="other_version", relations=relations))
+                else:
                     pages.append(page)
-            check("document_label", [p["url"] for p in pages], label=label)
+            check("document_label", [p["url"] for p in pages] or [c["url"] for c in conflicts],
+                  label=label, candidate=not pages, conflicts=conflicts)
             # Never join half an answer from one landing to half from another.
             best = []
             for page in pages:
@@ -164,8 +175,9 @@ class ResearchPlan:
                 status = "candidate"
         elif self.request.document:
             if "document_label" not in observed:
-                gaps.append("document_label_missing")
-                status = "unresolved"
+                disputed = any(c["kind"] == "document_label" and c["state"] == "candidate" for c in checks)
+                gaps.append("document_identity_uncertain" if disputed else "document_label_missing")
+                status = "candidate" if disputed else "unresolved"
             elif any(c["kind"] == "literal" and c["state"] == "missing" for c in checks):
                 gaps.append("document_terms_missing")
                 status = "candidate"
@@ -243,12 +255,22 @@ class ResearchPlan:
         if self.request.document:
             if any(self.document_path(u) for u in task.remaining()):
                 return Decision("remaining", q, cap, self.request.sites)
-            return search("document", _document_query(q))
+            reduced = _document_query(q)
+            if (any(c.get("conflicts") for c in task.checks)
+                    and any(log["query"] == reduced for log in logs)):
+                # Keep the user's scope. Never submit terms or addresses from the page.
+                reduced = " ".join(f'"{word}"' if word == self.request.document else word
+                                   for word in reduced.split())
+            return search("document", reduced)
         if target:
             query = logs[-1]["query"]
             if count == 1 and re.fullmatch(r"[\w][\w. ]*", q):
                 query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
             return search("target", query)
+        if platform == "web" and not self.work and task.origins:
+            newer = {key for (_, key), claim in task.origins.items() if claim.get("version_relation")}
+            if newer and any(candidate_key(url) in newer for url in task.remaining()):
+                return Decision("remaining", q, cap, self.request.sites)
         if count == 1 and self.locator and candidate_key(self.locator) not in task.seen:
             return Decision("locator", q, cap, self.request.sites)
         if platform == "github" and (logs[-1]["action"] == "upstream" or (hits and hits[0].get("repository_hint"))):

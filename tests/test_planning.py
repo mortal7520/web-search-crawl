@@ -227,3 +227,67 @@ def test_document_checks_do_not_reorder_or_expand_a_closed_pool(monkeypatch, cap
     assert e["assessment"]["status"] == ("unresolved" if cap == 1 else "document_terms_located")
     assert [c["state"] for c in e["assessment"]["checks"] if c["kind"] == "source"] == [
         "observed", "missing" if cap == 1 else "observed"]
+
+
+@pytest.mark.parametrize("hint", ["heading", "latest-version", "successor-version"])
+def test_competing_edition_prevents_early_stop(monkeypatch, hint):
+    from wsc.search.brief import render_brief
+    older = "https://survey.example/drafts/ICE-LOG/"
+    queries, reads = [], []
+    def search(q, **kw):
+        queries.append(q)
+        return dict(ok=True, results=[dict(url=older if q == QUESTION else DOCUMENT)])
+    def read(u, **kw):
+        assert u in {older, DOCUMENT} and kw["respect_robots"]
+        reads.append(u)
+        html, heading = "", "ICE-LOG: Data"
+        if u == older:
+            if hint == "heading":
+                heading = "Notes on ICE-LOG"
+            else:
+                html = f'<head><link rel="{hint}" href="{DOCUMENT}"></head>'
+        return Page(url=u, status=200, html=html, title="ICE-LOG: Data",
+                    markdown=f"# {heading}\n\nMeasurements of albedo and salinity.", meta={"final_url": u})
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research(QUESTION, rounds=3)
+    assert queries == [QUESTION, "site:survey.example ICE-LOG"] and reads == [older, DOCUMENT]
+    assert "document_label" in result["rounds"][0]["pending_checks"]
+    assert result["evidence"]["halt"] == "document_terms_located"
+    label, *terms = result["evidence"]["assessment"]["checks"]
+    assert label["urls"] == [DOCUMENT] and label["conflicts"][0]["url"] == older
+    assert all(t["urls"] == [DOCUMENT] for t in terms)
+    assert ("主标题" if hint == "heading" else "版本") in render_brief(result)
+    if hint != "heading":
+        trace, = result["evidence"]["source_traces"]
+        assert trace["kind"] == hint and trace["state"] == "matched_url"
+
+
+def test_version_claim_alone_never_grants_read_or_supplies_query(monkeypatch):
+    from wsc.search.brief import render_brief
+    hidden = "https://survey.example/secret/ICE-LOG/"
+    queries, reads = [], []
+    def search(q, **kw):
+        queries.append(q)
+        return dict(ok=True, results=[dict(url=DOCUMENT)])
+    def read(u, **kw):
+        reads.append(u)
+        return Page(url=u, status=200, title="ICE-LOG", meta={"final_url": u},
+                    markdown="Measurements of albedo and salinity.",
+                    html=f'<head><link rel="latest-version" href="{hidden}"></head>')
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research(QUESTION, rounds=3)
+    assert queries == [QUESTION, "site:survey.example ICE-LOG", 'site:survey.example "ICE-LOG"']
+    assert reads == [DOCUMENT] and hidden not in json.dumps(d)
+    assert d["evidence"]["assessment"]["status"] == "candidate"
+    assert "document_identity_uncertain" in d["evidence"]["gaps"]
+    assert "原件尚未核实" in render_brief(d)
+
+
+def test_main_heading_ignores_examples_and_preserves_offsets():
+    from wsc.search.sections import main_heading
+    body = "> # quoted\r\n\r\n"+chr(96)*3+"\r\n# fenced\r\n"+chr(96)*3+"\r\n\r\nICE-LOG\r\n=======\r\n"
+    hit = main_heading(body)
+    assert hit["title"] == "ICE-LOG"
+    assert body[hit["start"]:hit["end"]] == "ICE-LOG\r\n=======\r\n"

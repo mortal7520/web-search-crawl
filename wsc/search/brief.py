@@ -212,6 +212,14 @@ def render_brief(result: dict[str, Any]) -> str:
             if check["kind"] == "document_label":
                 refs = " ".join(f"[{by_url[u]}]" for u in check["urls"])
                 lines.append(f"文档标识  {_clean(check['label'])}  {refs or '尚未在地址和标题中同时核到'}")
+                for conflict in check.get("conflicts", []):
+                    ref = by_url[conflict["url"]]
+                    if conflict["reason"] == "heading_mismatch":
+                        h = conflict["heading"]
+                        lines.append(f"[{ref}] 网页标题符合，但正文主标题为「{_clean(h['title'])}」"
+                                     f"（字符 {h['start']}–{h['end']}），单独保留为线索。")
+                    else:
+                        lines.append(f"[{ref}] 页面声明另有版本，未据此认定为当前原件。")
             elif check["kind"] == "literal":
                 for point in check["points"]:
                     lines.append(f"[{by_url[point['url']]}] {_clean(check['term'])}  字符 "
@@ -315,6 +323,7 @@ def render_brief(result: dict[str, Any]) -> str:
     if evidence.get("source_traces"):
         lines += ["", "页面标注的出处（不能据此断定首发或作者）"]
         names = {"isBasedOn": "依据材料", "dc.source": "来源", "codeRepository": "源码库",
+                 "latest-version": "页面声明的最新版", "successor-version": "后续版本",
                  "canonical": "首选网址", "cite-as": "建议引用地址", "blockquote": "引文来源", "q": "引文来源"}
         states = {"matched_url": "已读到该地址", "redirected": "发生跳转，原址未核",
                   "unknown_landing": "落点未核", "unconfirmed": "未取得可核正文", "unread": "候选未读"}
@@ -442,6 +451,7 @@ def render_brief(result: dict[str, Any]) -> str:
                 lines.append(f"    [{by_url[h['from']]}] 字符 {h['start']} 的章节「{_clean(h['title'])}」"
                              "与此目录条目同题，未据此判定结论一致。")
     gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
+            "document_identity_uncertain": "网页标题与正文主标题或版本声明存在疑点，原件尚未核实。",
             "document_label_missing": "仅凭相关页面不能确认已找到指定文档。",
             "document_terms_missing": "尚未在同一份文档里核到所列文字。",
             "no_candidates": "本次未获得可读候选，不能断定原文不存在。",

@@ -47,6 +47,23 @@ def _visible(parser, raw, heading=False):
     return " ".join(words)
 
 
+def main_heading(text: str) -> dict | None:
+    """First top-level H1 and its Markdown span, excluding quoted or fenced examples."""
+    sample = text[:16384]
+    if len(sample) < len(text):
+        sample = sample.rpartition("\n")[0]
+    parser = MarkdownIt("commonmark")
+    tokens = parser.parse(sample)
+    for i, token in enumerate(tokens):
+        if token.type != "heading_open" or token.tag != "h1" or token.level or not token.map:
+            continue
+        lines = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", sample)), len(sample)]
+        start, end = (lines[n] for n in token.map)
+        label = _visible(parser, tokens[i + 1].content[:512], heading=True)
+        return {"title": scrub_credentials(" ".join(label.split()))[:240], "start": start, "end": end}
+    return None
+
+
 def _blocks(text, wanted, names):
     """Use CommonMark line maps, never offsets in rendered or normalized text."""
     offsets = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", text)), len(text)]

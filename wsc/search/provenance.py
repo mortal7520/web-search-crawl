@@ -12,7 +12,8 @@ from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.search.fusion import candidate_key
 
 # Explicit references to material take precedence over a preferred display URL.
-_ORDER = ("isBasedOn", "codeRepository", "dc.source", "blockquote", "q", "cite-as", "canonical")
+VERSION_LINKS = ("latest-version", "successor-version")
+_ORDER = ("isBasedOn", "codeRepository", "dc.source", "blockquote", "q", "cite-as", *VERSION_LINKS, "canonical")
 
 
 def _json_sources(node):
@@ -62,7 +63,7 @@ def declarations(url: str, html: str) -> list[dict]:
 
     for n, node in enumerate(tree.css("head link[rel][href]")[:64], 1):
         rel = (node.attributes["rel"] or "").lower().split()
-        for name in ("canonical", "cite-as"):
+        for name in ("canonical", "cite-as", *VERSION_LINKS):
             if name in rel:
                 add(name, node.attributes["href"], f"head link[rel][href] #{n}")
     for n, node in enumerate(tree.css("head meta[name][content]")[:96], 1):
@@ -78,7 +79,9 @@ def declarations(url: str, html: str) -> list[dict]:
     for claim in sorted(claims, key=lambda c: _ORDER.index(c["kind"])):
         if claim["key"] == candidate_key(url) or (claim["kind"] == "canonical" and len(canonical) > 1):
             continue
-        by_key.setdefault(claim["key"], claim)
+        prior = by_key.setdefault(claim["key"], claim)
+        if claim["kind"] in VERSION_LINKS:
+            prior.setdefault("version_relation", claim["kind"])
     return list(by_key.values())[:16]
 
 
@@ -149,6 +152,8 @@ def trace(origins: dict, discovery: dict, seen: set, landings: dict) -> list[dic
         if dest not in candidates:
             continue
         row = {"from": source, "requested": candidates[dest], "field": claim["field"], "kind": claim["kind"]}
+        if claim.get("version_relation") and claim["version_relation"] != claim["kind"]:
+            row["version_relation"] = claim["version_relation"]
         page = landings.get(dest)
         if not page:
             row["state"] = "unconfirmed" if dest in seen else "unread"

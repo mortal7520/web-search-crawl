@@ -263,7 +263,10 @@ class Observation:
 
         if not self.matches:
             exacts = [u for u in pending if u in self.targets or self.discovery[u].get("document_hint")]
-            exact = next((u for u in exacts if candidate_key(u) in self.links), None)
+            newer = {key for (_, key), claim in self.origins.items() if claim.get("version_relation")}
+            exact = next((u for u in exacts if candidate_key(u) in newer), None)
+            if not exact:
+                exact = next((u for u in exacts if candidate_key(u) in self.links), None)
             if not exact and exacts:
                 exact = exacts[0]
             if exact:

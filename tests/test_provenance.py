@@ -167,3 +167,27 @@ def test_invalid_metadata_is_inert():
     assert not declarations(MIRROR, '<link rel="canonical" href="/a"><link rel="canonical" href="/b">')
     assert not declarations(MIRROR, '<link rel="canonical" href="/story"><link rel="canonical" href="/b">')
     assert declarations(MIRROR, '<link rel="CITE-AS" href="/ref">')[0]["key"] == "https://news.example.org/ref"
+
+
+def test_version_available_in_pool_is_checked_before_title_expansion(monkeypatch):
+    from wsc.search.brief import render_brief
+
+    html = f'<link rel="latest-version" href="{PAPER}">'
+    calls = simulate(monkeypatch, [MIRROR, MORE, PAPER], html)
+    queries = []
+    search = dr.federated_search
+    def log(q, **kw):
+        queries.append(q)
+        return search(q, **kw)
+    read = dr.fetch
+    def titled(url, **kw):
+        page = read(url, **kw)
+        page.title = "Reading annual releases"
+        return page
+    monkeypatch.setattr(dr, "federated_search", log)
+    monkeypatch.setattr(dr, "fetch", titled)
+    d = dr.deep_research("tidal records", rounds=2, max_fetch=1)
+    assert calls == [MIRROR, PAPER] and queries == ["tidal records"]
+    assert d["rounds"][-1]["action"] == "remaining"
+    assert "页面声明的最新版" in render_brief(d)
+    assert d["evidence"]["source_traces"][0]["state"] == "matched_url"
