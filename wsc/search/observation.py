@@ -88,7 +88,8 @@ class Observation:
                          for row in self.catalogue["records"])
             if record:
                 self.records.add(url)
-            elif (len(terms) > 1 and sample.strip() and len(terms.intersection(_terms(sample))) < 2
+            elif (len(terms) > 1 and (sample.strip() or url in self.deferred)
+                  and len(terms.intersection(_terms(sample))) < 2
                   and not eligible):
                 self.deferred.add(url)
                 return

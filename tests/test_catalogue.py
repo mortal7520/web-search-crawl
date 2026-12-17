@@ -90,3 +90,18 @@ def test_stronger_late_evidence_revives_a_weak_candidate(installed, monkeypatch)
     result = dr.deep_research("Cold Sky Rene Couleur")
     assert [r["fetched"] for r in result["rounds"]] == [0, 2]
     assert "weak_matches" not in result["evidence"]
+
+
+@pytest.mark.parametrize("first,second", [(0, 4), (1, 4), (3, 3), (4, 2)])
+def test_reuse_only_unspent_budget_without_reviving_empty_hits(installed, monkeypatch, first, second):
+    from wsc.kernel.models import Page
+    weak = "https://example.org/soda"
+    rows = [dict(url=f"https://archive.example/{n}", title="Cold Sky") for n in range(10)]
+    batches = iter([[dict(url=weak, title="Sky"), *rows[:first]],
+                    [dict(url=weak, title=""), *rows[first:]]])
+    monkeypatch.setattr(dr, "federated_search", lambda *args, **kw: dict(ok=True, results=next(batches)))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown="Cold Sky"))
+    result = dr.deep_research("Cold Sky Rene Couleur")
+    assert [r["fetched"] for r in result["rounds"]] == [first, second]
+    assert result["evidence"]["weak_matches"] == [weak]
+    assert all(p["url"] != weak for p in result["fetched"])

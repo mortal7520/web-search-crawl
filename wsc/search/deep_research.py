@@ -396,6 +396,9 @@ def deep_research(
                 task.offer(hit, cur_query, rank, ridx)
                 fresh.append(url)
         cap = fetch_budget if ridx == 1 else min(fetch_budget, max(1, fetch_budget // 2))
+        if ridx == 2 and catalogue.get("records"):
+            # Reuse only unspent first-round reads within both original ceilings.
+            cap = min(fetch_budget, cap + fetch_budget - len(all_pages))
         if target and ridx > 1 and not task.matches:
             # Do not spend the remaining budget reading unrelated namesakes.
             cap = min(cap, 1)

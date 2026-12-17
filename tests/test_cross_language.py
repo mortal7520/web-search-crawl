@@ -174,3 +174,6 @@ def test_heading_filter_does_not_change_inline_field_syntax():
     assert record_fields("**Outer:** **Inner:** 1920")["Outer"]["value"] == "**Inner:** 1920"
     assert not record_fields("## Details\n\n**Object Number**: 1920.391")
     assert not record_fields("## Reference Number\n\n**1920.391:**")
+    text = "**Details:** **1920.391**\n## Details\n\n**Object Number**: 1920.391"
+    field = record_fields(text)["Details"]
+    assert text[field["start"]:field["end"]] == field["value"] == "1920.391"
