@@ -113,3 +113,43 @@ def test_comparison_is_per_distinct_extract_and_leaves_semantics_open(material):
     assert r["entailment"] == "unverified_without_model" and not r["findings"] and not r["claims"]
     assert "[1,3] 找到" in render_brief(d)
     assert dr.deep_research(TOPIC, purpose="locate", sources=[A, B], needs=needed)["research"]["matrix"] == []
+
+
+@pytest.mark.parametrize("case", ["different", "late_copy", "common_bibliography", "too_long", "many_refs"])
+def test_check_actual_texts_after_short_alignment_window(monkeypatch, case):
+    paragraphs = " ".join("field"+str(i) for i in range(2300))
+    extra = " ".join("slot"+str(i+4000) for i in range(2300))
+    if case == "late_copy":
+        common = "One precise reading after independent observations was reported in the meeting."
+        paragraphs += " " + common
+        extra += " XXX " + common.upper()
+    if case == "common_bibliography":
+        paragraphs += " doi:10.8765/old"
+        extra += " https://doi.org/10.8765/OLD"
+    if case == "too_long":
+        extra += "y" * 96000
+    if case == "many_refs":
+        extra += " ".join(f" doi:10.8765/q{k}" for k in range(98))
+    pages = {A: LEFT+"\n\n"+paragraphs, B: RIGHT+"\n\n"+extra}
+    monkeypatch.setattr(dr, "fetch", lambda url, **k: Page(url=url, status=200, markdown=pages[url],
+                                                           meta={"final_url": url}))
+    msg, reviews = session("transfer")
+    connection = dict(kind="transfer", shared="Buffer control", requires="C2", boundary="C4",
+                      risk="Capacity does not determine the service rate.")
+    change = dict(kind="independent_delta", main="C1", additional="C3", before="Increase storage",
+                  changes_decision="Measure drainage before adding capacity", independence="Different instruments",
+                  connection=connection)
+    data = step(msg, dict(reviews=reviews, findings=[change]))["result"]
+    assert data["evidence"]["source_comparison"]["partial"]
+    assert bool(data["research"]["findings"]) == (case == "different")
+    assert data["research"]["independence"] == "unverified"
+
+
+@pytest.mark.parametrize("start", range(16))
+def test_full_pair_does_not_miss_a_matching_run_between_windows(start):
+    from wsc.search.comparison import compare_full_pair
+    shared = "abcdefghijklmnopqrstuvwx0123456789ABCDEFGHIJKLMN"
+    assert len(shared) == 48
+    a = "h" * start + " ".join(shared)
+    b = "g" * (3001 + 2 * start) + shared.swapcase()
+    assert compare_full_pair(a, b) == compare_full_pair(b, a) == "text_overlap"

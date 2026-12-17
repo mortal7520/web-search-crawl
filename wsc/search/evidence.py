@@ -11,7 +11,7 @@ from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.aliases import locate_title
 from wsc.search.brief import passage
 from wsc.search.cognition import Cognition, ProposedClaim, UNVERIFIED
-from wsc.search.comparison import source_relations
+from wsc.search.comparison import compare_full_pair, source_relations
 from wsc.search.criteria import literal_spans
 from wsc.search.decisions import check_contrasts, grounded_connection, matrix
 from wsc.search.providers import _domain
@@ -104,6 +104,7 @@ class ResearchResult:
     findings: list[dict] = field(default_factory=list)
     criteria: list[dict] = field(default_factory=list)
     contrasts: list[dict] = field(default_factory=list)
+    pair_checks: dict[tuple[int, int], str] = field(default_factory=dict)
     rejected: int = 0
 
     def _locate(self):
@@ -284,12 +285,17 @@ class ResearchResult:
             return False
         comparison = self.evidence.get("source_comparison", {})
         pair = {g["citations"][0] for g in comparison.get("groups", ()) if g["sha256"] in families}
-        if len(pair) != 2 or pair.intersection([*comparison.get("partial", ()), *comparison.get("not_aligned", ())]):
+        if len(pair) != 2 or pair.intersection(comparison.get("not_aligned", ())):
             return False
-        if any(pair <= {m["citation"] for m in ref["mentions"]}
-               for ref in comparison.get("shared_references", ())):
+        if any(pair <= set(x["citations"]) for x in comparison.get("overlaps", ())):
             return False
-        return not any(pair <= set(x["citations"]) for x in comparison.get("overlaps", ()))
+        # The short alignment and displayed references can both be clipped.
+        # Check the actual pair only after the other gates. Max six proposals.
+        key = tuple(sorted(pair))
+        if key not in self.pair_checks:
+            material = list(self.graph.originals.values())
+            self.pair_checks[key] = compare_full_pair(*(material[n-1]["markdown"] for n in key))
+        return self.pair_checks[key] == "no_overlap_detected"
 
     def evaluate(self):
         eligible = self._locate()
@@ -334,6 +340,8 @@ class ResearchResult:
         return dict(task=task_view(self.spec), frontier=graph.frontier.snapshot(),
                     reads=graph.read_ledger(self.spec), criteria=self.criteria,
                     relations=graph.relations, independence="unverified", contrasts=self.contrasts,
+                    pair_checks=[dict(citations=list(pair), result=outcome)
+                                 for pair, outcome in self.pair_checks.items()],
                     matrix=list(matrix(self.criteria, graph)) if self.spec.purpose == "compare" else [],
                     distinct_texts=len({a["text_sha256"] for a in graph.artifacts.values()}),
                     cognition=self.cognition.report(), state=state,

@@ -32,6 +32,37 @@ def _reference_matches(text):
         yield from islice(_REFERENCE.finditer(text, start), 96)
 
 
+def _reference_key(match):
+    if match[4]:
+        return "doi", match[4].rstrip(".").lower()
+    if match[5]:
+        return "arXiv", match[5].lower()
+    return "RFC", match[1] or match[2], match[3]
+
+
+def compare_full_pair(left: str, right: str) -> str:
+    """Screen a proposed pair for reused text and IDs, never certify independence."""
+    if not left or not right or max(len(left), len(right)) > 96_000:
+        return "not_compared"
+    refs, texts = [], []
+    for body in (left, right):
+        cited = list(islice(_REFERENCE.finditer(body), 97))
+        if len(cited) > 96:
+            return "reference_limit"
+        refs.append({_reference_key(m) for m in cited})
+        texts.append("".join(c for c in body.casefold() if c.isalnum()))
+    if refs[0] & refs[1]:
+        return "shared_reference"
+    # Index every 16th 32-character window in one text, check every window
+    # of the other. Any shared 48-character run contains an indexed window,
+    # whatever the offsets. Exact string comparisons, no probabilistic hashes.
+    a, b = sorted(texts, key=len)
+    samples = {a[i:i+32] for i in range(0, len(a)-31, 16)}
+    if any(b[i:i+32] in samples for i in range(len(b)-31)):
+        return "text_overlap"
+    return "no_overlap_detected"
+
+
 def _mentions(pages, groups):
     """Literal references in distinct extracts. Never infer copying or follow an address."""
     references = {}
@@ -39,12 +70,7 @@ def _mentions(pages, groups):
         i = group["citations"][0]
         text = pages[i-1]["markdown"]
         for match in _reference_matches(text):
-            if match[4]:
-                key = ("doi", match[4].rstrip(".").lower())
-            elif match[5]:
-                key = ("arXiv", match[5].lower())
-            else:
-                key = ("RFC", match[1] or match[2], match[3])
+            key = _reference_key(match)
             references.setdefault(key, {}).setdefault(i, dict(citation=i, start=match.start(), end=match.end(),
                                                              excerpt=scrub_credentials(match[0])))
     return references
