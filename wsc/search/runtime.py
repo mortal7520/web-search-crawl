@@ -81,8 +81,7 @@ class ResearchRun:
                 result = discover(self.plan, step, fresh=bool(self.plan.request.track))
             hits, fresh = _offer(self, step, result)
             task.frontier.suggestions.clear()
-            if (not req.legacy and not req.sources and step.read_limit and not self.plan.version
-                    and not self.plan.standard_url and not req.manual and not step.host):
+            if step.read_limit and self.plan.allows_suggestions(step):
                 menu = task.frontier.menu()
                 if len(menu) > 1:
                     proposals = yield from self.cognition.ask(

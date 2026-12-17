@@ -426,16 +426,16 @@ class EvidenceGraph:
         if linked and len(chosen) < cap:
             take(linked, "linked_candidate")
             self.discovery[linked]["linked_from"] = self.links[candidate_key(linked)]
+        if reserved and not chosen and not any(candidate_key(u) in self.seen for u in self.records):
+            record = next((u for u in pending if u in self.records), None)
+            if record:
+                take(record, "numbered_record_candidate")
         # A soft nomination must not displace the first ranked lookup on a
         # precision task. An exploration task may spend its first slot on it.
         if (len(chosen) < cap and (chosen or self.readings or self.frontier.exploring)
                 and (nominated := self.frontier.next_suggestion(pending))):
             take(nominated, "proposed_lead")
             self.discovery[nominated]["proposal"] = self.frontier.suggestions[nominated]
-        if reserved and not chosen and not any(candidate_key(u) in self.seen for u in self.records):
-            record = next((u for u in pending if u in self.records), None)
-            if record:
-                take(record, "numbered_record_candidate")
         # A missing term after a single page is too weak to displace the next
         # ranked result. Strong links above still apply, and the lead remains
         # visible in coverage even if the budget ends here.

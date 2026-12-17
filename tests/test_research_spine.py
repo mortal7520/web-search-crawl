@@ -149,3 +149,16 @@ def test_claims_must_be_anchored_before_decisions(reads, monkeypatch, case, acce
     r = send(msg, dict(reviews=reviews, findings=[change]))["result"]["research"]
     assert bool(r["findings"]) is accepted
     assert r["rejected_proposals"] == int(not accepted)
+
+def test_reserved_record_precedes_a_soft_nomination(reads, monkeypatch):
+    urls = [*URLS[:2], "https://museum.example/records/173"]
+    rows = [dict(url=url, title="Quartz calibration in collections" if i == 2 else "")
+            for i, url in enumerate(urls)]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=rows))
+    monkeypatch.setattr(dr, "fetch", lambda url, **kw: Page(url=url, status=200, markdown=TEXT[0]))
+    msg = send(start(max_reads=2, rounds=1, purpose="investigate"))
+    msg = send(msg, [{"lead_id": "L1", "reason": "start from the top"},
+                     {"lead_id": "L2", "reason": "a less relevant article"}])
+    while not msg.get("done"):
+        msg = send(msg)
+    assert [p["url"] for p in msg["result"]["fetched"]] == [urls[0], urls[2]]

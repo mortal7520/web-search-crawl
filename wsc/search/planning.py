@@ -123,13 +123,17 @@ class ResearchPlan:
         return tuple(c["term"] for c in checks
                      if c["kind"] == "literal" and c["state"] != "observed") or self.request.terms
 
+    def allows_suggestions(self, step: Decision) -> bool:
+        req = self.request
+        return not (req.legacy or req.sources or req.manual or req.target or req.terms
+                    or req.required_text or req.symbol or req.version or self.version
+                    or self.origin_topic or self.standard_url or step.host)
+
     def batches(self, step: Decision, fresh: list[str], cap: int):
         """Select reads under one decision. Never reorder or shorten an explicit source list."""
         req, task = self.request, self.task
         # Reads for a hard constraint or a known object take precedence.
-        task.frontier.exploring = (req.purpose != "locate" and not req.legacy
-                                   and not (req.target or req.sources or req.manual or req.terms or self.version
-                                            or self.standard_url or step.host))
+        task.frontier.exploring = req.purpose != "locate" and self.allows_suggestions(step)
         if req.legacy:
             yield list(dict.fromkeys(fresh))[:cap]
         elif step.action in {"supplied", "paired_indexes"}:
