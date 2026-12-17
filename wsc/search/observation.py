@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from wsc.kernel.net_guard import scrub_credentials
-from wsc.search.aliases import compare_titles
-from wsc.search.brief import passage
+from wsc.search.aliases import compare_titles, identifiers
+from wsc.search.brief import _terms, passage
 from wsc.search.fusion import candidate_key, requested_title
 
 
@@ -27,6 +28,20 @@ def verify_version(page: dict[str, Any], version: str, url: str) -> bool:
                                page["markdown"][:600])))
 
 
+def _record_candidate(hit: dict, question: str) -> bool:
+    """A stable-looking record path is a reason to read, never proof of origin."""
+    try:
+        path = unquote(urlsplit(hit["url"]).path)
+    except ValueError:
+        return False
+    if not re.search(r"/(?:artworks?|works?|objects?|records?|items?|collections?(?:/search)?)/"
+                     r"(?=[\w.-]*\d)[\w.-]+(?:/|$)", path, re.I):
+        return False
+    terms = set(_terms(question))
+    visible = set(_terms(str(hit.get("title") or "")))
+    return len(visible & terms) >= 2 and terms <= visible | set(_terms(path))
+
+
 class Observation:
     """One research request, no cross-task state, no implicit link traversal."""
 
@@ -40,6 +55,7 @@ class Observation:
         self.platform = platform
         self.discovery: dict[str, dict[str, Any]] = {}
         self.targets: set[str] = set()
+        self.records: set[str] = set()
         self.seen: set[str] = set()
         self.links: dict[str, str] = {}
         self.originals: dict[str, dict[str, Any]] = {}
@@ -61,6 +77,8 @@ class Observation:
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
         if self._matches(url, str(hit.get("title") or "")):
             self.targets.add(url)
+        if self.platform == "web" and not self.target and _record_candidate(hit, self.question):
+            self.records.add(url)
         # A shared snippet is only a display grouping. Even a readable
         # representative does not prove that all other pages are identical.
         for other in hit.get("also_seen_at", ()):
@@ -77,9 +95,9 @@ class Observation:
         reserve = int(cap > 1 and len(self.remaining()) > cap)
         yield self.plan(fresh, cap - reserve)
         if reserve:
-            yield self.plan(fresh, 1)
+            yield self.plan(fresh, 1, reserved=True)
 
-    def plan(self, fresh: list[str], cap: int) -> list[str]:
+    def plan(self, fresh: list[str], cap: int, *, reserved: bool = False) -> list[str]:
         """Protect one exact lead, then a corroborating path, then breadth."""
         pending = dict.fromkeys(u for u in [*fresh, *self.discovery] if candidate_key(u) not in self.seen)
         chosen: list[str] = []
@@ -113,6 +131,10 @@ class Observation:
         if linked and len(chosen) < cap:
             take(linked, "linked_candidate")
             self.discovery[linked]["linked_from"] = self.links[candidate_key(linked)]
+        if reserved and not chosen and not any(candidate_key(u) in self.seen for u in self.records):
+            record = next((u for u in pending if u in self.records), None)
+            if record:
+                take(record, "numbered_record_candidate")
         # Keep ranking order except for the last slot when earlier reads
         # all come from the same providers. This is a lead, not proof.
         for url in pending:
@@ -232,6 +254,7 @@ class Observation:
                                 "basis": "page_link", **proof})
         evidence["discoveries"] = discoveries
         evidence["passages"] = self.passages
+        evidence["identifiers"] = [item for pg in self.originals.values() for item in identifiers(pg)]
         if self.aliases:
             evidence.update(compare_titles(self.aliases, list(self.originals.values())))
         return evidence

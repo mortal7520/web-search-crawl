@@ -113,3 +113,34 @@ def test_compare_each_shared_alias_once_without_url_fragments():
     diff, = result["differences"]
     assert diff["title"] == "South"
     assert [r["value"] for r in diff["records"]] == ["1", "2"]
+
+
+@pytest.mark.parametrize("status", [200, 451])
+def test_read_one_numbered_record_within_budget_and_cite_only_visible_number(monkeypatch, status):
+    title = "Blue river morning"
+    record = "https://archive.example/objects/726/blue-river-morning"
+    urls = ["https://one.example/intro", "https://two.example/post",
+            "https://three.example/artworks/836/blue-river", record]
+    rows = [dict(url=u, title="Blue river") for u in urls]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=rows))
+    body = "Blue river morning on the coast.\n## Reference Number\r\n\r\n1920.391\r\n"
+
+    def read(url, **kw):
+        assert kw["respect_robots"]
+        if url == record:
+            return Page(url=url, status=status, markdown=body)
+        return Page(url=url, status=200, markdown="In the morning by the river.")
+
+    monkeypatch.setattr(dr, "fetch", read)
+    result = dr.deep_research(title, rounds=1, max_fetch=2)
+    assert [p["url"] for p in result["fetched"]] == [urls[0], record]
+    e = result["evidence"]
+    assert not e["direct"] and e["unread"] == urls[1:3]
+    if status == 200:
+        item, = e["identifiers"]
+        assert item["url"] == record
+        assert body[item["start"]:item["end"]] == item["value"] == "1920.391"
+        assert "1920.391" in render_brief(result)
+    else:
+        assert e["identifiers"] == [] and "1920.391" not in render_brief(result)
+    assert dr.deep_research(title, rounds=1, max_fetch=1)["fetched"][0]["url"] == urls[0]

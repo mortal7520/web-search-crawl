@@ -93,15 +93,28 @@ def record_fields(text: str) -> dict[str, dict]:
     """Short, explicitly labelled values in catalogues. Keep the exact source span."""
     fields = {}
     repeated = set()
-    for match in re.finditer(r"(?m)^[ \t*-]*\*\*([^*:\n：]{2,42})[:：]\*\*[ \t]+([^\n]{1,100})$", text):
-        label, value = (s.strip() for s in match.groups())
+    for match in re.finditer(
+        r"(?m)^(?:[ \t*-]*\*\*([^*:\r\n：]{2,42})[:：]\*\*[ \t]+"
+        r"|#{2,4} ([^#\r\n]{2,42})[ \t]*\r?\n(?:[ \t]*\r?\n)?)"
+        r"([^\n]{1,100})$", text
+    ):
+        label, value = (match[1] or match[2]).strip(), match[3].strip()
         if not label or not value or not any(ch.isdigit() for ch in value) or "://" in value:
             continue
         if label in fields:
             repeated.add(label)
-        start = match.start(2) + len(match[2]) - len(match[2].lstrip())
+        start = match.start(3) + len(match[3]) - len(match[3].lstrip())
         fields[label] = {"value": scrub_credentials(value), "start": start, "end": start + len(value)}
     return {k: v for k, v in fields.items() if k not in repeated}
+
+
+def identifiers(page: dict) -> list[dict]:
+    """Expose literal catalogue identifiers, never an ID inferred from a URL."""
+    labels = {"object number", "reference number", "accession number", "inventory number",
+              "catalogue number", "catalog number", "isbn", "doi", "馆藏号", "藏品编号", "作品番号"}
+    return [{"url": page["url"], "field": label, **field}
+            for label, field in record_fields(page["markdown"]).items()
+            if label.casefold() in labels and re.fullmatch(r"[\w./:() –-]{1,64}", field["value"])]
 
 
 def compare_titles(leads: list[dict[str, str]], pages: list[dict]) -> dict:

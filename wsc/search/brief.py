@@ -124,6 +124,11 @@ def render_brief(result: dict[str, Any]) -> str:
             for diff in evidence["differences"]:
                 values = (f"[{by_url[v['url']]}] {_clean(v['value'])}" for v in diff["records"])
                 lines.append(f"{_clean(diff['title'])} · {_clean(diff['field'])}  " + "  /  ".join(values))
+    if evidence.get("identifiers"):
+        lines += ["", "原页标注的编号（需结合题名核对）"]
+        for item in evidence["identifiers"]:
+            lines.append(f"[{by_url[item['url']]}] {_clean(item['field'])}  {_clean(item['value'])}"
+                         f"  字符 {item['start']}–{item['end']}")
     if evidence["direct"]:
         basis = {"verified_version": "版本已核实", "repository_name": "仓库名相符", "title_only": "标题相符"}
         lines += ["", "目标核对"]
