@@ -693,6 +693,17 @@ def _research_lines(report):
     status = ("语义支持未核实" if report["entailment"] == "unverified_without_model"
               else "语义判断见各条依据")
     lines = [f"{tiers}  {len(report['anchors'])} 处原文定位，{status}。"]
+    if report.get("criteria"):
+        lines.append("逐项回查（只核对文字，不据此判定条件成立）")
+        anchors = {a["anchor_id"]: a for a in report["anchors"]}
+        for check in report["criteria"]:
+            label = {"located": "找到字句", "related": "仅有相关片段", "missing": "已读范围未找到"}[check["state"]]
+            where = "限定片段" if check["scope"] == "selected_passages" else "已读材料"
+            who = "建议核对" if check["origin"] == "proposal" else "指定"
+            lines.append(f"{who}  {_clean(check['term'])}  {label}（{where}）")
+            for key in check["anchors"][:2]:
+                a = anchors[key]
+                lines.append(f"    [{a['citation']}] 字符 {a['start']}–{a['end']}  {_clean(a['excerpt'])[:420]}")
     inputs = report["reads"]["inputs"]
     if any("same_as" in item or item["state"] != "cited" for item in inputs):
         for item in inputs:

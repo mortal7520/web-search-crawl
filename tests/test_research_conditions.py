@@ -1,0 +1,110 @@
+"""The same task must account for each condition without inventing a yes/no answer."""
+import importlib
+import json
+
+import pytest
+
+from wsc.kernel.models import Page
+from wsc.search.brief import render_brief
+from wsc.search.cognition import Cognition, UNVERIFIED
+from wsc.surfaces.mcp_search import research
+
+dr = importlib.import_module("wsc.search.deep_research")
+A, B, C = ("https://handbook.example/" + x for x in ("install", "quickstart", "limits"))
+
+
+@pytest.fixture
+def guide(monkeypatch):
+    searches = []
+    reads = []
+    pages = {
+        A: "Pixel Mill can run with Docker. [version](https://docs.example/premium) for the web.",
+        B: "Pixel Mill quickstart. The product supports Docker for local testing.",
+        C: "Pixel Mill keeps an offline archive. Exports cost one credit per run.",
+    }
+
+    def search(q, **opts):
+        searches.append(q)
+        return dict(ok=True, results=[dict(title=t, url=u, source="guide") for u, t in
+                    [(A, "Pixel Mill setup"), (B, "Docker examples"), (C, "Pixel Mill offline archive")]])
+
+    def read(u, **opts):
+        assert opts["respect_robots"]
+        reads.append(u)
+        return Page(url=u, status=200, markdown=pages[u], meta={"final_url": u})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    return searches, reads, pages
+
+
+def test_two_slots_include_uncovered_condition_and_do_not_assert_entailment(guide):
+    q = "Pixel Mill"
+    needs = ["Docker", "offline archive", "premium", "run without Docker"]
+    d = json.loads(research(q, needs=needs, max_reads=2, rounds=1))
+    searched, reads, pages = guide
+    assert searched == [q] and reads == [A, C]
+    r = d["research"]
+    assert r["reads"]["attempts"][1]["reason"] == "pending_criterion"
+    assert [row["term"] for row in r["criteria"]] == needs
+    assert [row["state"] for row in r["criteria"]] == ["located", "located", "missing", "related"]
+    assert all(row["entailment"] == UNVERIFIED for row in r["criteria"])
+    for c in r["criteria"][:2]:
+        a = next(a for a in r["anchors"] if a["anchor_id"] == c["anchors"][0])
+        url = d["citations"][a["citation"]-1]["url"]
+        assert c["term"] in pages[url][a["start"]:a["end"]]
+    assert "premium" in render_brief(d) and not r["claims"]
+    assert not r["criteria"][2]["anchors"]
+
+
+def test_explicit_scope_never_reordered_for_checklist(guide):
+    r = dr.deep_research("Pixel Mill", sources=[B, A, C], max_reads=2, needs=["offline archive"])
+    assert guide[0] == [] and guide[1] == [B, A]
+    assert r["research"]["criteria"][0]["state"] == "missing"
+    assert r["research"]["reads"]["inputs"][-1]["state"] == "unread"
+
+
+def test_host_may_add_a_check_but_cannot_drop_user_check_or_change_query(guide):
+    runner = dr.deep_research("Pixel Mill", needs=["offline archive"], cognition=Cognition(hosted=True),
+                              max_reads=2, rounds=1)
+    first = next(runner)
+    assert first["arguments"]["context"]["needs"] == ["offline archive"]
+    step = runner.send({"purpose": "investigate", "needs": ["Docker", "offline archive"]})
+    try:
+        while True:
+            step = runner.send(None)
+    except StopIteration as done:
+        result = done.value
+    assert guide[0] == ["Pixel Mill"]
+    assert [(x["term"], x["origin"]) for x in result["research"]["criteria"]] == [
+        ("offline archive", "user"), ("Docker", "proposal")]
+
+
+@pytest.mark.parametrize("value", [True, "hello", [" "], [42], ["x"] * 9, ["x" * 161]])
+def test_bad_conditions_stop_before_io(guide, value):
+    assert not dr.deep_research("Pixel Mill", needs=value)["ok"]
+    assert not guide[0] and not guide[1]
+
+
+def test_no_read_can_never_be_coverage(guide):
+    result = dr.deep_research("Pixel Mill", max_reads=0, needs=["Docker"])
+    assert result["research"]["criteria"][0]["state"] == "missing" and not guide[1]
+
+
+def test_a_different_page_does_not_count_for_a_bound_target(guide, monkeypatch):
+    def read(url, **kw):
+        return Page(url=url, status=200, title="Pixel Mill" if url == A else "Other", meta={"final_url": url},
+                    markdown="Pixel Mill supports Docker." if url == A else "Pixel Mill adds offline archive.")
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research("Pixel Mill", target="Pixel Mill", needs=["offline archive"], rounds=1, max_reads=3)
+    assert d["research"]["criteria"][0]["state"] == "missing"
+
+
+def test_receipts_include_user_criteria_and_keep_previous_no_need_identity(guide, monkeypatch, tmp_path):
+    from wsc.search import history
+    monkeypatch.setattr(history, "_ROOT", tmp_path)
+    d = dr.deep_research("Pixel Mill", sources=[A], needs=["Docker"], track="new")
+    ref = d["tracking"]["ref"]
+    assert dr.deep_research("Pixel Mill", sources=[A], recall=ref)["error"] == "different_research_scope"
+    assert dr.deep_research("Pixel Mill", sources=[A], needs=["Docker"], recall=ref)["ok"]
+    assert len(guide[1]) == 1

@@ -47,8 +47,8 @@ def research(query: str, limit: int = 6, rounds: int = 2, schema_version: int = 
              target: str = "", platform: str = "web", brief: bool = False, sources: list[str] | None = None,
              track: str | None = None, recall: str | None = None,
              find: str | None = None, column: str = "full", max_fetch: int | None = None,
-             max_reads: int | None = None, purpose: str | None = None) -> str:
-    """Research a question. max_fetch limits first-round source reads, including paper lookups. Later rounds have separate allowances. Zero disables source reads. Set brief=true in v2 for readable excerpts and sources. Optional target title or repository and platform web or github. For comparison pass sources (1–8 public URLs, subject to limit) instead of target. Web v2 only, no redirects or search. Opt in with track='new' or a prior tracking.ref. Use recall=ref with the same query and scope for offline history. Use find with a pinned arXiv ID (limit >=2) or one exact public .pdf source (optional #page=N) to locate text. PDF searches use web v2, no tracking, column full, left or right."""
+             max_reads: int | None = None, purpose: str | None = None, needs: list[str] | None = None) -> str:
+    """Research a question. Optional needs checks up to eight phrases locally, without asserting entailment. max_fetch limits first-round source reads, including paper lookups. Later rounds have separate allowances. Zero disables source reads. Set brief=true in v2 for readable excerpts and sources. Optional target title or repository and platform web or github. For comparison pass sources (1–8 public URLs, subject to limit) instead of target. Web v2 only, no redirects or search. Opt in with track='new' or a prior tracking.ref. Use recall=ref with the same query and scope for offline history. Use find with a pinned arXiv ID (limit >=2) or one exact public .pdf source (optional #page=N) to locate text. PDF searches use web v2, no tracking, column full, left or right."""
     from wsc.search.brief import render_brief
     from wsc.surfaces.research import research_result
 
@@ -56,7 +56,7 @@ def research(query: str, limit: int = 6, rounds: int = 2, schema_version: int = 
         return _j({"ok": False, "error": "brief_requires_v2"})
     result = research_result(query, find=find, column=column, limit=limit, max_fetch=max_fetch, rounds=rounds, schema_version=schema_version,
                            target=target, platform=platform, sources=sources, track=track, recall=recall,
-                           purpose=purpose, max_reads=max_reads)
+                           purpose=purpose, max_reads=max_reads, needs=needs)
     return render_brief(result) if brief else _j(result)
 
 
@@ -117,7 +117,7 @@ def _advance(*, start=None, research_id="", continuation="", proposal=None, canc
 def research_start(query: str, limit: int = 6, rounds: int = 2, max_fetch: int | None = None,
                    max_reads: int = 6, purpose: str | None = None, platform: str = "web",
                    target: str = "", sources: list[str] | None = None,
-                   find: str | None = None, column: str = "full") -> str:
+                   find: str | None = None, column: str = "full", needs: list[str] | None = None) -> str:
     """Start a bounded host-assisted task in dedicated stdio. The first prompt is offline.
     Purpose: locate, compare, investigate, counterexample, transfer or discover. Source reads
     including failures never exceed max_reads. Use research_step for each untrusted request.
