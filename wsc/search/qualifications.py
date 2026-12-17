@@ -39,7 +39,8 @@ def comparison_subjects(query: str) -> tuple[str, ...]:
     pairs = re.findall(rf"(?<![\w.-])({_NAME})\s+(?i:vs\.?|versus|[与和跟])\s+({_NAME})(?![\w.-])", text)
     if not pairs:
         # Without spaces, 和 may itself be part of a Chinese name.
-        pairs = re.findall(rf"(?<![A-Za-z0-9_.-])({_LATIN})\s*[与和跟]\s*({_LATIN})(?![A-Za-z0-9_.-])", text)
+        pairs = re.findall(rf"(?<![A-Za-z0-9_.-])({_LATIN})(?:\s*[与和跟]\s*|\s+(?i:vs\.?|versus)\s+)"
+                           rf"({_LATIN})(?![A-Za-z0-9_.-])", text)
     if len(pairs) != 1:
         return ()
     a, b = pairs[0]
@@ -102,9 +103,13 @@ def statements(text: str, query: str, *, subjects: tuple[str, ...] = ()) -> dict
     text = text[:96000]
     starts, ends = _non_prose(text)
     choices: dict[str, list] = {}
-    focus = terms - ids - {"vs", "versus"} - {t for n in subjects for t in _terms(n)}
+    focus = terms - {"vs", "versus"} - {t for n in subjects for t in _terms(n)}
     if subjects:
-        focus -= {t.casefold() for t in re.findall(r"[A-Z]{2,}[A-Za-z0-9]*", query[:512])}
+        # A leading mixed-case product can qualify the first name. Keep
+        # standalone feature acronyms and version numbers as query terms.
+        prefix = re.match(rf"({_LATIN})\s+{re.escape(subjects[0])}(?![A-Za-z0-9])", query)
+        if prefix and not prefix[1].isupper() and not prefix[1].islower():
+            focus.discard(prefix[1].casefold())
     sentences = []
     parser = None
     start = 0

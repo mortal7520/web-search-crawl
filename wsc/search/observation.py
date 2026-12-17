@@ -353,7 +353,8 @@ class Observation:
         evidence["passages"] = self.passages
         if self.subjects:
             rows = side_by_side(self.statements, self.subjects)
-            evidence["options"] = rows
+            if self.statements:
+                evidence["options"] = rows
             if not all("qualification" in row for row in rows):
                 gaps.append("missing_option_conditions")
             if any("qualification" in row and not row["qualification"]["topic_matches"] for row in rows):

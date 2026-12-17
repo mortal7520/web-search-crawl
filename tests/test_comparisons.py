@@ -103,8 +103,28 @@ def test_no_false_pairs(q):
 
 def test_no_spaces_between_latin_and_chinese(pool):
     assert comparison_subjects("请比较LUMA和VELA支持情况") == ("LUMA", "VELA")
+    assert comparison_subjects("LUMA vs VELA支持情况") == ("LUMA", "VELA")
     bodies, _ = pool
     bodies[ONE] = "甲工具支持横向安装，安装时必须固定在墙面。"
     bodies[TWO] = "乙工具不支持在玻璃墙上横向安装。"
     e = dr.deep_research("甲工具 和 乙工具 横向安装", sources=[ONE, TWO])["evidence"]
     assert [r["qualification"]["url"] for r in e["options"]] == [ONE, TWO]
+
+
+@pytest.mark.parametrize("feature", ["API", "PDF", "HTTP2"])
+def test_feature_identifiers_are_topic_terms(pool, feature):
+    bodies, _ = pool
+    bodies[ONE] = f"LUMA supports {feature} exports."
+    bodies[TWO] = f"VELA does not support {feature} exports."
+    e = dr.deep_research(f"LUMA vs VELA {feature}", sources=[ONE, TWO])["evidence"]
+    assert "option_topic_unverified" not in e["gaps"]
+    a, b = e["options"]
+    assert a["capability"]["topic_matches"] == b["qualification"]["topic_matches"] == [feature.lower()]
+
+
+def test_no_empty_comparison_when_no_usable_leads(pool):
+    bodies, _ = pool
+    bodies[ONE] = bodies[TWO] = NOTICE
+    result = dr.deep_research(Q, sources=[ONE, TWO])
+    assert not result["ok"] and "options" not in result["evidence"]
+    assert "missing_option_conditions" in result["evidence"]["gaps"]
