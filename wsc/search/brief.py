@@ -127,6 +127,29 @@ def catalogue_lines(catalogue: dict) -> list[str]:
     return lines
 
 
+def _comparison_lines(data: dict) -> list[str]:
+    groups = data["groups"]
+    lines = [f"按本次提取到的文本逐字比较，有 {len(groups)} 份不同文本。独立证据数未核实。"]
+    for group in groups:
+        if len(group["citations"]) > 1:
+            refs = " ".join(f"[{i}]" for i in group["citations"])
+            lines.append(f"{refs} 提取文本完全相同（{group['chars']} 字符），按一份看。")
+    for pair in data["overlaps"][:4]:
+        first, second = pair["citations"]
+        (a, b), (c, d) = pair["shared"]
+        lines.append(f"[{first}] 字符 {a}–{b} 与 [{second}] 字符 {c}–{d} 有共同片段（忽略分词间空白）。")
+        if "difference" in pair:
+            lines.append("两文有差异，需核对上下文和版本先后。")
+            for i, (start, end), ctx in zip(pair["citations"], pair["difference"], pair["contexts"], strict=True):
+                value = _clean(ctx["excerpt"]) if ctx else "仅显示位置"
+                lines.append(f"[{i}] 差异 {start}–{end}  {value}")
+    if len(data["overlaps"]) > 4:
+        lines.append("其余共同片段见 JSON 的 evidence.source_comparison。")
+    if data["partial"] or data["not_aligned"]:
+        lines.append("片段比对只覆盖前 8 份不同文本的开头各 1800 个词元，未列出不代表没有重复。")
+    return lines
+
+
 def render_brief(result: dict[str, Any]) -> str:
     """CLI and MCP share the same text and citation numbering."""
     if "evidence" not in result:
@@ -138,6 +161,8 @@ def render_brief(result: dict[str, Any]) -> str:
     failed = result["failed_fetches"]
     lines = [_clean(result["query"]), "",
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    if evidence.get("source_comparison"):
+        lines.extend(_comparison_lines(evidence["source_comparison"]))
     catalogue = evidence.get("catalogue", {})
     if catalogue.get("records"):
         lines += ["", *catalogue_lines(catalogue)]
@@ -201,6 +226,7 @@ def render_brief(result: dict[str, Any]) -> str:
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
             "title_not_resolved": "本机没有可核的题名译法",
+            "insufficient_comparable_sources": "可用正文不足两处，无法跨页比较",
             "unverified_catalogue_records": "另有同名记录缺少核对条件所需的证据",
             "no_catalogue_record": "该目录没有同名记录",
             "no_verified_catalogue_match": "本目录中没有核实满足全部条件的记录",

@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlsplit
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.aliases import compare_titles, identifiers
 from wsc.search.brief import _terms, passage
+from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 
@@ -275,6 +276,9 @@ class Observation:
                                 "basis": "page_link", **proof})
         evidence["discoveries"] = discoveries
         evidence["passages"] = self.passages
+        if len(self.originals) > 1:
+            terms = list(dict.fromkeys(_terms(self.question[:512])))[:32]
+            evidence["source_comparison"] = compare_sources(list(self.originals.values()), terms)
         evidence["identifiers"] = [item for pg in self.originals.values() for item in identifiers(pg)]
         if self.aliases:
             evidence.update(compare_titles(self.aliases, list(self.originals.values())))
