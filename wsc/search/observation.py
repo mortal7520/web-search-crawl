@@ -15,7 +15,7 @@ from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
 from wsc.search.qualifications import (
-    aligned_items, compare_statements, comparison_subjects, other_scenario, side_by_side, statements,
+    _matches, aligned_items, compare_statements, comparison_subjects, other_scenario, side_by_side, statements,
 )
 from wsc.search.sections import section_topic, topic_terms
 
@@ -80,6 +80,14 @@ class Observation:
         self.topic = (topic_terms(query) if platform == "web" and not target and not self.catalogue.get('records')
                       and not self.catalogue.get("criteria")
                       and not re.search(r"(?:^|\s)(?:-|NOT\s|OR\s)", query) else set())
+        # A conversational prefix can be mistaken for a name (e.g. "DO").
+        # Keep every content word and retain the original query for fallback.
+        plain = re.fullmatch(r"(?i:how (?:do|does|can|did|will)) ([a-zA-Z0-9 ]+)\?", query)
+        self.focus = ""
+        self.unmatched: list[str] = []
+        if plain and not self.subjects and len(topic_terms(plain[1])) >= 3 and self.topic:
+            self.focus = plain[1].strip()
+            self.topic = topic_terms(self.focus)
         self.hints: dict[str, set[str]] = {}
         self.excerpts: dict[str, set[str]] = {}
         self.probes: dict[str, list[str]] = {}
@@ -203,6 +211,8 @@ class Observation:
                                 if candidate_key(u) not in self.seen and u not in self.deferred)
         chosen: list[str] = []
         providers = self.attempted
+        if self.focus:
+            pending = dict.fromkeys(sorted(pending, key=lambda u: -len(self.hints.get(u, ()))))
 
         def take(url: str, reason: str = "") -> None:
             if len(chosen) >= cap or candidate_key(url) in self.seen:
@@ -285,6 +295,11 @@ class Observation:
         key = candidate_key(url)
         self.seen.add(key)
         declarations = page.pop("_declarations", ())
+        if self.focus and not _matches(self.topic, [(0, 0, page["markdown"][:96000])])[0]:
+            # Keep the readable response for inspection. Do not turn it into
+            # evidence or mine its title, links and metadata for follow-ups.
+            self.unmatched.append(page["input_url"])
+            return
         # One citation per landing, but keep every observed request route.
         original = self.originals.setdefault(key, page)
         requested = page.get("input_url") or url
@@ -296,7 +311,7 @@ class Observation:
         for claim in declarations:
             self.origins[url, claim["key"]] = {"from": url, **claim}
         self.aliases.extend(page.get("language_titles", ()))
-        selected = passage(page["markdown"], self.question)
+        selected = passage(page["markdown"], self.focus or self.question)
         if selected and "error" in selected:
             self.passage_errors.append({"url": url, "reason": selected["error"]})
         elif selected:
@@ -399,6 +414,9 @@ class Observation:
                 else "name_matched" if self.target and direct
                 else "budget_reached" if unread else "no_more_candidates")
         evidence = {"direct": direct, "related": related, "gaps": gaps, "unread": unread, "stop": stop}
+        if self.unmatched:
+            evidence["unmatched_reads"] = self.unmatched
+            gaps.append("topic_unverified")
         if self.passage_errors:
             evidence["passage_errors"] = self.passage_errors
         if self.deferred:

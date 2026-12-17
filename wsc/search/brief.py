@@ -201,6 +201,8 @@ def render_brief(result: dict[str, Any]) -> str:
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
     if tracking:
         lines += ["", *_history_lines(tracking)]
+    if skipped := evidence.get("unmatched_reads"):
+        lines.append(f"另有 {len(skipped)} 次读取在正文前 96000 字内未匹配主题词，保留在 fetched 中。")
     if coverage := evidence.get("coverage"):
         lines += ["", "补查线索（仅匹配节选字词，可能含标记，含义待核）"]
         refs = {c["input_url"]: c["index"] for c in citations}
@@ -364,6 +366,7 @@ def render_brief(result: dict[str, Any]) -> str:
             "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
+            "topic_unverified": "部分网页未核实主题，未作引用",
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
             "title_not_resolved": "本机没有可核的题名译法",
             "missing_option_conditions": "比较条件不齐，不能据此认定两者可以互换。",

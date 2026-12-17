@@ -489,6 +489,8 @@ def deep_research(
             work = work_request(q).get("title", "")
             locator = work_locator(work)
     task = Observation(q, target=target, platform=platform, catalogue=catalogue)
+    if task.focus and int(schema_version) > 1 and fetch_budget and not version:
+        cur_query = task.focus
     if catalogue.get("phrase"):
         # Only regroup words the user already provided. Never send catalogue
         # text or an identifier learned from the record to a provider.
@@ -678,6 +680,8 @@ def deep_research(
                   and is_module_enabled("search_oss") and (missing := task.missing_manuals())):
                 task.probe = cur_query = (q if directory.paired_indexes(missing) and limit >= 2 and fetch_budget >= 4
                                           else f"site:{missing[0]} {q}")
+            elif task.focus:
+                cur_query = task.focus if task.originals else q
             elif ridx == 1 and not hits and s_ok and fetch_budget and limit > 0 and platform == "web":
                 cur_query = _document_query(q)
             elif (ridx == 1 and platform == "web" and fetch_budget and limit > 0
@@ -766,6 +770,8 @@ def deep_research(
     }
     if sources is not None and not citations:
         out_v2.update(ok=False, error="no_readable_sources")
+    elif task.unmatched and not citations:
+        out_v2.update(ok=False, error="topic_unverified")
     elif not out_v2["ok"]:
         out_v2["error"] = last_search_err or "all search rounds failed"
     elif locator and not citations:
