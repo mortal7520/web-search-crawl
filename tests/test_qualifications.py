@@ -166,3 +166,35 @@ def test_distant_id_alone_is_not_enough(routes):
     pages[ONE] = CLAIM + " More material. " * 200 + "LUMA cannot play podcasts."
     pages[TWO] = "Everything else is unrelated."
     assert "qualification" not in dr.deep_research(Q)["evidence"]["applicability"]
+
+
+def test_nearby_unrelated_rule_cannot_replace_a_specific_exclusion(routes):
+    _, _, pages = routes
+    pages[ONE] = CLAIM + " LUMA cannot play podcasts."
+    pages[TWO] = "Parallel exports do not work on shared drives."
+    result = dr.deep_research(Q)["evidence"]["applicability"]
+    assert result["qualification"]["url"] == TWO
+
+
+def test_waivers_and_plural_subjects():
+    assert "qualification" not in statements("LUMA supports parallel exports, but does not require admin.", Q)
+    assert "capability" in statements("Both drivers support parallel exports.", Q)
+
+
+def test_link_destinations_do_not_change_which_rule_wins(routes):
+    _, _, pages = routes
+    pages[ONE] = CLAIM + " LUMA parallel exports require [storage](unsupported.html)."
+    pages[TWO] = "LUMA parallel exports do not work on external drives."
+    result = dr.deep_research(Q)["evidence"]["applicability"]
+    assert result["qualification"]["url"] == TWO
+
+
+def test_direct_comparison_outweighs_a_tangential_limit(routes):
+    _, _, pages = routes
+    pages[ONE] = ("Tape drivers support automatic backup. "
+                  "Tape drivers do not support color fonts. "
+                  "Backup on mobile is available for local disks.")
+    pages[TWO] = "Mobile backup works with local disks, whereas a remote disk does not."
+    result = dr.deep_research("site:sample.example tape drivers mobile backup")["evidence"]["applicability"]
+    assert result["qualification"]["url"] == TWO
+    assert "mobile" in result["shared_terms"]

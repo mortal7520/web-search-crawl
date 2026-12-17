@@ -15,11 +15,12 @@ from wsc.search.brief import _terms
 _LIMIT = re.compile(
     r"\b(?:(?:(?:do|does|did|will) not|(?:do|does|did|wo)n['’]t) (?:work|support|apply|allow|run|accept|include)"
     r"|cannot|can't|unsupported|not (?:available|supported|compatible|allowed|suitable)"
-    r"|(?:whereas|but) [^.!?]{1,100}\b(?:does|do|is|are) not|only (?:works?|supports?|available|applies)|incompatible|must not)\b"
+    r"|only (?:works?|supports?|available|applies)|incompatible|must not)\b"
     r"|不支持|无法|不能|不可用|不适用|不兼容|仅支持|仅适用于|不得|只能", re.I)
+_CONTRAST = re.compile(r"\b(?:whereas|but) [^.!?]{1,100}\b(?:does|do|is|are) not[.!?]?$", re.I)
 _CONDITION = re.compile(r"\b(?:requires?|must|unless|except when|only if)\b|必须|需要|除非|仅当", re.I)
 _CAPABILITY = re.compile(
-    r"\b(?:supports|(?:are|is) available (?:on|for)|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
+    r"\b(?:supports?|(?:are|is) available (?:on|for)|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
     r"|支持|能够|可用于|可以|允许|提供", re.I)
 _STOP = set("the and for with from has have does can are how what this that only supports support "
             "work works use using will you limitations 支持 可以 能否 是否 什么 如何 使用".split())
@@ -78,7 +79,9 @@ def statements(text: str, query: str) -> dict:
             visible = " ".join(t.content for t in parser.parseInline(visible)[0].children or ()
                                if t.type in {"text", "code_inline"})
             visible = " ".join(visible.split())
-        if _LIMIT.search(visible):
+        if _CONTRAST.search(visible) or (_LIMIT.search(visible) and _CONDITION.search(visible)):
+            role, strength = "qualification", 3
+        elif _LIMIT.search(visible):
             role, strength = "qualification", 2
         elif _CONDITION.search(visible):
             if re.search(r"\b(?:not|never|no|[\w]+n['’]t) (?:require|need)|不需要|不必|无需|并非必须", visible, re.I):
@@ -91,13 +94,14 @@ def statements(text: str, query: str) -> dict:
             continue
         sentences.append((a, b, visible, role, strength))
     for (a, b, _, role, strength), matched in zip(sentences, _matches(terms, sentences), strict=True):
-        if len(matched) < 2 and not (matched & ids and (role == "qualification" or len(terms) == 1)):
+        if len(matched) < 2 and not (matched & ids and (strength == 3 or len(terms) == 1)):
             continue
         if scrub_credentials(text[a:b]) != text[a:b]:
             continue
         # Keep alternative contexts until the other half of the comparison
         # is known. Do not collapse a broad rule into one special case.
-        point = {"start": a, "end": b, "excerpt": text[a:b], "matched": sorted(matched)}
+        point = {"start": a, "end": b, "excerpt": text[a:b], "matched": sorted(matched),
+                 "signal": ("capability", "condition", "exclusion", "contrast")[strength]}
         score = (strength, len(matched), bool(matched & ids))
         choices.setdefault(role, []).append((score, point))
     return {role: [p for _, p in sorted(rows, key=lambda item: item[0], reverse=True)[:6]]
@@ -120,6 +124,7 @@ def limitation_query(query: str, observations: list[dict]) -> str:
 def compare_statements(observations: list[dict], query: str) -> dict:
     """Same question and shared subject, not a vote or a truth label."""
     _, ids = _subject(query)
+
     def passages(role):
         for page in observations:
             for point in page.get(role, ()):
@@ -133,10 +138,10 @@ def compare_statements(observations: list[dict], query: str) -> dict:
             local = claim["url"] == limit["url"] and abs(claim["start"] - limit["start"]) < 900
             if len(common) < 2 and not (common & ids and local):
                 continue
-            # Prefer direct exclusions over generic prerequisites. When there
-            # are several, an adjacent warning qualifies the passage in situ.
-            score = (bool(_LIMIT.search(" ".join(limit["excerpt"].split()))),
-                     len(claim["matched"]), local, len(common))
+            # A direct comparison or a requirement with an explicit downside
+            # conveys more than a bare prerequisite. Only use visible prose.
+            score = (limit["signal"] == "contrast", limit["signal"] == "exclusion",
+                     len(common), len(claim["matched"]), local)
             if score > best:
                 best = score
                 result = {"capability": claim, "qualification": limit, "shared_terms": sorted(common)}
