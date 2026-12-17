@@ -85,6 +85,8 @@ class Observation:
         sources = hit.get("sources") or ([hit["source"]] if hit.get("source") else [])
         eligible = url in self.discovery and url not in self.deferred
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
+        if hit.get("directory"):
+            self.discovery[url].update(directory=hit["directory"], entry=hit["entry"])
         if self.platform == "github" and hit.get("repo_match"):
             # Keep the original query and rank, and add later corroboration
             # independently of when this URL first entered the queue.

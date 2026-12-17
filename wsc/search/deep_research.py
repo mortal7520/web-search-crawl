@@ -17,6 +17,7 @@ from wsc.fetch.router import fetch
 from wsc.kernel.cache import get_search_cache, set_search_cache
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
+from wsc.search import directory
 from wsc.search.aliases import language_titles
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
@@ -39,6 +40,7 @@ from wsc.search.providers import (
     target_sites,
 )
 
+_BASE_ENGINES = ("tier0", "ddgs", "mcporter", "exa", "openserp", "tailnet", "firstparty")
 _BANDIT = BanditRouter()
 _OVERLAP_GRACE_SEC = 0.2
 _CODE_INTENT_RE = re.compile(
@@ -72,7 +74,7 @@ def federated_search(
     *,
     platform: str = "web",
     limit: int = 10,
-    engines: tuple[str, ...] = ("tier0", "ddgs", "mcporter", "exa", "openserp", "tailnet", "firstparty"),
+    engines: tuple[str, ...] = _BASE_ENGINES + ("directory",),
     cache_ttl: float = 120.0,
 ) -> dict[str, Any]:
     """Run parallel OSS + Tier-0 search with Bandit ordering, cooperative subprocess cancellation (zero exit hang), true Per-Source RRF, Rust `rensa`, and RTX Qwen3 rerank."""
@@ -91,6 +93,9 @@ def federated_search(
         }]
         return {"ok": bool(hits), "query": q, "platform": canon, "count": len(hits),
                 "results": hits, "error": page.get("error", "")}
+    index = directory.select_index(q) if canon == "web" and limit > 0 and "directory" in engines else None
+    if not index:
+        engines = tuple(e for e in engines if e != "directory")
     ckey = _cache_key(q, canon, limit, engines)
     use_disk_cache = cache_ttl > 0 and not os.environ.get("PYTEST_CURRENT_TEST")
     if use_disk_cache and (cached := get_search_cache(ckey, max_age=cache_ttl)):
@@ -123,6 +128,8 @@ def federated_search(
 
     cancel_ev = threading.Event()
     task_map: dict[str, Any] = {}
+    if index:
+        task_map[directory.SOURCE] = lambda: directory.search_directory(index, q, limit, cancel_ev)
     if "tier0" in engines:
         for tname, tfn in available_tier0_providers():
             task_map[tname] = lambda _fn=tfn: _fn(q, limit)
@@ -150,6 +157,12 @@ def federated_search(
     grouped, deduped, pending_sources, stop = _collect(task_map, ordered_names, sites, bucket, limit, cancel_ev)
     ranked, rr = rerank(q, deduped, top_k=limit)
     ranked = preserve_title(q, deduped, ranked)
+    if index:
+        # Fusion may have selected another provider's longer snippet.
+        matches = {candidate_key(r["url"]): r for r in grouped.get(directory.SOURCE, ())}
+        for hit in ranked:
+            if match := matches.get(candidate_key(hit["url"])):
+                hit.update(directory=match["directory"], entry=match["entry"])
     res = {
         "ok": True,
         "query": q,
@@ -161,6 +174,9 @@ def federated_search(
         "count": len(ranked),
         "results": ranked,
     }
+    if index:
+        res["directory_status"] = ("pending" if directory.SOURCE in pending_sources else
+                                   "matched" if matches else "no_usable_match")
     if use_disk_cache and ranked:
         set_search_cache(ckey, res, ttl=cache_ttl)
     return res
@@ -441,7 +457,12 @@ def deep_research(
             # repeating a search or counting the same hits a second time.
             sres = {"ok": True, "stop_reason": "reused"}
         else:
-            sres = federated_search(cur_query, platform=platform, limit=limit)
+            # One fixed index at most. A follow-up derived from page text
+            # cannot initiate another publisher lookup.
+            opts = {}
+            if ridx > 1 or not fetch_budget or target or int(schema_version) <= 1 or cur_query != q:
+                opts["engines"] = _BASE_ENGINES
+            sres = federated_search(cur_query, platform=platform, limit=limit, **opts)
         s_ok = bool(sres.get("ok"))
         s_err = str(sres.get("error") or "")
         if not s_ok and s_err:
@@ -508,6 +529,7 @@ def deep_research(
             "ok": s_ok,
             "error": s_err,
             "sources": sres.get("sources") or [],
+            **({"directory_status": sres["directory_status"]} if "directory_status" in sres else {}),
             "hits": hit_count,
             "reused": reuse,
             "pending_sources": sres.get("pending_sources", []),

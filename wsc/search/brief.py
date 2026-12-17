@@ -261,6 +261,9 @@ def render_brief(result: dict[str, Any]) -> str:
         lines += ["", "来源"]
         for c in citations:
             lines.append(f"[{c['index']}] {_clean(c['url'])}")
+            route = c.get("discovery") or {}
+            if route.get("directory"):
+                lines.append(f"    官方目录「{_clean(route['entry'])}」  {_clean(route['directory'])}")
     gaps = {"qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
             "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
