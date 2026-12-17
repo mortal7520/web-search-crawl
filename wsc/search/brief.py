@@ -646,7 +646,7 @@ def _search_limits(result, evidence, citations):
                 lines.append(f"第 {turn['round']} 轮{prefix}  " +
                              "；".join(f"{label}（{'、'.join(names)}）" for label, names in groups.items()))
     if skipped := evidence.get("unmatched_reads"):
-        lines.append(f"另有 {len(skipped)} 次读取在抽样正文中匹配不足两个主题词，保留在 fetched 中。")
+        lines.append(f"另有 {len(skipped)} 次读取未通过主题核对，保留在 fetched 中。")
     if coverage := evidence.get("coverage"):
         lines += ["", "补查线索（仅匹配节选字词，可能含标记，含义待核）"]
         refs = {c["input_url"]: c["index"] for c in citations}

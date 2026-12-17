@@ -18,6 +18,7 @@ class LeadFrontier:
     suggestions: dict[str, str] = field(default_factory=dict)
     exploring: bool = False
     conditions: tuple[str, ...] = ()
+    project_probe: str = ""
     # Exact hostname -> (recent server pressure, triggering read). Never persisted.
     pressure: dict[str, tuple[float, int]] = field(default_factory=dict)
 

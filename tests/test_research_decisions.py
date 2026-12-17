@@ -83,3 +83,85 @@ def test_feedback_expires_after_other_reads_or_one_recovery():
     f.feedback(A, 4, 429, False)
     f.feedback(B, 5, 200, True)
     assert f.alternate(B, [B, C], {}) is None
+
+
+PRODUCT = "SalixFlow document routing"
+REPO = "https://github.com/example/SalixFlow"
+
+
+@pytest.fixture
+def noisy(monkeypatch):
+    state = dict(reads=[], searches=[], reports={}, weak="Orchard blooms and fruit.",
+                 body="SalixFlow document routing. Read the installation manual.", final=REPO, alt=REPO,
+                 preview="Orchard fruit", fork=False)
+
+    def discover(q, **kw):
+        state["searches"].append((kw["platform"], q))
+        if kw["platform"] == "github":
+            return dict(ok=True, results=[dict(url=state["alt"], title="example/SalixFlow",
+                                               is_fork=state["fork"], source="gh_cli")])
+        return dict(ok=True, source_reports=state["reports"], results=[
+            dict(url=u, title=state["preview"], snippet="Apples in season.", source="fruit") for u in [A, B, C]])
+
+    def read(u, **kw):
+        assert kw["respect_robots"]
+        state["reads"].append(u)
+        if u == REPO:
+            assert kw["engine"] == "http" and kw["exact_url"]
+            return Page(url=u, status=200, markdown=state["body"], meta={"final_url": state["final"]})
+        return Page(url=u, status=200, markdown=state["weak"], meta={"final_url": u})
+
+    monkeypatch.setattr(dr, "federated_search", discover)
+    monkeypatch.setattr(dr, "fetch", read)
+    return state
+
+
+def test_route_changes_only_after_first_body_confirms_all_previews_missed(noisy):
+    d = dr.deep_research(PRODUCT, max_reads=2)
+    assert noisy["searches"] == [("web", PRODUCT), ("github", PRODUCT)]
+    assert noisy["reads"] == [A, REPO]
+    assert [c["url"] for c in d["citations"]] == [REPO]
+    assert [r["state"] for r in d["research"]["reads"]["attempts"]] == ["unmatched", "cited"]
+    assert d["rounds"][1]["action"] == "project_index"
+    assert d["evidence"]["unread"] == [B, C]
+
+
+@pytest.mark.parametrize("why", ["body", "hit", "one_read", "one_round", "attempted", "directive", "version",
+                                 "target", "site", "two_names", "anonymous"])
+def test_no_new_channel_if_relevant_constrained_attempted_or_out_of_budget(noisy, why):
+    q, opts = PRODUCT, dict(max_reads=2)
+    if why == "body":
+        noisy["weak"] = noisy["body"]
+    elif why == "hit":
+        noisy["preview"] = "SalixFlow"
+    elif why == "one_read":
+        opts.update(max_reads=1)
+    elif why == "one_round":
+        opts.update(rounds=1)
+    elif why == "attempted":
+        noisy["reports"] = {"firstparty:github": {"state": "restricted"}}
+    elif why == "target":
+        opts.update(target="SalixFlow")
+    else:
+        q = {"site": "site:docs.example.net " + q, "directive": q + " -fruit", "version": q + " v2",
+             "two_names": q + " OtherFlow", "anonymous": "document routing"}[why]
+    d = dr.deep_research(q, **opts)
+    assert all(p == "web" for p, _ in noisy["searches"])
+    assert len(noisy["reads"]) <= opts["max_reads"] and REPO not in noisy["reads"]
+    if why == "body":
+        assert d["citations"][0]["url"] == A and len(noisy["reads"]) == 2
+
+
+@pytest.mark.parametrize("why", ["offsite", "fork", "redirect", "near_name"])
+def test_specialist_name_is_not_a_waiver_for_weak_or_external_destinations(noisy, why):
+    if why == "redirect":
+        noisy["final"] = "https://mirror.example.com/SalixFlow"
+    elif why == "fork":
+        noisy["fork"] = True
+    else:
+        noisy["alt"] = (REPO.replace(".com", ".com.org") if why == "offsite" else REPO + "-guide")
+    d = dr.deep_research(PRODUCT, max_reads=2)
+    assert noisy["searches"] == [("web", PRODUCT), ("github", PRODUCT)]
+    assert len(noisy["reads"]) <= 2 and (why == "redirect") == (REPO in noisy["reads"])
+    assert all(u in {A, B, C, REPO} for u in noisy["reads"])
+    assert not any("SalixFlow" in c["url"] for c in d["citations"])

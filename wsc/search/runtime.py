@@ -85,6 +85,7 @@ class ResearchRun:
             else:
                 result = discover(self.plan, step, fresh=bool(self.plan.request.track))
             hits, fresh = _offer(self, step, result)
+            self.plan.check_topic(step, fresh, result)
             task.frontier.suggestions.clear()
             if step.read_limit and self.plan.allows_suggestions(step):
                 menu = task.frontier.menu()
@@ -154,6 +155,9 @@ def _offer(run: ResearchRun, step: Decision, sres: dict) -> tuple[list[dict], li
     scope, host = step.sites, step.host
     s_ok = bool(sres.get("ok"))
     hits = list(sres.get("results") or []) if s_ok else []
+    if step.action == "project_index":
+        hits = [dict(r, selection_reason="project_name") for r in hits
+                if not r.get("is_fork") and repository_matches(r.get("url") or "", task.frontier.project_probe)]
     if step.linked_name:
         hits = _linked_projects(hits, step.linked_name, step.references)
     if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
@@ -230,6 +234,8 @@ def _read_batch(run: ResearchRun, step: Decision, fresh: list[str], pooled: bool
 
             def read_one(url):
                 allowed = next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
+                if step.action == "project_index" and url in fresh:
+                    return read(url, allowance, scope, "", "github", provenance=True, exact=True, fresh=bool(track))
                 return read(url, allowance, allowed, url.rsplit("/", 1)[-1] if plan.origin_topic else version,
                             platform, req.title_query, provenance=not req.legacy, work=work if url == locator else "",
                             fresh=bool(track), exact=bool(req.strict_host or standard or host and url in fresh))

@@ -552,6 +552,12 @@ class EvidenceGraph:
         key = candidate_key(url)
         self.seen.add(key)
         declarations = page.pop("_declarations", ())
+        if self.frontier.project_probe and not self.rounds:
+            text = (page.get("title") or "") + "\n" + page["markdown"][:96000]
+            if not self.topic.intersection(_terms(text)):
+                self.unmatched.append(page["input_url"])
+                return
+            self.frontier.project_probe = ""
         if self.focus and key not in self.originals:
             # Screen prose once. Navigation links and URL fragments cannot
             # turn an unrelated page into evidence or a follow-up source.

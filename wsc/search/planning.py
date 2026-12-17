@@ -13,7 +13,7 @@ from wsc.search.aliases import locate_title, shared_excerpt, signature_excerpt
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.papers import proposal
-from wsc.search.providers import is_cjk_query, repository_matches
+from wsc.search.providers import is_cjk_query, repository_matches, web_project_name
 from wsc.search.qualifications import limitation_query
 from wsc.search.sections import main_heading
 
@@ -129,7 +129,23 @@ class ResearchPlan:
         req = self.request
         return not (req.legacy or req.sources or req.manual or req.target or req.terms
                     or req.required_text or req.symbol or req.version or self.version
-                    or self.origin_topic or self.standard_url or step.host)
+                    or self.origin_topic or self.standard_url or step.host or step.action == "project_index")
+
+    def check_topic(self, step: Decision, fresh, result):
+        """If all previews missed every cue, test one body before committing the rest."""
+        t, req = self.task, self.request
+        if (t.rounds or step.action != "discover" or req.rounds < 2 or req.platform != "web"
+                or req.sites or self.work or t.catalogue or t.publishers or t.subjects or t.focus
+                or not self.allow_directory or not self.allows_suggestions(step)
+                or req.read_ceiling == 1 or not step.read_limit
+                or len(t.topic) < 2 or len(set(fresh)) < 2 or t.targets or t.records
+                or any(url not in t.previews or t.hints.get(url) for url in fresh)):
+            return
+        channels = set(result.get("source_reports") or ()) | set(result.get("pending_sources") or ())
+        if not channels.intersection({"firstparty:github", "github"}):
+            name = web_project_name(t.question.split())
+            if name.isalpha() and not any(name.casefold() in u.casefold() for u in fresh):
+                t.frontier.project_probe = name
 
     def batches(self, step: Decision, fresh: list[str], cap: int):
         """Select reads under one decision. Never reorder or shorten an explicit source list."""
@@ -140,6 +156,13 @@ class ResearchPlan:
         task.frontier.conditions = (req.needs if task.frontier.exploring else req.user_needs if free else ())
         if req.legacy:
             yield list(dict.fromkeys(fresh))[:cap]
+        elif step.action == "project_index":
+            # An exact identity lead can consume only one slot. Keep other
+            # search results in the frontier, outside this specialist read.
+            if cap and (lead := next((u for u in fresh if candidate_key(u) not in task.seen), None)):
+                task.seen.add(candidate_key(lead))
+                task.discovery[lead]["reason"] = "project_name"
+                yield [lead]
         elif step.action in {"supplied", "paired_indexes"}:
             yield task.plan(fresh, cap)
         elif req.manual:
@@ -155,6 +178,10 @@ class ResearchPlan:
                         if other:
                             yield task.plan([other], 1, manual_hint=other)
                     break
+        elif not task.rounds and task.frontier.project_probe and cap:
+            yield task.plan(fresh, 1)
+            if task.originals and cap > 1:
+                yield from task.batches(fresh, cap - 1)
         elif not req.terms:
             yield from task.batches(fresh, cap)
         else:
@@ -447,6 +474,9 @@ class ResearchPlan:
 
         if remaining is not None:
             cap = min(cap, remaining)
+
+        if count == 1 and task.frontier.project_probe and not task.originals and task.readings:
+            return Decision("project_index", q, 1, ("github.com",))
 
         def search(action, query, **kwargs):
             if any(log["query"] == query for log in logs):
