@@ -17,7 +17,7 @@ from wsc.search.provenance import preferred, relative_references, trace
 from wsc.search.qualifications import (
     aligned_items, compare_statements, comparison_subjects, other_scenario, side_by_side, statements,
 )
-from wsc.search.sections import topic_terms
+from wsc.search.sections import section_topic, topic_terms
 
 
 def arxiv_version(query: str) -> str:
@@ -156,6 +156,17 @@ class Observation:
     def missing_manuals(self) -> list[str]:
         missing = [r["host"] for r in self.manuals().values() if "qualification" not in r]
         return sorted(missing, key=lambda h: any(directory.manual(p["url"], h) for p in self.originals.values()))
+
+    def manual_leads(self, host: str) -> tuple[dict, dict | None]:
+        name = next(n for n, h in self.publishers.items() if h == host)
+        refs = directory.references(host, self.originals.values(), self.statements, name)
+        if directory.has_index(host):
+            for row in self.manuals().values():
+                if row["host"] != host and (point := row.get("qualification")):
+                    page = self.originals[candidate_key(point["url"])]
+                    if heading := section_topic(page["markdown"], point["start"]):
+                        return refs, {"from": page["url"], **heading}
+        return refs, None
 
     def _lead(self, pending) -> tuple[str, list[str]] | None:
         """Prefer additional query coverage, anchored in what we already read."""

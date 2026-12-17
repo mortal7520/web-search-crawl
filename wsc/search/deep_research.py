@@ -327,7 +327,7 @@ def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> s
 
 def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: str, platform: str,
                     question: str = "", *, provenance: bool = False, work: str = "",
-                    fresh: bool = False) -> dict[str, Any]:
+                    fresh: bool = False, exact: bool = False) -> dict[str, Any]:
     """Perform one bounded read. A link, failed redirect or partial body cannot be evidence."""
     raw = None
     if version:
@@ -343,7 +343,7 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
                 page["language_titles"] = names
             else:
                 page["error"] = "unverified_work_title"
-    elif platform == "supplied":
+    elif platform == "supplied" or exact:
         raw = fetch(url, engine="http", exact_url=True, timeout=timeout, respect_robots=True, use_cache=not fresh)
         page = raw.to_dict()
         if _usable(page) and (page["url"] != url or page["meta"].get("final_url") != url):
@@ -501,6 +501,7 @@ def deep_research(
         host = missing[0] if ridx == 2 and missing else ""
         pair = bool(host and cur_query == q)
         scope = tuple(missing) if pair else (host,) if host else sites
+        refs, heading = task.manual_leads(host) if host and not pair else ({}, None)
         reuse = any(r["query"] == cur_query for r in round_logs)
         if sources is not None:
             sres = {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
@@ -527,12 +528,11 @@ def deep_research(
                     "directory_status": "matched" if docs else "no_usable_match",
                     "stop_reason": "paired_indexes"}
             reuse = False
-        elif host and (refs := directory.references(host, task.originals.values(), task.statements,
-                                                    next(n for n, h in task.publishers.items() if h == host))):
+        elif refs or heading:
             # Substitute a single publisher index for the whole follow-up.
             # No page-provided terms, URLs or fragments go to a search service.
             try:
-                docs = directory.cited_documents(host, refs, limit)
+                docs = directory.cited_documents(host, refs, limit, heading)
                 sres = {"ok": True, "results": docs, "sources": [directory.SOURCE],
                         "directory_status": "matched" if docs else "no_usable_match",
                         "stop_reason": "reference_index"}
@@ -575,7 +575,7 @@ def deep_research(
                                                    and (not host or directory.manual(u, host))]}
                 task.offer(hit, cur_query, rank, ridx)
                 if host and sres.get("stop_reason") == "reference_index":
-                    task.discovery[url]["reference"] = hit["reference"]
+                    task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
                 fresh.append(url)
         cap = fetch_budget if ridx == 1 else min(fetch_budget, max(1, fetch_budget // 2))
         if ridx == 2 and catalogue.get("records"):
@@ -605,7 +605,7 @@ def deep_research(
                                                            version, platform, title_query,
                                                            provenance=int(schema_version) > 1,
                                                            work=work if url == locator else "",
-                                                           fresh=bool(track)), to_fetch)
+                                                           fresh=bool(track), exact=bool(host and url in fresh)), to_fetch)
                 for requested, page in zip(to_fetch, pages, strict=True):
                     if int(schema_version) > 1:
                         page["input_url"] = requested

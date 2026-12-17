@@ -355,6 +355,9 @@ def render_brief(result: dict[str, Any]) -> str:
                 lines.append(f"    [{by_url[ref['from']]}] 字符 {ref['start']} 提到 {_clean(ref['mentioned'])}")
                 if ref["mentioned"] != c["url"]:
                     lines.append("    目录落点与提及地址不同，版本等价性未核实。")
+            if h := route.get("shared_heading"):
+                lines.append(f"    [{by_url[h['from']]}] 字符 {h['start']} 的章节「{_clean(h['title'])}」"
+                             "与此目录条目同题，未据此判定结论一致。")
     gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
             "section_identity_mismatch": "章节对象或版本未能匹配，未用它代替目标。",
             "qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",

@@ -140,3 +140,21 @@ def test_two_catalogs_and_irrelevant_footer(network, monkeypatch):
     assert queries == [q] and sorted(reads) == sorted([WAL, POST, py, sql])
     assert [m["qualification"]["url"] for m in d["evidence"]["manuals"]] == [py, sql]
     assert d["rounds"][-1]["stop_reason"] == "paired_indexes"
+
+
+def test_heading_guides_index_without_sending_text_or_reading_unlisted_links(network):
+    pages, _, queries, reads = network
+    pages[POST] = Page(url=POST, status=521, markdown="")
+    pages[WAL] = "## 2.2. Concurrency\n\n" + pages[WAL]
+    d = dr.deep_research(Q)
+    assert queries == [Q] and DOC in reads and ALIAS not in reads
+    route = d["citations"][-1]["discovery"]
+    assert route["shared_heading"]["from"] == WAL and "reference" not in route
+    assert "章节「2.2. Concurrency」" in render_brief(d)
+
+
+def test_one_manual_can_discuss_both_products_without_misattributing_them(network):
+    pages, _, _, _ = network
+    pages[DOC] += "\n\nWAL can only use one process."
+    d = dr.deep_research(Q)
+    assert [row["qualification"]["url"] for row in d["evidence"]["manuals"]] == [WAL, DOC]

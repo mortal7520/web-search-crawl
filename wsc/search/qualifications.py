@@ -223,7 +223,8 @@ def side_by_side(observations: list[dict], subjects: tuple[str, ...]) -> list[di
     for role in ("qualification", "capability"):
         candidates = ({"url": page["url"], **p} for page in observations for p in page.get(role, ()))
         for best in _best_per_subject(candidates):
-            rows[best["subject"]][role] = best
+            if best["subject"] in rows:
+                rows[best["subject"]][role] = best
     return list(rows.values())
 
 

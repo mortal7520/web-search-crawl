@@ -63,9 +63,13 @@ def manual(url: str, host: str) -> bool:
     return True
 
 
+def has_index(host: str) -> bool:
+    return host in _INDEXES or host in _REFERENCE_INDEXES
+
+
 def references(host: str, pages, statements: list[dict], subject: str) -> dict[str, dict]:
     """Local alignment hints only. Never request a URL from extracted text."""
-    if host not in _INDEXES and host not in _REFERENCE_INDEXES:
+    if not has_index(host):
         return {}
     _, path, allowed = _INDEXES.get(host) or _REFERENCE_INDEXES[host]
     refs = {}
@@ -189,14 +193,20 @@ def _documents(host: str, cancel: Event) -> list[tuple[str, str, str]]:
     return entries
 
 
-def cited_documents(host: str, refs: dict, limit: int) -> list[dict]:
+def cited_documents(host: str, refs: dict, limit: int, heading: dict | None = None) -> list[dict]:
     """Intersect locally with URLs obtained independently from a fixed index."""
     index = f"https://{host}" + (_INDEXES.get(host) or _REFERENCE_INDEXES[host])[1]
     found = {}
+    matching = {}
     for title, slug, url in _documents(host, Event()):
         if url in refs:
             found.setdefault(url, dict(url=url, title=title, snippet=slug, source=SOURCE,
                                        directory=index, entry=title, reference=refs[url]))
+        if heading and heading["topic"].casefold() == title.casefold() and manual(url, host):
+            matching[url] = dict(url=url, title=title, snippet=slug, source=SOURCE,
+                                 directory=index, entry=title, shared_heading=heading)
+    if not found and len(matching) == 1:
+        return list(matching.values())[:limit]
     return [found[key] for key in refs if key in found][:limit]
 
 

@@ -116,6 +116,20 @@ def list_definitions(text: str) -> dict:
     return {name: row for name, row in items.items() if row}
 
 
+def section_topic(text: str, offset: int) -> dict | None:
+    """A local index lookup key, never a new query string or destination."""
+    if len(text) > 250_000:
+        return None
+    for a, b, path in _blocks(text, set(), set()):
+        if a <= offset < b:
+            heading = path[-1][1]
+            topic = re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", heading["title"])
+            if 3 <= len(topic) <= 90 and re.fullmatch(r"[\w -]+", topic):
+                return {"start": heading["start"], "title": heading["title"], "topic": topic}
+            return None
+    return None
+
+
 def siblings(text: str, offset: int):
     """Prose under a different heading with the same level and parent."""
     if len(text) > 800_000 or not re.search(r"(?m)^ {0,3}(?:#|---|===)", text):
