@@ -32,7 +32,8 @@ def route(monkeypatch):
         if state["status"] == 200:
             write_response(path, url=url, status=200, headers={"Content-Type": state["mime"]},
                            body=b"%PDF-1.4\nfake\n%%EOF")
-        return Page(url=url, status=state["status"], meta={"final_url": state["final"], "warc_recorded": True})
+        return Page(url=url, status=state["status"], error=state.get("error", ""),
+                    meta={"final_url": state["final"], "warc_recorded": True})
 
     def convert(path, *, find, page=None, column="full"):
         assert path.read_bytes().startswith(b"%PDF")
@@ -68,6 +69,16 @@ def test_column_and_legacy(route):
     assert "未读取 PDF" in research(V, brief=True)
     assert seen == [ABS]
     assert "right" in research(V, brief=True, find="Dot-Product", column="right")
+
+
+def test_binary_decode_is_not_the_pdf_text_layer(route):
+    state, _ = route
+    state["error"] = "low_quality: invalid_bytes"
+    assert json.loads(research(V, find="Dot-Product"))["ok"]
+    state["mime"] = "text/html"
+    assert not json.loads(research(V, find="Dot-Product"))["ok"]
+    state.update(mime="application/pdf", error="blocked")
+    assert not json.loads(research(V, find="Dot-Product"))["ok"]
 
 
 @pytest.mark.parametrize("changes", [dict(stamp=V+"0"), dict(final=PDF+"0"), dict(status=403),

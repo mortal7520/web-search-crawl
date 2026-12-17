@@ -30,7 +30,9 @@ def read_paper(version, phrase, column):
                              headers={"Accept": "application/pdf"}, archive=False, use_cache=False,
                              record_warc=archive)
             info["status"] = response.status
-            if response.error or response.status != 200:
+            # The HTTP text decoder sees binary PDF bytes as broken prose.
+            # Never use that prose. Only a verified PDF record may go to PDFium.
+            if response.status != 200 or (response.error and response.error != "low_quality: invalid_bytes"):
                 return {**info, "error": "pdf_read_failed"}
             if response.url != url or response.meta.get("final_url") != url:
                 return {**info, "error": "unverified_pdf_url"}
