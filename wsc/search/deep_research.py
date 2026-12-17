@@ -411,6 +411,10 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
     """Execute exactly one authorised discovery route. Unknown actions fail closed."""
     scope, host = step.sites, step.host
     q, limit = plan.task.question, plan.request.limit
+    if step.action == "manual_routes":
+        urls = plan.request.manual.routes(scope)[:limit]
+        return {"ok": True, "sources": ["firstparty:manual"], "stop_reason": "manual_routes",
+                "results": [{"url": url, "source": "firstparty:manual"} for url in urls]}
     if step.action == "supplied":
         return {"ok": True, "sources": ["supplied"], "stop_reason": "supplied",
                 "results": [{"url": u, "source": "supplied"} for u in plan.request.sources]}
@@ -770,7 +774,7 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
         for to_fetch in plan.batches(step, fresh, cap):
             if not to_fetch:
                 break
-            if req.terms and not req.sources:
+            if (req.terms or req.manual) and not req.sources:
                 selections.append([{"rank": task.discovery[u]["rank"],
                                     "discovered": task.discovery[u]["round"],
                                     "reason": task.discovery[u].get("reason", "ranking"),

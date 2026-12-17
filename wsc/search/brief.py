@@ -287,6 +287,11 @@ def _outcome(result, by_url):
     if assessment := evidence.get("assessment"):
         refs = [by_url[u] for u in assessment.get("supported_by", ()) if u in by_url]
         lines.append(_status_label(assessment) + "".join(f" [{i}]" for i in refs))
+        if change := evidence.get("later_change"):
+            lines.append(f"版本差异  [{by_url[change['comparison']]}] 标明 {change['anchor']} "
+                         f"在 {change['changed_in']} 有改动。核对 {assessment['version']} "
+                         f"请以 [{by_url[change['requested']]}] 为准。两页来自同一站点。")
+            lines.append("改动原文  " + _clean(change["excerpt"]))
         for check in assessment.get("checks", ()):
             if check["kind"] != "manual_entry":
                 continue
@@ -296,7 +301,8 @@ def _outcome(result, by_url):
                     label = "对照版本，改动说明不能直接套用到指定版本"
                 lines.append(f"{label}  {point['release']}  {_clean(point['url'].split('#')[0])}#{point['anchor']}")
                 lines.append(_clean(point["excerpt"]))
-                if point.get("change") and point["change"] not in point["excerpt"]:
+                if (point.get("change") and point["change"] not in point["excerpt"]
+                        and (not change or point["url"] != change["comparison"])):
                     lines.append("改动说明  " + _clean(point["change"]))
         if assessment.get("target"):
             lines.append("指定目标  " + _clean(assessment["target"]))

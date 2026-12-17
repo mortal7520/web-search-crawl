@@ -713,3 +713,44 @@ def test_manual_empty_pool_researches_identifier_once(monkeypatch):
     assert len(queries) == 2
     assert queries[-1] == 'site:sample.example Atlas "1.2" maps "Tile.scale"'
     assert not d["ok"] and not d["evidence"]["assessment"]["supported_by"]
+
+
+@pytest.mark.parametrize("release", ["2.0", "1.8", "1.10", "4.0", "1.10.1"])
+def test_generated_reference_recovers_later_change_only_within_versions(monkeypatch, release):
+    reads = []
+
+    def read(url, **opts):
+        assert opts["respect_robots"] and opts["exact_url"]
+        reads.append(url)
+        old = "/1.10/" in url
+        v = "1.10" if old else "2.2"
+        change = "1.2" if old else release
+        body = ('tools.example(*x*)[[source]](https://other.example/x)[#](#numpy.tools.example "Link")\n\n'
+                f"Example.\nChanged in version {change}: New\nbehavior.\n\n"
+                "tools.other()[#](#numpy.tools.other)\nChanged in version 2.1: wrong")
+        return Page(url=url, status=200, markdown=body, title=f"NumPy v{v} Manual", meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **k: pytest.fail("unnecessary search"))
+    q = "只在 numpy.org 查 NumPy 1.10 numpy.tools.example 默认值，最多读 2 页"
+    d = dr.deep_research(q, max_fetch=2, rounds=3)
+    assert reads == [f"https://numpy.org/doc/{v}/reference/generated/numpy.tools.example.html"
+                     for v in ("1.10", "stable")]
+    assert d["evidence"]["assessment"]["supported_by"] == reads[:1]
+    if release == "2.0":
+        note = d["evidence"]["later_change"]
+        assert note["comparison"] == reads[1] and note["requested"] == reads[0]
+        assert note["excerpt"].endswith("New\nbehavior.")
+    else:
+        assert "later_change" not in d["evidence"]
+
+
+def test_generated_scope_does_not_expand_to_similar_domain_or_zero_reads(monkeypatch):
+    from wsc.search.editions import ManualEntry
+    item = ManualEntry.parse("NumPy 1.26 numpy.tools.example")
+    assert not item.routes(("numpy.org.example",))
+    assert not item.routes(())
+    monkeypatch.setattr(dr, "fetch", lambda *a, **k: pytest.fail("no budget"))
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **k: dict(ok=True, results=[]))
+    d = dr.deep_research("只在 numpy.org 查 NumPy 1.26 numpy.tools.example，最多读 0 页")
+    assert not d["evidence"]["assessment"]["reads"]

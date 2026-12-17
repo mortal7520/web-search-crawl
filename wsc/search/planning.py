@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from wsc.search import directory
-from wsc.search.editions import ManualEntry
+from wsc.search.editions import ManualEntry, later_change
 from wsc.search.aliases import locate_title, shared_excerpt, signature_excerpt
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
@@ -125,7 +125,7 @@ class ResearchPlan:
                 chosen = max(candidates, key=req.manual.priority)
                 yield task.plan([chosen], 1, manual_hint=chosen)
                 if entry := next((p for p in task.manual_entries if p["pinned"]), None):
-                    if attempted + 1 < cap and not entry.get("change"):
+                    if attempted + 1 < cap and not later_change(task.manual_entries):
                         other = next((u for u in task.remaining() if req.manual.companion(entry["url"], u)), None)
                         if other:
                             yield task.plan([other], 1, manual_hint=other)
@@ -273,6 +273,8 @@ class ResearchPlan:
         observed = {c["kind"] for c in checks if c["state"] == "observed"}
         if self.request.manual:
             status = "entry_located" if "manual_entry" in observed else "unresolved"
+            if change := later_change(task.manual_entries):
+                evidence["later_change"] = change
             if status == "unresolved":
                 gaps.append("manual_entry_missing")
         elif self.request.find:
@@ -352,6 +354,9 @@ class ResearchPlan:
             query = task.catalogue.get("phrase") or query
             action = ("supplied" if platform == "supplied" else "standard" if self.standard_url else
                       "version" if self.version else "discover")
+            if (action == "discover" and self.request.manual and self.request.budget and self.request.limit
+                    and self.request.manual.routes(self.request.sites)):
+                action = "manual_routes"
             reserved = int(self.registry) + int(bool(self.request.paper_title)) + int(bool(self.request.find))
             return Decision(action, query, self.request.budget - reserved, self.request.sites)
 
