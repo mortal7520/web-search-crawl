@@ -1,0 +1,88 @@
+"""Constrained research never substitutes a different version or asserts an unknown medium."""
+import csv
+import hashlib
+import importlib
+import json
+import sqlite3
+
+import pytest
+
+from wsc.search import catalogue
+from wsc.search.brief import render_brief
+from wsc.search.criteria import version_request, work_request
+from wsc.surfaces.mcp_search import research
+
+dr = importlib.import_module("wsc.search.deep_research")
+
+
+@pytest.mark.parametrize("q", ["帮我找 arXiv:2306.12345 的第 3 版", "只要 arXiv 2306.12345v3 的原文",
+                               "arXiv：2306.12345 第3版", "2306.12345v3"])
+def test_exact_version_in_a_request(q):
+    assert version_request(q) == "2306.12345v3"
+
+
+@pytest.mark.parametrize("q", ["不要 arXiv 2306.12345v3", "2306.12345v3 或 v4", "site:example.com 2306.12345v3",
+                               "arXiv:2306.12345 的第0版", "arXiv:2313.12345v3", "2306.12345v3 review"])
+def test_no_version_shortcut_for_other_intents(q):
+    assert not version_request(q)
+
+
+@pytest.fixture
+def catalogue_data(monkeypatch, tmp_path):
+    source = tmp_path / "source.csv"
+    with source.open("w", encoding="utf8", newline="") as stream:
+        csv.writer(stream).writerows([
+            ["Title", "Artist", "Date", "Classification", "Medium", "AccessionNumber", "ObjectID"],
+            ["Green Field", "M. Lake", "1897", "Drawing", "Pencil", "A1", "1"],
+            ["Green Field", "Jean Blanc", "1900; signed 1903", "Print", "Lithograph", "B2", "2"],
+            ["Green Field", "Jane Green", "Paris, April 1900", "Painting", "Oil on panel", "C3", "3"],
+            ["Green Field", "René Legrand", "c. 1900", "Painting", "Oil and wax", "D4", "4"],
+        ])
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps([["绿野", "Green Field", "Q20", 1], ["布朗", "Jean Blanc", "Q21", 2]]))
+    monkeypatch.setattr(catalogue, "_INDEX", tmp_path / "local.sqlite")
+    monkeypatch.setattr(catalogue, "_DIGEST", hashlib.sha256(source.read_bytes()).hexdigest())
+    catalogue.install(source, labels)
+    return catalogue._INDEX
+
+
+def test_score_before_limit_and_identify_with_proof(catalogue_data):
+    d = catalogue.lookup("查《绿野》，1900年，只要油画", 1)
+    assert d["counts"] == {"match": 1, "unknown": 1, "conflict": 2}
+    row, = d["records"]
+    assert row["record"] == 3 and row["medium"] == "Oil on panel"
+    assert d["more"] and d["labels"][0]["entity"] == "Q20"
+    d = catalogue.lookup("我要布朗画的《绿野》，只要油画", 6)
+    assert not d["counts"]["match"]
+    assert next(r for r in d["records"] if r["record"] == 2)["checks"] == {
+        "artist": "match", "medium": "conflict"}
+    assert catalogue.lookup("《Green Field》，作者布朗，1903年", 6)["counts"]["match"] == 0
+
+
+def test_old_catalogue_and_missing_labels_preserve_uncertainty(catalogue_data):
+    with sqlite3.connect(catalogue_data) as db:
+        db.execute("ALTER TABLE works DROP COLUMN medium")
+        db.execute("DROP TABLE names")
+    result = catalogue.lookup("《Green Field》，只要油画", 6)
+    assert result["counts"] == {"match": 0, "unknown": 2, "conflict": 2}
+    assert catalogue.lookup("《绿野》", 6)["error"] == "title_not_resolved"
+    assert catalogue.lookup("Green Field Jane Green", 6)["records"][0]["record"] == 3
+
+
+def test_filters_survive_discovery_and_no_implicit_alias_disclosure(catalogue_data, monkeypatch):
+    queries = []
+    monkeypatch.setattr(dr, "federated_search", lambda q, **kw: queries.append(q) or dict(ok=False, error="offline"))
+    q = "我要布朗画的《绿野》，只要油画"
+    result = json.loads(research(q))
+    assert not result["ok"] and queries == [q] and not result["citations"]
+    assert "no_verified_catalogue_match" in result["evidence"]["gaps"]
+    assert "冲突" in render_brief(result) and "Lithograph" in render_brief(result)
+    assert "catalogue" not in dr.deep_research(q, platform="github")["evidence"]
+    assert "catalogue" not in dr.deep_research(q, max_fetch=0)["evidence"]
+    assert dr.deep_research("《绿野》，作者布朗，1900年，石版画")["ok"]
+
+
+@pytest.mark.parametrize("q", ["《绿野》，不是油画", "《绿野》，1900年，1901年", "《绿野》，只要油画，高清图",
+                               "《绿野》《海岸》", "《绿野》，site:example.com", "不要《绿野》"])
+def test_unparsed_constraints_do_not_disappear(q):
+    assert not work_request(q)
