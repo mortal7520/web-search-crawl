@@ -1,0 +1,106 @@
+"""Compare retrieved texts without votes, silent expansion, or erased revisions."""
+import importlib
+import json
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+
+from wsc.fetch import http, router
+from wsc.kernel.models import Page
+from wsc.search.comparison import compare_sources
+from wsc.surfaces.mcp_search import research
+
+dr = importlib.import_module("wsc.search.deep_research")
+BASE = "https://reports.example.org/"
+SOURCES = [BASE + "a", "https://other.example.org/b", BASE + "c"]
+BODY = ("首次调查覆盖多个片区。记录来自港口的人工巡查和车辆通行计数。"
+        "所有站点都在同一时段校准设备，去掉重复记录，复核员随后重新计算了各片区的分布。"
+        "东岸共计 120 辆车通过，西岸情况尚不清楚。")
+
+
+def test_real_search_path_keeps_revisions_and_offsets(monkeypatch):
+    texts = [BODY, BODY, BODY.replace("120", "12")]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw:
+                        dict(ok=True, results=[dict(url=u, snippet="same") for u in SOURCES]))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=texts[SOURCES.index(u)]))
+    data = json.loads(research("东岸", rounds=1))
+    assert [c["url"] for c in data["citations"]] == SOURCES
+    result = data["evidence"]["source_comparison"]
+    assert [g["citations"] for g in result["groups"]] == [[1, 2], [3]]
+    pair, = result["overlaps"]
+    assert pair["citations"] == [1, 3] and result["independence"] == "unverified"
+    for i, (a, b), term in zip([0, 2], pair["difference"], ["120", "12"], strict=True):
+        assert texts[i][a:b] == term
+    assert "提取文本完全相同" in research("东岸", rounds=1, brief=True)
+    assert "evidence" not in json.loads(research("东岸", schema_version=1))
+
+
+def test_full_text_not_preview_and_limited_alignment():
+    shared = "这一段只是共同的网页模板。" * 600
+    result = compare_sources([dict(markdown=shared + str(i)) for i in range(10)], [])
+    assert len(result["groups"]) == 10 and result["partial"] == list(range(1, 9))
+    assert result["not_aligned"] == [9, 10]
+    assert not any("difference" in p for p in result["overlaps"])
+
+
+def test_sensitive_context_and_short_matching_headlines():
+    texts = [dict(markdown=BODY + " Bearer " + "a"*16),
+             dict(markdown=BODY.replace("120", "22")), dict(markdown=BODY[:11])]
+    pair, = compare_sources(texts, [])["overlaps"]
+    assert pair["contexts"][0] is None and pair["contexts"][1]["excerpt"]
+
+
+def test_source_pool_is_closed_even_for_empty_or_conflicting_requests(monkeypatch):
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: pytest.fail("search escaped source pool"))
+    calls = []
+
+    def read(url, **kw):
+        calls.append(url)
+        assert kw["engine"] == "http" and kw["respect_robots"] and kw["exact_url"]
+        return Page(url=url, status=200 if url == SOURCES[0] else 451, markdown=BODY, meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    for bad in ([], [BASE]*9, [BASE,"file:///no"], ["http://127.0.0.1"], [BASE+"?token=dummy"]):
+        assert not json.loads(research("test", sources=bad))["ok"]
+    for question in ("site:reports.example.org test", "arXiv:1706.03762v1"):
+        assert not json.loads(research(question, sources=SOURCES))["ok"]
+    assert not dr.deep_research("topic", sources=SOURCES, max_fetch=0)["ok"]
+    assert not calls
+    result = json.loads(research("test", sources=SOURCES, limit=2, rounds=3))
+    assert sorted(calls) == sorted(SOURCES[:2]) and len(result["rounds"]) == 1
+    assert len(result["citations"]) == len(result["failed_fetches"]) == 1
+    assert "insufficient_comparable_sources" in result["evidence"]["gaps"]
+    assert result["evidence"]["unread"] == [SOURCES[2]]
+    assert not json.loads(research("test", sources=SOURCES[1:]))["ok"]
+
+
+@pytest.mark.parametrize("mode", ["redirect", "transport_error", "robots", "alternate"])
+def test_exact_read_does_not_open_other_locations(monkeypatch, mode):
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        assert not kwargs["allow_redirects"]
+        if mode == "transport_error":
+            raise OSError
+        return SimpleNamespace(status_code=302 if mode == "redirect" else 200, close=lambda: None,
+                               headers={"Location": BASE+"other", "Content-Type": "text/html",
+                                        "Link": '<next.md>; rel="alternate"; type="text/markdown"', "Vary": "RSC"},
+                               iter_content=lambda: [b"<p>__next_f</p>"])
+
+    def fail(*a, **kw):
+        pytest.fail("unexpected cache or alternate fetch")
+
+    for module in [http, router]:
+        monkeypatch.setattr(module, "validate_public_url", lambda u, **kwargs: (u, []))
+    monkeypatch.setattr(http, "_apply_dns_pin", lambda *a: None)
+    monkeypatch.setattr(router, "check_robots_txt", lambda *a: {"allowed": mode != "robots"})
+    monkeypatch.setattr(http, "_H2_POOL", SimpleNamespace(
+        borrow=lambda **kw: nullcontext((SimpleNamespace(get=get), lambda: None))))
+    for name in ["fetch_wreq", "fetch_rsc_flight", "cached_http_get", "find_alternate_markdown_url"]:
+        monkeypatch.setattr(http, name, fail)
+    p = router.fetch(BASE, engine="http", exact_url=True, respect_robots=True, archive=False)
+    assert calls == ([] if mode == "robots" else [BASE])
+    assert (not p.error) == (mode == "alternate")
+    assert not router.fetch(BASE, exact_url=True).ok()
