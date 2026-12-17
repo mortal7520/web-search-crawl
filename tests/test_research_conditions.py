@@ -149,3 +149,30 @@ def test_mcp_step_keeps_user_conditions_even_if_host_skips(guide):
     check, = msg["result"]["research"]["criteria"]
     assert check["term"] == "offline archive" and check["state"] == "located"
     assert guide[1] == [A, C] and check["entailment"] == UNVERIFIED
+
+
+def test_shared_menu_is_not_a_condition_of_the_other_installation(monkeypatch):
+    nav = "1. [Install for Windows](/desktop/windows)\n      * [Ollama](/local/ollama)\n\n"
+    pages = {A: nav + "Install for Windows\n\n# Windows installation\n\nThe client runs on Windows 11.",
+             B: nav + "# Container setup\n\nSet the server port."}
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=pages[u],
+                                                          meta={"final_url": u}))
+    d = dr.deep_research("Install", purpose="compare", sources=[A, B], needs=["Windows", "Ollama"])
+    r = d["research"]
+    first, second = r["matrix"]
+    assert [c["state"] for c in first["cells"]] == ["located", "link_only"]
+    assert all(c["state"] == "link_only" for c in second["cells"])
+    a = next(x for x in r["anchors"] if x["anchor_id"] == first["cells"][0]["anchors"][0])
+    assert a["excerpt"] == "The client runs on Windows 11."
+    assert "仅链接" in render_brief(d) and not r["findings"]
+
+
+def test_only_link_labels_do_not_trigger_claim_extraction(monkeypatch):
+    nav = "- [Install for Windows](https://other.example/setup)"
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=nav, meta={"final_url":u}))
+    runner = dr.deep_research("Install for Windows", sources=[A], needs=["Windows"], cognition=Cognition(hosted=True))
+    next(runner)
+    with pytest.raises(StopIteration) as done:
+        runner.send(None)
+    r = done.value.value["research"]
+    assert r["criteria"][0]["state"] == "link_only" and not r["claims"]

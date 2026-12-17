@@ -45,6 +45,8 @@ def matrix(criteria, graph):
             keys = by_text.get(digest, [])
             claims = [k for k, c in graph.claims.items() if c["anchor_id"] in keys]
             state = term["state"] if any(k in term["anchors"] for k in keys) else "related" if keys else "missing"
+            if keys and all(graph.anchors[k]["role"] == "link_label" for k in keys):
+                state = "link_only"
             cells.append(dict(citations=citations, anchors=keys, claims=claims, state=state))
         yield dict(term=term["term"], cells=cells)
 
@@ -68,8 +70,9 @@ def grounded_connection(change, claims, purpose):
         return False
     if link["kind"] == "bridge":
         shared = link["shared"].strip().casefold()
+        marks = (locate_title(c["quote"].casefold(), shared, exact=True, whole=True) for c in (left, right))
         return (not link["requires"] and not link["boundary"] and sum(c.isalnum() for c in shared) >= 2
-                and all(locate_title(c["quote"].casefold(), shared, exact=True, whole=True) for c in (left, right)))
+                and all(m and not m.get("link_only") for m in marks))
     required, boundary = claims.get(link["requires"]), claims.get(link["boundary"])
     ends = {left["citation"], right["citation"]}
     return bool(supported(required) and supported(boundary)

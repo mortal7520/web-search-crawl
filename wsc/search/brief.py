@@ -698,7 +698,7 @@ def _research_lines(report):
     lines = [f"{tiers}  {len(report['anchors'])} 处原文定位，{status}。"]
     if report.get("matrix"):
         lines.append("按材料对照（同文合列，只核对字句）")
-        status = {"located": "找到", "related": "相关", "missing": "未定位"}
+        status = {"located": "找到", "related": "相关", "link_only": "仅链接", "missing": "未定位"}
         for row in report["matrix"]:
             cells = []
             for cell in row["cells"]:
@@ -710,7 +710,8 @@ def _research_lines(report):
         lines.append("逐项回查（只核对文字，不据此判定条件成立）")
         anchors = {a["anchor_id"]: a for a in report["anchors"]}
         for check in report["criteria"]:
-            label = {"located": "找到字句", "related": "仅有相关片段", "missing": "已读范围未找到"}[check["state"]]
+            label = {"located": "找到字句", "related": "仅有相关片段", "link_only": "仅链接文字",
+                     "missing": "已读范围未找到"}[check["state"]]
             where = "限定片段" if check["scope"] == "selected_passages" else "已读材料"
             who = "建议核对" if check["origin"] == "proposal" else "指定"
             lines.append(f"{who}  {_clean(check['term'])}  {label}（{where}）")

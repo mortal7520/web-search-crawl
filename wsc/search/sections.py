@@ -47,6 +47,16 @@ def _visible(parser, raw, heading=False):
     return " ".join(words)
 
 
+def link_label_only(raw: str) -> bool:
+    """A list of links may locate another article, not support what it says."""
+    if "](" not in raw:
+        return False
+    parser = MarkdownIt("commonmark")
+    inline = [t for t in parser.parse(raw.strip()) if t.type == "inline"]
+    return bool(inline and any(t.type in {"link_open", "image"} for row in inline for t in row.children or ())
+                and not any(_visible(parser, row.content) for row in inline))
+
+
 def main_heading(text: str) -> dict | None:
     """First top-level H1 and its Markdown span, excluding quoted or fenced examples."""
     sample = text[:16384]

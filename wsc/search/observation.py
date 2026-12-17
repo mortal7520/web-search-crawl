@@ -21,7 +21,7 @@ from wsc.search.qualifications import (
     aligned_items, compare_statements, comparison_subjects, decision_note, other_scenario,
     side_by_side, statements,
 )
-from wsc.search.sections import section_topic, topic_terms
+from wsc.search.sections import main_heading, section_topic, topic_terms
 
 
 def _usable(page: dict[str, Any]) -> bool:
@@ -487,7 +487,8 @@ class EvidenceGraph:
         if self.frontier.conditions and reserved and not chosen and self.originals:
             # Only an exact, still unlocated phrase is eligible for this
             # reserved slot. A search snippet is never the witness.
-            gaps = {n for n in self.frontier.conditions if not self.conditions.get(n)}
+            gaps = {n for n in self.frontier.conditions
+                    if not any(not p.get("link_only") for p in self.conditions.get(n, ()))}
             if gaps:
                 for url in pending:
                     sought = [n for n in self.discovery[url].get("need_hints", ()) if n in gaps]
@@ -570,8 +571,10 @@ class EvidenceGraph:
         requested = page.get("input_url") or url
         if not self.register_landing(page):
             return
+        heading = main_heading(page["markdown"]) if self.conditions else None
         for term, points in self.conditions.items():
-            match = locate_title(page["markdown"], term, exact=True, whole=True)
+            match = locate_title(page["markdown"], term, exact=True, whole=True,
+                                 body_start=heading["end"] if heading else 0)
             if match and page["markdown"][match["start"]:match["end"]] == match["excerpt"]:
                 points.append({"url": url, **match})
         if section:

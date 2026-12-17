@@ -15,6 +15,7 @@ from wsc.search.comparison import compare_full_pair, source_relations
 from wsc.search.criteria import literal_spans
 from wsc.search.decisions import check_contrasts, grounded_connection, matrix
 from wsc.search.providers import _domain
+from wsc.search.sections import link_label_only
 
 if TYPE_CHECKING:
     from wsc.search.observation import EvidenceGraph
@@ -72,7 +73,8 @@ def _anchor(page, point, citation, role):
     raw = body[start:end]
     if not raw.strip() or raw != point.get("excerpt") or raw != scrub_credentials(raw):
         return
-    return dict(citation=citation, start=start, end=end, excerpt=raw, role=role,
+    return dict(citation=citation, start=start, end=end, excerpt=raw,
+                role="link_label" if link_label_only(raw) else role,
                 coordinate="extracted_text", anchor_verified=True)
 
 
@@ -154,7 +156,7 @@ class ResearchResult:
             if url not in pages or not (key := bind(pages[url][0], role, point)):
                 continue
             if role in ("related", "criterion"):
-                refs = related if role == "related" else mentions
+                refs = related if role == "related" or self.graph.anchors[key]["role"] == "link_label" else mentions
                 keys = refs.setdefault(subject, [])
                 if key not in keys:
                     keys.append(key)
@@ -165,15 +167,17 @@ class ResearchResult:
             exact = mentions.get(term, [])
             if term not in self.graph.conditions:
                 exact = [k for k, a in self.graph.anchors.items()
-                         if a["citation"] in allowed and locate_title(a["excerpt"], term, exact=True, whole=True)]
+                         if a["citation"] in allowed and a["role"] != "link_label"
+                         and locate_title(a["excerpt"], term, exact=True, whole=True)]
             refs = exact or related.get(term, [])
+            links = refs and all(self.graph.anchors[k]["role"] == "link_label" for k in refs)
             self.criteria.append(dict(term=term, origin="user" if term in self.spec.user_needs else "proposal",
-                                      state="located" if exact else "related" if refs else "missing",
+                                      state="located" if exact else "link_only" if links else "related" if refs else "missing",
                                       scope="read_text" if term in self.graph.conditions else "selected_passages",
                                       anchors=refs, entailment=UNVERIFIED,
                                       **({"nearby": related[term]} if exact and related.get(term) else {})))
         # Provenance is additional context, never evidence for a hard target.
-        claim_anchors = set(self.graph.anchors)
+        claim_anchors = {k for k, v in self.graph.anchors.items() if v["role"] != "link_label"}
         self.graph.relations = list(source_relations(self.evidence, {u: p[0] for u, p in pages.items()}, bind))
         groups = self.evidence.get("source_comparison", {}).get("groups", ())
         digests = {i: g["sha256"] for g in groups for i in g["citations"]}
