@@ -38,7 +38,7 @@ def _align(left: list, right: list, terms: list[str]) -> dict | None:
     seq = SequenceMatcher(None, [m[0] for m in left], [m[0] for m in right], autojunk=False)
     block = max(seq.get_matching_blocks(), key=lambda b: b.size)
     a, b, n = block
-    if n < 12:
+    if n < 8:
         return None
     common = "".join(m[0] for m in left[a:a + n])
     if sum(c.isalnum() for c in common) < 48 or len(set(common)) < 12:
@@ -53,7 +53,7 @@ def _align(left: list, right: list, terms: list[str]) -> dict | None:
             continue
         # Ignore unrelated stretches between tiny, incidental word matches.
         flanks = i - ops[ix-1][1], ops[ix+1][2] - j
-        if min(flanks) < 3 or max(flanks) < 12:
+        if min(flanks) < 3 or max(flanks) < 8:
             continue
         spans = [_span(left, i, j), _span(right, k, l)]
         if any(end-start > 96 for start, end in spans):
@@ -76,6 +76,7 @@ def _align(left: list, right: list, terms: list[str]) -> dict | None:
 def _focus(text: str, terms: list[str]) -> dict:
     """Locate query-bearing sentences even after long, unrelated preliminaries."""
     lines = {}
+    occurrences = Counter()
     if not terms:
         return lines
     for m in re.finditer(r"[^\n]+", text[:96000]):
@@ -89,7 +90,8 @@ def _focus(text: str, terms: list[str]) -> dict:
         if not 12 <= len(tokens) <= 300:
             continue
         key = tuple(t[0] for t in tokens[:3] + tokens[-3:])
-        lines.setdefault(key, {})[m[0]] = (score, tokens)
+        occurrences[m[0]] += 1
+        lines.setdefault(key, {})[m[0], occurrences[m[0]]] = (score, tokens)
     return lines
 
 
@@ -114,25 +116,25 @@ def _focused_pair(left: dict, right: dict, terms: list[str]) -> dict | None:
     return None
 
 
-def _coverage(pages: list[dict], terms: list[str]) -> list[dict]:
+def _coverage(pages: list[dict], terms: list[str], groups: list[dict]) -> list[dict]:
     """Show which retrieved texts contain a query string, without interpreting absence."""
-    if len(pages) > _MAX_TEXTS:
-        return []
     matches = {term: [] for term in terms}
-    for index, page in enumerate(pages, 1):
-        text = page["markdown"].casefold()
+    for group in groups:
+        ids = group["citations"]
+        text = pages[ids[0]-1]["markdown"].casefold()
         for term in matches:
             if term in text:
-                matches[term].append(index)
-    groups = {}
+                matches[term].extend(ids)
+    coverage = {}
     for term, ids in matches.items():
         if ids and len(ids) < len(pages):
-            groups.setdefault(tuple(ids), []).append(term)
-    return [{"terms": words, "citations": list(ids)} for ids, words in groups.items()]
+            coverage.setdefault(tuple(sorted(ids)), []).append(term)
+    return [{"terms": words, "citations": list(ids)} for ids, words in coverage.items()]
 
 
 def compare_sources(pages: list[dict], terms: list[str]) -> dict:
     """Group byte-identical extracts. Compare only representatives, in citation order."""
+    terms = list(dict.fromkeys(t.casefold() for t in terms[:32] if t))
     by_hash = {}
     for index, page in enumerate(pages, 1):
         text = page["markdown"]
@@ -149,7 +151,7 @@ def compare_sources(pages: list[dict], terms: list[str]) -> dict:
             i = g["citations"][0]
             text = pages[i-1]["markdown"]
             samples[i], partial = _sample(text)
-            focus[i] = _focus(text, terms) if partial else {}
+            focus[i] = _focus(text, terms)
             if partial:
                 clipped.append(i)
     safe = {}
@@ -169,4 +171,4 @@ def compare_sources(pages: list[dict], terms: list[str]) -> dict:
             pair["contexts"] = excerpts
         pairs.append({"citations": [i, j], **pair})
     return {"groups": groups, "overlaps": pairs, "partial": clipped, "not_aligned": skipped,
-            "independence": "unverified", "query_strings": _coverage(pages, terms) if pairs else []}
+            "independence": "unverified", "query_strings": _coverage(pages, terms, groups) if terms and len(groups) > 1 else []}

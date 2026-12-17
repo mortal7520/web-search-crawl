@@ -72,6 +72,27 @@ def test_late_version_change_beats_link_churn():
     assert not any("difference" in p for p in result["overlaps"])
 
 
+def test_different_length_repeated_statements_and_empty_span():
+    from wsc.search.brief import _comparison_lines
+    line = "Updated in release 4.3: The export includes every submitted entry from the public catalogue of published names."
+    edited = line.replace("includes every", "includes nearly every")
+    prefix = "contents " * 360 + "\n"
+    for first, second in [(line, prefix+edited), (prefix+line+"\n"+line, prefix+line+"\n"+edited)]:
+        result = compare_sources([dict(markdown=first), dict(markdown=second)], ["Export"])
+        assert 2 in result["partial"]
+        pair, = result["overlaps"]
+        assert [ctx["value"] for ctx in pair["contexts"]] == ["", "nearly"]
+        assert "此处无对应文字" in "\n".join(_comparison_lines(result))
+
+
+def test_terms_survive_distinct_sources_and_repeated_excerpts():
+    from wsc.search.brief import _comparison_lines
+    pages = [dict(markdown="Salt")]*8 + [dict(markdown="Water")]
+    result = compare_sources(pages, ["SALT", "Salt"])
+    assert result["query_strings"] == [{"terms": ["salt"], "citations": list(range(1, 9))}]
+    assert "检索字串「salt」" in "\n".join(_comparison_lines(result))
+
+
 def test_sensitive_context_and_short_matching_headlines():
     texts = [dict(markdown=BODY + " Bearer " + "a"*16),
              dict(markdown=BODY.replace("120", "22")), dict(markdown=BODY[:11])]
