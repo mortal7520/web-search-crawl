@@ -77,6 +77,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     pr = sub.add_parser("research", help="Multi-round iterative deep_loop research (schema_version=2)")
     pr.add_argument("query")
+    pr.add_argument("--find", help="Find a literal passage in a pinned arXiv PDF (v2, limit >= 2)")
+    pr.add_argument("--column", choices=("full", "left", "right"), default="full")
     pr.add_argument("--limit", type=int, default=6)
     pr.add_argument("--rounds", type=int, default=2)
     pr.add_argument("--schema-version", type=int, default=2)
@@ -258,12 +260,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "research":
         from wsc.search.brief import render_brief
-        from wsc.search.deep_research import deep_research
+        from wsc.surfaces.research import research_result
 
         if args.brief and args.schema_version <= 1:
             print("--brief requires schema version 2")
             return 2
-        res = deep_research(args.query, limit=args.limit, rounds=args.rounds, schema_version=args.schema_version,
+        res = research_result(args.query, find=args.find, column=args.column,
+                            limit=args.limit, rounds=args.rounds, schema_version=args.schema_version,
                             target=args.target, platform=args.platform, sources=args.sources,
                             track=args.track, recall=args.recall)
         if args.brief:

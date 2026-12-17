@@ -328,6 +328,16 @@ def render_brief(result: dict[str, Any]) -> str:
     if evidence["direct"]:
         basis = {"verified_version": "已核实摘要页版本（未读取 PDF 全文）", "repository_name": "仓库名相符", "title_only": "标题相符"}
         basis["rfc_section"] = "已核对 RFC 原文编号和章节"
+        if pdf := evidence.get("pdf"):
+            basis["verified_version"] = "已核实摘要页版本"
+            if pdf["ok"]:
+                lines += ["", "PDF 原文定位（页内字符偏移）"]
+                for hit in pdf["matches"]:
+                    lines.append(f"[{by_url[pdf['url']]}] 第 {hit['page']} 页 {hit['column']}  "
+                                 f"{hit['start']}–{hit['end']}  {pdf['url']}#page={hit['page']}")
+                lines.append(_clean(pdf["excerpt"]))
+            else:
+                lines.append("PDF 原句未核实  " + _clean(pdf["error"]))
         lines += ["", "目标核对"]
         for hit in evidence["direct"]:
             lines.append(f"[{by_url[hit['url']]}] {basis[hit['basis']]}  {_clean(hit['url'])}")
@@ -379,6 +389,8 @@ def render_brief(result: dict[str, Any]) -> str:
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
             "topic_unverified": "部分网页未核实主题，未作引用",
             "section_unverified": "没有核实指定标准和章节，详见读取记录",
+            "pdf_passage_unverified": "摘要页不能证明指定原句在该版本 PDF 中的位置",
+            "pdf_partial": "有未读页、无文字层页或未显示的匹配，无法断定列出了全部位置",
             "unverified_reference": "登记表未给出可核实的唯一原件，已保留普通检索结果",
             "section_partial": "仅展示该节开头，后续条件和例外仍需查阅原文",
             "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
