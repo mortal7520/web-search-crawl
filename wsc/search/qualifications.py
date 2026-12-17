@@ -21,7 +21,7 @@ _LIMIT = re.compile(
 _CONTRAST = re.compile(r"\b(?:whereas|but) [^.!?]{1,100}\b(?:does|do|is|are) not(?: yet| currently| today)?[.!?]?$", re.I)
 _CONDITION = re.compile(r"\b(?:requires?|must|unless|except when|only if)\b|必须|需要|除非|仅当", re.I)
 _CAPABILITY = re.compile(
-    r"\b(?:supports?|(?:are|is) available (?:on|for)|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
+    r"\b(?:supports|support(?! (?:for|on|of|in)\b)|(?:are|is) available (?:on|for)|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
     r"|支持|能够|可用于|可以|允许|提供", re.I)
 _STOP = set("the and for with from has have does can are how what this that only supports support "
             "work works use using will you limitations 支持 可以 能否 是否 什么 如何 使用".split())
@@ -97,35 +97,30 @@ def statements(text: str, query: str) -> dict:
         last = bisect_right(starts, b - 1) - 1
         if last >= 0 and ends[last] > a:
             continue
-        raw = text[a:b]
-        visible = " ".join(raw.split())
-        prose = visible
+        opening = re.match(r"\s*<(?:details|div|p)>\s*", text[a:b], re.I)
+        if opening:
+            a += opening.end()
+        closing = re.search(r"\s*</(?:details|div|p)>\s*$", text[a:b], re.I)
+        if closing:
+            b = a + closing.start()
+        visible = " ".join(text[a:b].split())
         if "](" in visible:
             parser = parser or MarkdownIt("commonmark")
-            labels, words = [], []
-            inside = False
-            for token in parser.parseInline(visible)[0].children or ():
-                if token.type in {"link_open", "link_close"}:
-                    inside = token.type == "link_open"
-                    if inside:
-                        words.append("…")
-                elif token.type in {"text", "code_inline"}:
-                    labels.append(token.content)
-                    if not inside:
-                        words.append(token.content)
-            visible = " ".join(" ".join(labels).split())
-            # A link can name a feature. Require the assertion outside it.
-            prose = " ".join(" ".join(words).split())
-        if _CONTRAST.search(prose) or (_LIMIT.search(prose) and _CONDITION.search(prose)):
+            # Retain the visible words, including linked negations. A linked
+            # navigation title alone is not an assertion of support.
+            tokens = parser.parseInline(visible)[0].children or ()
+            visible = "".join(t.content for t in tokens if t.type in {"text", "code_inline"})
+            visible = " ".join(visible.split())
+        if _CONTRAST.search(visible) or (_LIMIT.search(visible) and _CONDITION.search(visible)):
             role, strength = "qualification", 3
-        elif _LIMIT.search(prose):
+        elif _LIMIT.search(visible):
             role, strength = "qualification", 2
-        elif _CONDITION.search(prose):
-            if re.search(r"\b(?:not|never|no|[\w]+n['’]t) (?:require|need)|不需要|不必|无需|并非必须", visible, re.I):
+        elif _CONDITION.search(visible):
+            if re.search(r"\b(?:not|never|\w+n['’]t) (?:require|need)|\bno need (?:to|for)\b|不需要|不必|无需|并非必须", visible, re.I):
                 continue
             role, strength = "qualification", 1
-        elif (feature := _CAPABILITY.search(prose)) and not re.search(
-                r"\b(?:no|not|never|\w+n['’]t)\b|[未不无]", prose[:feature.start()], re.I):
+        elif (feature := _CAPABILITY.search(visible)) and not re.search(
+                r"\b(?:no|not|never|\w+n['’]t)\b|[未不无]", visible[:feature.start()], re.I):
             role, strength = "capability", 0
         else:
             continue

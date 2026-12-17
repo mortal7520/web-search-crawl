@@ -249,3 +249,14 @@ def test_an_anchor_is_not_a_claim():
     assert "capability" in statements("[LUMA](intro.html) supports parallel exports.", Q)
     line = "[A](a) supports parallel exports, whereas [B](b) does not."
     assert statements(line, Q)["qualification"][0]["signal"] == "contrast"
+
+
+def test_linked_negation_and_tag_free_offsets():
+    wrapped = "<p>" + CLAIM + "</p>"
+    claim = statements(wrapped, Q)["capability"][0]
+    assert claim["excerpt"] == CLAIM == wrapped[claim["start"]:claim["end"]]
+    linked = "LUMA [does not](note) support parallel exports."
+    got = statements(linked, Q)
+    assert got.get("qualification") and not got.get("capability")
+    assert "qualification" in statements("LUMA parallel exports [only work on Linux](note).", Q)
+    assert "qualification" in statements("LUMA parallel exports [no need](note) require Linux.", Q)
