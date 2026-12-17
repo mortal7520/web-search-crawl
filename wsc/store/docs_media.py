@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -88,7 +89,8 @@ def _ocr_pdf_gpu(path: Path, *, max_pages: int = 8) -> dict[str, Any] | None:
     }
 
 
-def convert_document(path: str | Path, *, deep: bool = False, ocr: bool = False) -> dict[str, Any]:
+def convert_document(path: str | Path, *, deep: bool = False, ocr: bool = False,
+                     find: str | None = None, page: int | None = None, column: str = "full") -> dict[str, Any]:
     """Convert PDF/Image/Office/Markdown via `pdf_oxide` (Rust) -> RTX GPU OCR -> isolated `IBM Docling` -> `markitdown`."""
     if not is_module_enabled("doc_rust"):
         return {"ok": False, "error": "detached: doc_rust disabled", "markdown": ""}
@@ -97,6 +99,29 @@ def convert_document(path: str | Path, *, deep: bool = False, ocr: bool = False)
         return {"ok": False, "error": f"file not found: {p}", "markdown": ""}
 
     suffix = p.suffix.lower()
+    if find is not None or page is not None or column != "full":
+        if suffix != ".pdf" or deep or ocr:
+            return {"ok": False, "error": "find_requires_local_pdf_text_layer", "markdown": ""}
+        if not find or not find.strip() or len(find) > 256 or column not in {"full", "left", "right"}:
+            return {"ok": False, "error": "invalid_pdf_lookup", "markdown": ""}
+        # PDFium may already be rendering OCR in this process. Keep the
+        # text lookup isolated and pass the query via stdin, never argv.
+        worker = Path(__file__).with_name("pdf_passage.py")
+        payload = json.dumps([str(p), find, page, column]).encode()
+        result = {"path": str(p), "engine": "pdfium_text", "markdown": ""}
+        try:
+            rc, out, _ = run_cmd([sys.executable, "-I", "-B", str(worker)], stdin_bytes=payload,
+                                 timeout=20, max_stdout=256 * 1024)
+        except TimeoutError:
+            return {**result, "ok": False, "error": "pdf_lookup_timeout"}
+        except OSError:
+            return {**result, "ok": False, "error": "pdf_worker_unavailable"}
+        if rc == 0:
+            try:
+                return {**result, **json.loads(out)}
+            except (ValueError, TypeError):
+                pass
+        return {**result, "ok": False, "error": "pdf_lookup_failed", "returncode": rc}
     if suffix in _IMAGE_EXTS:
         if sc := get_sidecar("ocr", timeout=45.0):
             try:
