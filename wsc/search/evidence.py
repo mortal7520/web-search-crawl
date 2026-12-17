@@ -1,0 +1,247 @@
+"""Project proposals from exact spans. The graph owns all materials and claims."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from hashlib import sha256
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+
+from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.brief import passage
+from wsc.search.cognition import Cognition, UNVERIFIED
+from wsc.search.criteria import literal_spans
+
+if TYPE_CHECKING:
+    from wsc.search.observation import EvidenceGraph
+    from wsc.search.planning import TaskSpec
+
+
+def iter_points(evidence):
+    assessment = evidence.get("assessment", {})
+    if assessment.get("required") in {"signature", "target_text", "body_text", "document_terms"}:
+        # A topic match outside the checked object cannot stand in for its evidence.
+        # Keep each verified span once, even when it proves several conditions.
+        for point, terms in literal_spans(assessment):
+            yield point["url"], "passage", "、".join(terms), point
+        return
+    seen = set()
+    if note := evidence.get("decision_note"):
+        for key, role in (("context", "additional"), ("qualification", "qualification")):
+            p = note[key]
+            yield p["url"], role, note["subject"], p
+    for item in [*evidence.get("options", ()), evidence.get("applicability", {}), *evidence.get("manuals", ())]:
+        for role in ("qualification", "capability"):
+            if role in item:
+                point = item[role]
+                key = point["url"], role, item.get("subject", ""), point["start"], point["end"]
+                if key not in seen:
+                    seen.add(key)
+                    yield point["url"], role, item.get("subject", ""), point
+    for item in evidence.get("method_links", ()):
+        for p in [*item["passages"], *item.get("limits", ())]:
+            yield p["url"], "additional", "、".join(item["terms"]), p
+    for item in evidence.get("aligned_items", ()):
+        for p in item["passages"]:
+            yield p["url"], "additional", item["label"], p
+    for p in evidence.get("other_scenarios", ()):
+        yield p["url"], "additional", p["subject"], p
+    for p in evidence["passages"]:
+        yield p["url"], "passage", "", p
+        if p.get("additional"):
+            yield p["url"], "additional", "", p["additional"]
+
+
+def task_view(spec: TaskSpec) -> dict:
+    return dict(question=scrub_credentials(spec.question), purpose=spec.purpose, needs=list(spec.needs),
+                sites=list(spec.sites), platform=spec.platform, version=spec.version, target=spec.target,
+                closed_pool=bool(spec.sources), required_text=list(spec.required_text), rounds=spec.rounds,
+                first_read_limit=spec.budget, total_read_limit=spec.read_ceiling)
+
+
+def _anchor(page, point, citation, role):
+    body = page["markdown"]
+    start, end = point.get("start"), point.get("end")
+    if not (type(start) is int and type(end) is int and 0 <= start < end <= len(body)):
+        return
+    raw = body[start:end]
+    if not raw.strip() or raw != point.get("excerpt") or raw != scrub_credentials(raw):
+        return
+    return dict(citation=citation, start=start, end=end, excerpt=raw, role=role,
+                coordinate="extracted_text", anchor_verified=True)
+
+
+@dataclass
+class ResearchResult:
+    spec: TaskSpec
+    graph: EvidenceGraph
+    evidence: dict
+    cognition: Cognition
+    findings: list[dict] = field(default_factory=list)
+    rejected: int = 0
+
+    def _locate(self):
+        pages = {p["url"]: (i, p) for i, p in enumerate(self.graph.originals.values(), 1)}
+        # Reuse the same addresses and offsets as opt-in offline receipts.
+        points = list(iter_points(self.evidence))
+        for check in self.graph.checks:
+            for point in check.get("points", ()):
+                if "url" in point and "excerpt" in point:
+                    points.append((point["url"], check["kind"], "", point))
+        if (self.spec.needs and not (self.spec.manual or self.spec.terms or self.spec.find
+                                     or any(d["basis"] == "rfc_section" for d in self.evidence["direct"]))):
+            for url, (_, page) in pages.items():
+                for criterion in dict.fromkeys(self.spec.needs):
+                    point = passage(page["markdown"], criterion)
+                    if point and "error" not in point:
+                        points.append((url, "proposed_criterion", criterion, point))
+        seen = set()
+        for url, role, _, point in points:
+            if url not in pages:
+                continue
+            i, page = pages[url]
+            item = _anchor(page, point, i, role)
+            if not item or (i, item["start"], item["end"]) in seen:
+                continue
+            seen.add((i, item["start"], item["end"]))
+            key = f"A{len(self.graph.anchors) + 1}"
+            self.graph.anchors[key] = dict(anchor_id=key, **item)
+        groups = self.evidence.get("source_comparison", {}).get("groups", ())
+        digests = {i: g["sha256"] for g in groups for i in g["citations"]}
+        for url, (i, page) in pages.items():
+            digest = digests.get(i) or sha256(page["markdown"].encode("utf8", "surrogatepass")).hexdigest()
+            self.graph.artifacts[i] = dict(citation=i, url=url, text_sha256=digest,
+                                           status=page.get("status"), archive_ref=page.get("body_sha")
+                                           or (page.get("meta") or {}).get("archive_ref", ""),
+                                           chars=len(page["markdown"]), input_url=page.get("input_url", url))
+
+    def _bind(self, proposal, batch):
+        point = batch.get(proposal["anchor_id"])
+        if not point:
+            return False
+        quote = proposal["quote"]
+        excerpt = point["excerpt"]
+        offset = excerpt.find(quote)
+        if offset < 0 or excerpt.find(quote, offset + 1) >= 0:
+            return False
+        start = point["start"] + offset
+        citation = point["citation"]
+        item = self.graph.artifacts[citation]
+        source = item["url"]
+        direct = next((d["basis"] for d in self.evidence["direct"] if d["url"] == source), "")
+        primary = direct in ("rfc_section", "verified_version", "manual_entry")
+        secondary = any(t.get("from") == source and t.get("state") == "matched_url"
+                        and t.get("to") != source and t.get("kind") in ("isBasedOn", "dc.source")
+                        for t in self.evidence.get("source_traces", ()))
+        key = f"C{len(self.graph.claims) + 1}"
+        self.graph.claims[key] = dict(**proposal, claim_id=key, start=start, end=start + len(quote),
+                                      citation=citation, anchor_verified=True, entailment=UNVERIFIED,
+                                      proposed_by=self.cognition.log[-1]["tier"],
+                                      origin="primary" if primary else "secondary" if secondary else "unknown",
+                                      version_condition="unknown", conflicts=[], state="candidate")
+        return True
+
+    def _review(self, draft):
+        claims = self.graph.claims
+        ids = [r["claim_id"] for r in draft["reviews"]]
+        for review in draft["reviews"]:
+            key = review["claim_id"]
+            if key not in claims or ids.count(key) != 1:
+                self.rejected += 1
+                continue
+            claim = claims[key]
+            claim.update(entailment=review["entailment"], judgment=review["reason"],
+                         judged_by=self.cognition.log[-1]["tier"],
+                         version_condition="applies" if review["applies"] else "unresolved")
+            if not review["applies"] or claim["inferred"] or claim["relation"] == "unknown":
+                continue
+            if claim["origin"] == "secondary":
+                claim["state"] = "observed_secondary"
+            # A proposer cannot independently confirm its own paraphrase.
+            if (claim["origin"] == "primary" and claim["entailment"] == "supported"
+                    and claim["statement"] == claim["quote"]
+                    and claim["relation"] == "supports"):
+                claim["state"] = "verified_primary"
+        for key, claim in claims.items():
+            if claim["version_condition"] != "applies" or claim["inferred"]:
+                continue
+            for other, b in claims.items():
+                if (b["inferred"] or b["version_condition"] != "applies"
+                        or b["statement"] != claim["statement"] or b["quote"] == claim["quote"]):
+                    continue
+                if {claim["entailment"], b["entailment"]} == {"supported", "contradicted"}:
+                    claim["conflicts"].append(other)
+                    claim["state"] = "conflicted"
+        for finding in draft["findings"]:
+            a, b = claims.get(finding["main"]), claims.get(finding["additional"])
+            if a and b and self._admits(finding, a, b) and finding not in self.findings:
+                self.findings.append(finding)
+            else:
+                self.rejected += 1
+
+    def _admits(self, finding, a, b):
+        if any(c["entailment"] != "supported" or c["version_condition"] != "applies"
+               or c["inferred"] or c["state"] == "conflicted" or c["relation"] == "unknown" for c in (a, b)):
+            return False
+        if (finding["before"].strip() == finding["changes_decision"].strip()
+                or a["quote"].strip() == b["quote"].strip()):
+            return False
+        i, j = a["citation"], b["citation"]
+        if finding["kind"] == "original_detail":
+            return i == j and (a["end"] <= b["start"] or b["end"] <= a["start"])
+        if not finding["independence"] or self.spec.purpose == "locate" or i == j:
+            return False
+        left, right = self.graph.artifacts[i], self.graph.artifacts[j]
+        if left["text_sha256"] == right["text_sha256"]:
+            return False
+        # Distinct sites alone never establish independence. Require a reason
+        # and exclude known shared origins or text, even across mirrors.
+        hosts = [urlsplit(x["url"]).hostname or "" for x in (left, right)]
+        if any(("." + h).endswith("." + k) for h, k in [hosts, hosts[::-1]]):
+            return False
+        urls = {left["url"], right["url"]}
+        if any(t.get("from") in urls for t in self.evidence.get("source_traces", ())):
+            return False
+        comparison = self.evidence.get("source_comparison", {})
+        if not comparison or {i, j}.intersection([*comparison.get("partial", ()), *comparison.get("not_aligned", ())]):
+            return False
+        if any({i, j} <= {m["citation"] for m in ref["mentions"]}
+               for ref in comparison.get("shared_references", ())):
+            return False
+        return not any({i, j} <= set(x["citations"]) for x in comparison.get("overlaps", ()))
+
+    def evaluate(self):
+        self._locate()
+        spec = task_view(self.spec)
+        for item in self.graph.artifacts.values():
+            batch = {k: v for k, v in self.graph.anchors.items() if v["citation"] == item["citation"]}
+            if not batch or len(self.graph.claims) >= 24:
+                continue
+            shown = {k: {**v, "excerpt": v["excerpt"][:1200]} for k, v in list(batch.items())[:6]}
+            for v in shown.values():
+                v["end"] = v["start"] + len(v["excerpt"])
+            draft = yield from self.cognition.ask("extract_claims", spec=spec,
+                                                 artifact_chunk={"artifact": item, "anchors": list(shown.values())})
+            for proposal in draft or ():
+                if len(self.graph.claims) >= 24 or not self._bind(proposal, shown):
+                    self.rejected += 1
+        if self.graph.claims:
+            draft = yield from self.cognition.ask("synthesize_delta", spec=spec, verified_graph={
+                "artifacts": list(self.graph.artifacts.values()), "proposals": list(self.graph.claims.values()),
+                "gaps": self.evidence["gaps"], "basis": "anchors_only"})
+            if draft:
+                self._review(draft)
+
+    def as_dict(self):
+        graph = self.graph
+        claims = list(graph.claims.values())
+        assessed = [c for c in claims if c.get("judged_by")]
+        state = ("conflicted" if any(c["conflicts"] for c in claims) else
+                 "verified_primary" if any(c["state"] == "verified_primary" for c in claims) else
+                 "observed_secondary" if any(c["state"] == "observed_secondary" for c in claims) else
+                 "candidate" if graph.anchors or graph.artifacts else "missing")
+        return dict(task=task_view(self.spec), frontier=graph.frontier.snapshot(),
+                    cognition=self.cognition.report(), state=state,
+                    entailment="per_claim" if assessed else UNVERIFIED,
+                    artifacts=list(graph.artifacts.values()), anchors=list(graph.anchors.values()),
+                    claims=claims, findings=self.findings, rejected_proposals=self.rejected,
+                    missing=list(self.evidence["gaps"]), halt=self.evidence["halt"])

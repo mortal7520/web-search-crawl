@@ -675,6 +675,35 @@ def _failures(evidence, failed, by_url):
     return lines if len(lines) > 2 else []
 
 
+def _research_lines(report):
+    if not report:
+        return []
+    labels = {"api": "已配置接口", "local": "本地模型", "host": "宿主", "tier0": "确定性"}
+    tiers = " / ".join(labels.get(t, t) for t in report["cognition"]["tiers"])
+    status = ("语义支持未核实" if report["entailment"] == "unverified_without_model"
+              else "语义判断见各条依据")
+    lines = [f"{tiers}  {len(report['anchors'])} 处原文定位，{status}。"]
+    claims = {c["claim_id"]: c for c in report["claims"]}
+    for c in claims.values():
+        label = {"supported": "支持", "contradicted": "反驳"}.get(c["entailment"], "未核实")
+        if c["state"] == "conflicted":
+            label = "存在冲突"
+        elif c["inferred"]:
+            label = "推断"
+        elif c["version_condition"] != "applies":
+            label = "适用条件待核"
+        who = labels.get(c.get("judged_by"), "未审")
+        lines += [f"{c['claim_id']}  {who} · {label}  {_clean(c['statement'])}",
+                  f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['quote'])}"]
+        if c.get("judgment"):
+            lines.append(_clean(c["judgment"]))
+    for change in report["findings"]:
+        name = "原文深挖" if change["kind"] == "original_detail" else "独立增量"
+        lines += [f"{name}（推断）  {change['main']} + {change['additional']}",
+                  _clean(change["before"]) + " → " + _clean(change["changes_decision"])]
+    return lines
+
+
 def render_brief(result: dict[str, Any]) -> str:
     """CLI and MCP share the same text and citation numbering."""
     tracking = result.get("tracking") or {}
@@ -695,6 +724,7 @@ def render_brief(result: dict[str, Any]) -> str:
     passages = evidence["passages"]
     failed = result["failed_fetches"]
     lines = _outcome(result, by_url)
+    lines += _research_lines(result.get("research"))
     if tracking:
         lines += ["", *_history_lines(tracking)]
     lines += _document_lines(evidence, by_url)

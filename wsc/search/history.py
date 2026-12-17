@@ -10,7 +10,7 @@ from wsc.kernel.archive import read_markdown_blob, store_markdown_blob
 from wsc.kernel.config import ARCHIVE_DIR
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.kernel.registry import is_module_enabled
-from wsc.search.criteria import literal_spans
+from wsc.search.evidence import iter_points as _points
 
 _ROOT = ARCHIVE_DIR / "research"
 
@@ -41,41 +41,6 @@ def prepare(query, platform, target, sources, track, recall):
     if previous and (previous["scope"] != scope or not set(previous["pool"]).issubset(pool)):
         raise ValueError("different_research_scope")
     return {"scope": scope, "pool": pool, "previous": ref}, previous
-
-
-def _points(evidence):
-    assessment = evidence.get("assessment", {})
-    if assessment.get("required") in {"signature", "target_text", "body_text", "document_terms"}:
-        # A topic match outside the checked object cannot stand in for its evidence.
-        # Keep each verified span once, even when it proves several conditions.
-        for point, terms in literal_spans(assessment):
-            yield point["url"], "passage", "、".join(terms), point
-        return
-    seen = set()
-    if note := evidence.get("decision_note"):
-        for key, role in (("context", "additional"), ("qualification", "qualification")):
-            p = note[key]
-            yield p["url"], role, note["subject"], p
-    for item in [*evidence.get("options", ()), evidence.get("applicability", {}), *evidence.get("manuals", ())]:
-        for role in ("qualification", "capability"):
-            if role in item:
-                point = item[role]
-                key = point["url"], role, item.get("subject", ""), point["start"], point["end"]
-                if key not in seen:
-                    seen.add(key)
-                    yield point["url"], role, item.get("subject", ""), point
-    for item in evidence.get("method_links", ()):
-        for p in [*item["passages"], *item.get("limits", ())]:
-            yield p["url"], "additional", "、".join(item["terms"]), p
-    for item in evidence.get("aligned_items", ()):
-        for p in item["passages"]:
-            yield p["url"], "additional", item["label"], p
-    for p in evidence.get("other_scenarios", ()):
-        yield p["url"], "additional", p["subject"], p
-    for p in evidence["passages"]:
-        yield p["url"], "passage", "", p
-        if p.get("additional"):
-            yield p["url"], "additional", "", p["additional"]
 
 
 def _pages(originals, evidence):
