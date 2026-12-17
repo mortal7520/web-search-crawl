@@ -696,6 +696,16 @@ def _research_lines(report):
     status = ("语义支持未核实" if report["entailment"] == "unverified_without_model"
               else "语义判断见各条依据")
     lines = [f"{tiers}  {len(report['anchors'])} 处原文定位，{status}。"]
+    if report.get("matrix"):
+        lines.append("按材料对照（同文合列，只核对字句）")
+        status = {"located": "找到", "related": "相关", "missing": "未定位"}
+        for row in report["matrix"]:
+            cells = []
+            for cell in row["cells"]:
+                ids = ",".join(map(str, cell["citations"]))
+                ref = " ".join(cell["anchors"] + cell["claims"])
+                cells.append(f"[{ids}] {status[cell['state']]} {ref}".rstrip())
+            lines.append(f"{_clean(row['term'])}  " + "  ·  ".join(cells or ["未读到材料"]))
     if report.get("criteria"):
         lines.append("逐项回查（只核对文字，不据此判定条件成立）")
         anchors = {a["anchor_id"]: a for a in report["anchors"]}
@@ -706,7 +716,7 @@ def _research_lines(report):
             lines.append(f"{who}  {_clean(check['term'])}  {label}（{where}）")
             for key in check["anchors"][:2]:
                 a = anchors[key]
-                lines.append(f"    [{a['citation']}] 字符 {a['start']}–{a['end']}  {_clean(a['excerpt'])[:420]}")
+                lines.append(f"    {key} [{a['citation']}] 字符 {a['start']}–{a['end']}  {_clean(a['excerpt'])[:420]}")
     inputs = report["reads"]["inputs"]
     if any("same_as" in item or item["state"] != "cited" for item in inputs):
         for item in inputs:
@@ -731,10 +741,22 @@ def _research_lines(report):
                   f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['quote'])}"]
         if c.get("judgment"):
             lines.append(_clean(c["judgment"]))
+    for contrast in report.get("contrasts", ()):
+        reason = {"conflicted": "同一判断有相反证据", "different_version": "对象版本不同",
+                  "different_context": "适用场景不同", "scope_unresolved": "可比性待核"}
+        lines.append(f"{contrast['support']} ↔ {contrast['challenge']}  {reason[contrast['state']]}")
     for change in report["findings"]:
         name = "原文深挖" if change["kind"] == "original_detail" else "独立增量"
         lines += [f"{name}（推断）  {change['main']} + {change['additional']}",
                   _clean(change["before"]) + " → " + _clean(change["changes_decision"])]
+        if link := change.get("connection"):
+            kind = {"transfer": "可借用的机制", "bridge": "共同线索", "combination": "组合方式"}
+            lines.append(f"{kind[link['kind']]}  {_clean(link['shared'])}")
+            if link["requires"]:
+                lines.append(f"前提见 {link['requires']}，限制见 {link['boundary']}")
+            lines.append("风险或成本  " + _clean(link["risk"]))
+        if basis := change.get("independence"):
+            lines.append("独立性判断依据（待复核）  " + _clean(basis))
     return lines
 
 
