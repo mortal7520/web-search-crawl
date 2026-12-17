@@ -1,0 +1,146 @@
+"""Query-relevant, attributable passages for research. No extra I/O or inference."""
+from __future__ import annotations
+
+import re
+import sqlite3
+from contextlib import closing
+from typing import Any
+
+from wsc.kernel.net_guard import scrub_credentials
+
+_WORD = re.compile(r"[\u3400-\u9fff]+|[^\W_\u3400-\u9fff]+")
+_LINK = re.compile(r"https?://\S+")
+_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def _terms(text: str) -> list[str]:
+    tokens = []
+    for word in _WORD.findall(_LINK.sub(" ", text.casefold())):
+        if "\u3400" <= word[0] <= "\u9fff":
+            tokens.extend(word[i:i+2] for i in range(len(word) - 1))
+        elif 2 <= len(word) <= 64:
+            tokens.append(word)
+    return tokens
+
+
+def passage(text: str, query: str) -> dict[str, Any] | None:
+    """Select from the full extracted text before previews are cut. Preserve raw offsets."""
+    words = list(dict.fromkeys(_terms(query[:512])))[:32]
+    if not words:
+        return None
+    spans = []
+    # Keep sentence boundaries in ordinary prose. Bound long unbroken lines.
+    for line in re.finditer(r"[^\n]+", text):
+        start = line.start()
+        while start < line.end():
+            end = min(start + 360, line.end())
+            if end < line.end():
+                cut = max(text.rfind(sep, start + 180, end) for sep in ("。", "！", "？", ". ", " "))
+                if cut >= 0:
+                    end = cut + 1
+            if end - start >= 12:
+                spans.append((start, end))
+            start = end
+    if not spans:
+        return None
+    try:
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE VIRTUAL TABLE passages USING fts5(tokens)")
+            db.executemany("INSERT INTO passages VALUES (?)",
+                           ((" ".join(_terms(text[a:b])),) for a, b in spans))
+
+            def ranked(terms: list[str]) -> list[int]:
+                if not terms:
+                    return []
+                rows = db.execute("SELECT rowid FROM passages WHERE passages MATCH ? ORDER BY rank, rowid LIMIT 24",
+                                  (" OR ".join(f'"{w}"' for w in terms),))
+                return [row[0] - 1 for row in rows]
+
+            hits = ranked(words)
+            if not hits:
+                return None
+            start, end = spans[hits[0]]
+            raw = text[start:end]
+            tokens = dict.fromkeys(_terms(raw))
+            result = {"start": start, "end": end, "excerpt": scrub_credentials(raw),
+                      "matched": [w for w in words if w in tokens]}
+            # Local relevance feedback. Look beyond the original search terms
+            # without disclosing page text to another service or query.
+            anchors = [w for w in tokens if w not in words][:32]
+            for idx in ranked(anchors):
+                a, b = spans[idx]
+                other = set(_terms(text[a:b]))
+                common = other.intersection(anchors)
+                if len(common) < 2 or len(other.difference(tokens)) < 3:
+                    continue
+                # Include an adjacent explanation, but never splice passages.
+                boundary = text.rfind("\n", b, min(len(text), a + 360))
+                if len(text) <= a + 360:
+                    boundary = len(text)
+                if boundary > b and b < len(text) and text[b] == "\n":
+                    b = boundary
+                result["additional"] = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
+                                        "shared_terms": sorted(common)}
+                break
+            return result
+    except sqlite3.OperationalError as exc:
+        if "no such module: fts5" in str(exc):
+            return {"error": "fts5_unavailable"}
+        raise
+
+
+def _clean(value: object) -> str:
+    return " ".join(_CONTROLS.sub(" ", scrub_credentials(value)).split())
+
+
+def render_brief(result: dict[str, Any]) -> str:
+    """CLI and MCP share the same text and citation numbering."""
+    if "evidence" not in result:
+        return _clean(result.get("error") or "需要使用研究接口 v2")
+    evidence = result["evidence"]
+    citations = result["citations"]
+    by_url = {item["url"]: item["index"] for item in citations}
+    passages = evidence["passages"]
+    failed = result["failed_fetches"]
+    lines = [_clean(result["query"]), "",
+             f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    if evidence["direct"]:
+        basis = {"verified_version": "版本已核实", "repository_name": "仓库名相符", "title_only": "标题相符"}
+        lines += ["", "目标核对"]
+        for hit in evidence["direct"]:
+            lines.append(f"[{by_url[hit['url']]}] {basis[hit['basis']]}  {_clean(hit['url'])}")
+    lines += ["", "与问题相关的原文"]
+    seen = {}
+    for item in passages:
+        index = by_url[item["url"]]
+        excerpt = _clean(item["excerpt"])
+        if excerpt in seen:
+            lines.append(f"[{index}] 节选与 [{seen[excerpt]}] 相同。")
+            continue
+        seen[excerpt] = index
+        lines.append(f"[{index}] 字符 {item['start']}–{item['end']}  {excerpt}")
+    if not passages:
+        lines.append("没有定位到与查询词匹配的原文段落。")
+    extra = [(by_url[p["url"]], p["additional"]) for p in passages if "additional" in p]
+    if extra:
+        lines += ["", "原文中还提到（同一来源，供追查）"]
+        for index, lead in extra:
+            lines.append(f"[{index}] 字符 {lead['start']}–{lead['end']}  {_clean(lead['excerpt'])}")
+    if evidence["discoveries"]:
+        lines += ["", "值得追查的引用关系（两端已读，未证明相互独立）"]
+        for d in evidence["discoveries"]:
+            lines.append(f"[{by_url[d['from']]}] → [{by_url[d['to']]}] 字符 {d['start']}–{d['end']}  {_clean(d['excerpt'])}")
+    if citations:
+        lines += ["", "来源"]
+        for c in citations:
+            lines.append(f"[{c['index']}] {_clean(c['url'])}")
+    gaps = {"identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
+            "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
+            "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
+            "no_readable_evidence": "无可用原文", "unread_candidates": "还有未读候选",
+            "fts5_unavailable": "此环境缺少段落检索组件 FTS5"}
+    if evidence["gaps"] or failed:
+        lines += ["", "缺口与失败"]
+        lines.extend(gaps.get(g, g) for g in evidence["gaps"])
+        lines.extend(f"{_clean(p['input_url'])}  {p['status']} {_clean(p['error'])}" for p in failed)
+    return "\n".join(lines)

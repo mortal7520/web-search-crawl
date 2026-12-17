@@ -41,12 +41,16 @@ def read_url(url: str, engine: str = "auto", use_cache: bool = True) -> str:
 
 @mcp.tool()
 def research(query: str, limit: int = 6, rounds: int = 2, schema_version: int = 2,
-             target: str = "", platform: str = "web") -> str:
-    """Return cited evidence. In v2, supply a target title or repository name and platform web or github to trace related passages."""
+             target: str = "", platform: str = "web", brief: bool = False) -> str:
+    """Research a question. Set brief=true in v2 for readable excerpts and sources. Optional target title or repository and platform web or github."""
+    from wsc.search.brief import render_brief
     from wsc.search.deep_research import deep_research
 
-    return _j(deep_research(query, limit=limit, rounds=rounds, schema_version=schema_version,
-                            target=target, platform=platform))
+    if brief and schema_version <= 1:
+        return _j({"ok": False, "error": "brief_requires_v2"})
+    result = deep_research(query, limit=limit, rounds=rounds, schema_version=schema_version,
+                           target=target, platform=platform)
+    return render_brief(result) if brief else _j(result)
 
 
 @mcp.tool()

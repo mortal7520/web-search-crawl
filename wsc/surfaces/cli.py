@@ -82,6 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--schema-version", type=int, default=2)
     pr.add_argument("--target", default="", help="Named target to look up separately if a plain query misses it")
     pr.add_argument("--platform", choices=("web", "github"), default="web")
+    pr.add_argument("--brief", action="store_true", help="Read a concise source brief with passage locations (v2)")
 
     pd = sub.add_parser("doc", help="Convert PDF/Image/Office/Media via pdf_oxide / RTX GPU OCR / isolated Docling / markitdown / yt-dlp")
     pd.add_argument("target")
@@ -253,11 +254,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "research":
+        from wsc.search.brief import render_brief
         from wsc.search.deep_research import deep_research
 
+        if args.brief and args.schema_version <= 1:
+            print("--brief requires schema version 2")
+            return 2
         res = deep_research(args.query, limit=args.limit, rounds=args.rounds, schema_version=args.schema_version,
                             target=args.target, platform=args.platform)
-        _dump(res)
+        if args.brief:
+            print(render_brief(res))
+        else:
+            _dump(res)
         return 0 if res.get("ok") else 1
 
     if args.cmd == "doc":

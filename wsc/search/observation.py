@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.brief import passage
 from wsc.search.fusion import candidate_key, requested_title
 
 
@@ -30,6 +31,9 @@ class Observation:
 
     def __init__(self, query: str, *, target: str = "", platform: str = "web"):
         self.title = requested_title(target or query)
+        self.question = query
+        self.passages: list[dict[str, Any]] = []
+        self.passage_error = ""
         self.target = target
         self.platform = platform
         self.discovery: dict[str, dict[str, Any]] = {}
@@ -131,6 +135,11 @@ class Observation:
         if key in self.originals:
             return
         self.originals[key] = page
+        selected = passage(page["markdown"], self.question)
+        if selected and "error" in selected:
+            self.passage_error = selected["error"]
+        elif selected:
+            self.passages.append({"url": url, **selected})
         if version or self._matches(url, str(page.get("title") or "")):
             self.matches.append(url)
         for link in page.get("links") or []:
@@ -138,7 +147,6 @@ class Observation:
                 dest = candidate_key(link)
                 if dest == key:
                     continue
-                self.links.setdefault(dest, url)
                 if not link or len(link) > 400:
                     continue
                 # Keep a bounded witness before the ordinary 6000-character
@@ -146,6 +154,8 @@ class Observation:
                 text = page["markdown"]
                 match = re.search(re.escape(link) + r"""(?=$|[\s)\]>"'])""", text)
                 if not match:
+                    if link not in text:
+                        self.links.setdefault(dest, url)
                     continue
                 pos = match.start()
                 if pos and text[pos - 1] not in " \t\r\n(<\"'":
@@ -156,10 +166,15 @@ class Observation:
                 # A standalone navigation link or linked logo establishes a
                 # route, not a passage explaining the relationship.
                 line = text[start:end].strip()
-                if line == link or (line.startswith("[") and line.endswith("](" + link + ")")):
+                label = line.removesuffix("](" + link + ")")
+                if line == link or (label != line and re.fullmatch(
+                    r"(?:[-*+]\s+)?\[(?:[^\[\]]*|!\[[^\]]*\]\([^)]+\))", label
+                )):
                     continue
-                self.context[url, dest] = {"start": start, "end": end,
-                                           "excerpt": scrub_credentials(text[start:end])}
+                if (url, dest) not in self.context:
+                    self.links[dest] = url
+                    self.context[url, dest] = {"start": start, "end": end,
+                                               "excerpt": scrub_credentials(text[start:end])}
 
     def summary(self, version: str, budget: int, rounds: list[dict[str, Any]]) -> dict[str, Any]:
         unread = self.remaining()
@@ -175,6 +190,8 @@ class Observation:
             if referring and referring != url:
                 related.append({"from": referring, "to": url, "basis": "page_link"})
         gaps = []
+        if self.passage_error:
+            gaps.append(self.passage_error)
         if version and not direct:
             gaps.append("version_unverified")
         elif self.target and not direct:
@@ -211,4 +228,5 @@ class Observation:
             discoveries.append({"from": origin, "to": item["url"], "input_url": item["input_url"],
                                 "basis": "page_link", **proof})
         evidence["discoveries"] = discoveries
+        evidence["passages"] = self.passages
         return evidence
