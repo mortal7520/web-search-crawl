@@ -522,3 +522,57 @@ def test_title_probe_keeps_site_and_all_text_requirements(monkeypatch):
     calls.clear()
     dr.deep_research(q.replace("printed，", "printed -draft，"), target=target)
     assert all("-draft" in query for query in calls)
+
+
+@pytest.mark.parametrize("surface", ["library", "cli", "mcp"])
+@pytest.mark.parametrize("case", ["first", "late", "denied", "different_pages"])
+def test_read_budget_follows_current_evidence(monkeypatch, capsys, surface, case):
+    q = "只在 sample.example 查 calibration，正文必须包含“quartz”和“drift”"
+    calls = []
+    hits = [dict(url=u, title="calibration", snippet="quartz drift" if i in (0, 4) else "quartz")
+            for i, u in enumerate(URLS[:5])]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=hits))
+
+    def fetch(u, **kw):
+        assert kw["respect_robots"] and kw["exact_url"]
+        calls.append(u)
+        full = (case == "first" and u == URLS[0]) or (case == "late" and u == URLS[4])
+        body = "calibration quartz drift" if full else "calibration quartz only"
+        if case == "different_pages" and u == URLS[4]:
+            body = "calibration drift only"
+        return Page(url=u, status=403 if case == "denied" and u == URLS[4] else 200,
+                    markdown=body, meta={"final_url": u})
+
+    monkeypatch.setattr(dr, "fetch", fetch)
+    cap = 4 if case == "first" else 2
+    if surface == "cli":
+        assert main(["research", q, "--rounds", "1", "--max-fetch", str(cap)]) == 0
+        result = json.loads(capsys.readouterr().out)
+    elif surface == "mcp":
+        result = json.loads(research(q, rounds=1, max_fetch=cap))
+    else:
+        result = dr.deep_research(q, rounds=1, max_fetch=cap)
+    assert calls == ([URLS[0]] if case == "first" else [URLS[0], URLS[4]])
+    expected = {"first": [URLS[0]], "late": [URLS[4]]}.get(case, [])
+    assert result["evidence"]["assessment"]["supported_by"] == expected
+    assert result["rounds"][0]["fetched"] == len(calls)
+    assert result["rounds"][0]["unread"] == 5 - len(calls)
+    if case == "late":
+        route = result["citations"][1]["discovery"]
+        assert route["rank"] == 5 and route["sought"] == ["drift"]
+    if case == "denied":
+        assert len(result["failed_fetches"]) == 1
+        assert result["rounds"][0]["selections"][1] == [
+            {"rank": 5, "discovered": 1, "reason": "pending_terms", "sought": ["drift"]}]
+
+
+def test_snippet_cannot_displace_exact_object_or_reorder_closed_pool(monkeypatch):
+    q = "calibration，正文必须包含“quartz”和“drift”"
+    hits = [dict(url=URLS[0], title="Different", snippet="quartz drift"), dict(url=URLS[1], title="Report")]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=hits))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, title="Report", status=200,
+                        markdown="calibration quartz drift", meta={"final_url": u}))
+    one = dr.deep_research(q, target="Report", max_fetch=1)
+    assert one["evidence"]["assessment"]["supported_by"] == [URLS[1]]
+    closed = dr.deep_research(q, sources=URLS[:4], max_fetch=3)
+    assert [r["url"] for r in closed["fetched"]] == URLS[:3]

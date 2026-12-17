@@ -513,6 +513,9 @@ def _references(citations, by_url):
         for c in citations:
             lines.append(f"[{c['index']}] {_clean(c['url'])}")
             route = c.get("discovery") or {}
+            if route.get("sought"):
+                lines.append(f"    检索第 {route['rank']} 条，按标题或摘要提示选读，核对 " +
+                             "、".join(map(_clean, route["sought"])))
             if route.get("recovered_by"):
                 label = {"request": "目标匹配", "citation": "正文引用", "declaration": "页面来源声明"}
                 lines.append(f"    {label[route['recovered_by']]}，从检索候选中找回"

@@ -271,7 +271,8 @@ class Observation:
         if reserve:
             yield self.plan(fresh, 1, reserved=True)
 
-    def plan(self, fresh: list[str], cap: int, *, reserved: bool = False) -> list[str]:
+    def plan(self, fresh: list[str], cap: int, *, reserved: bool = False,
+             missing: tuple[str, ...] = ()) -> list[str]:
         """Protect one exact lead, then a corroborating path, then breadth."""
         pending = dict.fromkeys(u for u in [*fresh, *self.discovery]
                                 if candidate_key(u) not in self.seen and u not in self.deferred)
@@ -289,8 +290,23 @@ class Observation:
             if reason:
                 self.discovery[url]["reason"] = reason
 
-        if not self.matches:
-            exacts = [u for u in pending if u in self.targets or self.discovery[u].get("document_hint")]
+        if missing and cap:
+            # Keep a strong identity hint ahead of a snippet about another object.
+            pool = [u for u in pending if u in self.targets or self.discovery[u].get("document_hint")] or pending
+            wanted = set(missing)
+
+            def score(u):
+                hinted = self.discovery[u].get("term_hints", ())
+                return len(wanted.intersection(hinted)), len(hinted)
+
+            lead = max(pool, key=score, default=None)
+            if lead and score(lead)[0]:
+                take(lead, "pending_terms")
+                self.discovery[lead]["sought"] = [t for t in missing if t in self.discovery[lead]["term_hints"]]
+
+        if not self.matches and len(chosen) < cap:
+            exacts = [u for u in pending if (u in self.targets or self.discovery[u].get("document_hint"))
+                      and candidate_key(u) not in self.seen]
             newer = {key for (_, key), claim in self.origins.items() if claim.get("version_relation")}
             exact = next((u for u in exacts if candidate_key(u) in newer), None)
             if not exact:

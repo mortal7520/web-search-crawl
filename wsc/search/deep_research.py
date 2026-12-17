@@ -709,7 +709,6 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
     version, work, locator = plan.version, plan.work, plan.locator
     ridx, cur_query, cap = len(task.rounds) + 1, step.query, step.read_limit
     scope, host = step.sites, step.host
-    pair = step.action == "paired_indexes"
     reuse = step.action == "remaining"
     if host or step.action == "conditions":
         task.probe = cur_query
@@ -743,6 +742,11 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
                                                if isinstance(u, str) and _in_scope(u, scope)
                                                and (not host or directory.manual(u, host))]}
             task.offer(hit, cur_query, rank, ridx)
+            if req.terms and not req.sources:
+                sample = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"[:2048]
+                hints = [term for term in req.terms if term in sample]
+                if hints:
+                    task.discovery[url]["term_hints"] = hints
             if req.document and not req.sources and plan.document_path(url):
                 task.discovery[url]["document_hint"] = True
             if host and sres.get("stop_reason") == "reference_index":
@@ -757,15 +761,17 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
     fetched = []
     if sres.get("_pool"):
         cap = min(cap, limit)
-    if step.action == "supplied" or pair:
-        batches = [task.plan(fresh, cap)]
-    else:
-        batches = task.batches(fresh, cap) if int(schema_version) > 1 else [list(dict.fromkeys(fresh))[:cap]]
     deadline = time.monotonic() + req.timeout
+    selections = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        for to_fetch in batches:
+        for to_fetch in plan.batches(step, fresh, cap):
             if not to_fetch:
                 break
+            if req.terms and not req.sources:
+                selections.append([{"rank": task.discovery[u]["rank"],
+                                    "discovered": task.discovery[u]["round"],
+                                    "reason": task.discovery[u].get("reason", "ranking"),
+                                    "sought": task.discovery[u].get("sought", [])} for u in to_fetch])
             allowance = req.timeout if not fetched else max(0.0, deadline - time.monotonic())
             def read_scope(url):
                 return next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
@@ -813,6 +819,7 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
         "round": ridx,
         "action": step.action,
         "read_limit": req.budget if ridx == 1 else step.read_limit,
+        **({"selections": selections} if selections else {}),
         "query": cur_query,
         "ok": s_ok,
         "error": s_err,

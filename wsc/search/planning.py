@@ -84,6 +84,34 @@ class ResearchPlan:
             return False
         return path.casefold() in {label, label + ".html", label + ".htm"}
 
+    def batches(self, step: Decision, fresh: list[str], cap: int):
+        """Select reads under one decision. Never reorder or shorten an explicit source list."""
+        req, task = self.request, self.task
+        if req.legacy:
+            yield list(dict.fromkeys(fresh))[:cap]
+        elif step.action in {"supplied", "paired_indexes"}:
+            yield task.plan(fresh, cap)
+        elif not req.terms:
+            yield from task.batches(fresh, cap)
+        else:
+            # Read one leading candidate before committing the rest of the budget.
+            # Recheck between waves; failed pages consume slots just like successful ones.
+            checks = task.checks
+            width = 1
+            while cap > 0:
+                missing = tuple(c["term"] for c in checks if c["kind"] == "literal" and c["state"] != "observed")
+                group = task.plan(fresh, min(width, cap), missing=missing or req.terms)
+                if not group:
+                    break
+                yield group
+                cap -= len(group)
+                if not cap or not task.remaining():
+                    break
+                checks = self._checks()
+                if checks and all(c["state"] == "observed" for c in checks):
+                    break
+                width = min(width * 2, 4)
+
     def checkpoint(self) -> None:
         """Publish the same checks to planning and delivery before previews are truncated."""
         if self.request.legacy:
