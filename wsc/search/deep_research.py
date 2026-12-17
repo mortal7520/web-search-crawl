@@ -555,8 +555,6 @@ def deep_research(
             elif (ridx == 1 and platform == "web" and fetch_budget and limit > 0
                   and (probe := limitation_query(q, task.statements))):
                 task.probe = cur_query = probe
-            elif task.probe:
-                cur_query = q
             else:
                 cur_query = _derive_followup_query(q, fetched)
 

@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+from contextlib import closing
+
+from markdown_it import MarkdownIt
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.brief import _terms
@@ -9,13 +13,13 @@ from wsc.search.brief import _terms
 # Only explicit language qualifies. In particular "does not block" can be an
 # advantage. Negation alone does not tell us whether a claim is challenged.
 _LIMIT = re.compile(
-    r"\b(?:(?:do|does|did|will) not (?:work|support|apply|allow|run|accept|include)"
+    r"\b(?:(?:(?:do|does|did|will) not|(?:do|does|did|wo)n['’]t) (?:work|support|apply|allow|run|accept|include)"
     r"|cannot|can't|unsupported|not (?:available|supported|compatible|allowed|suitable)"
-    r"|only (?:works?|supports?|available|applies)|incompatible|must not)\b"
+    r"|(?:whereas|but) [^.!?]{1,100}\b(?:does|do|is|are) not|only (?:works?|supports?|available|applies)|incompatible|must not)\b"
     r"|不支持|无法|不能|不可用|不适用|不兼容|仅支持|仅适用于|不得|只能", re.I)
 _CONDITION = re.compile(r"\b(?:requires?|must|unless|except when|only if)\b|必须|需要|除非|仅当", re.I)
 _CAPABILITY = re.compile(
-    r"\b(?:supports?|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
+    r"\b(?:supports|(?:are|is) available (?:on|for)|provides?|allows?|enables?|works? (?:with|on)|can (?:be|run|use|handle|read|write))\b"
     r"|支持|能够|可用于|可以|允许|提供", re.I)
 _STOP = set("the and for with from has have does can are how what this that only supports support "
             "work works use using will you limitations 支持 可以 能否 是否 什么 如何 使用".split())
@@ -30,13 +34,37 @@ def _subject(query: str) -> tuple[set[str], set[str]]:
     return terms, ids & terms
 
 
+def _matches(terms: set[str], sentences: list[tuple]) -> list[set[str]]:
+    """Use SQLite's English Porter tokenizer for inflections, reporting query terms."""
+    tokens = [set(_terms(row[2])) for row in sentences]
+    matched = [terms.intersection(words) for words in tokens]
+    if not sentences or not any(w.isascii() and w.isalpha() for w in terms):
+        return matched
+    try:
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE VIRTUAL TABLE words USING fts5(body, tokenize='porter')")
+            db.execute("CREATE VIRTUAL TABLE stems USING fts5vocab(words, instance)")
+            query = sorted(w for w in terms if w.isascii() and w.isalpha())
+            db.executemany("INSERT INTO words VALUES (?)", ((w,) for w in query))
+            by_stem = {stem: query[i-1] for i, stem in db.execute("SELECT doc, term FROM stems")}
+            db.executemany("INSERT INTO words VALUES (?)", ((" ".join(row),) for row in tokens))
+            for i, stem in db.execute("SELECT doc, term FROM stems WHERE doc > ?", (len(query),)):
+                if stem in by_stem:
+                    matched[i-len(query)-1].add(by_stem[stem])
+    except sqlite3.OperationalError:
+        # Without the optional tokenizer the original exact matches still work.
+        pass
+    return matched
+
+
 def statements(text: str, query: str) -> dict:
-    """Keep one relevant passage per role and page, with original text offsets."""
+    """Shortlist relevant passages per role and page with original text offsets."""
     terms, ids = _subject(query)
     if not terms:
         return {}
-    best = {}
-    scores = {}
+    choices: dict[str, list] = {}
+    sentences = []
+    parser = None
     start = 0
     for boundary in _SENTENCE.finditer(text + "\n\n"):
         a, b = start, boundary.start()
@@ -44,24 +72,36 @@ def statements(text: str, query: str) -> dict:
         if not 12 <= b - a <= 600:
             continue
         raw = text[a:b]
-        if _LIMIT.search(raw):
+        visible = " ".join(raw.split())
+        if "](" in visible:
+            parser = parser or MarkdownIt("commonmark")
+            visible = " ".join(t.content for t in parser.parseInline(visible)[0].children or ()
+                               if t.type in {"text", "code_inline"})
+            visible = " ".join(visible.split())
+        if _LIMIT.search(visible):
             role, strength = "qualification", 2
-        elif _CONDITION.search(raw):
+        elif _CONDITION.search(visible):
+            if re.search(r"\b(?:not|never|no|[\w]+n['’]t) (?:require|need)|不需要|不必|无需|并非必须", visible, re.I):
+                continue
             role, strength = "qualification", 1
-        elif (feature := _CAPABILITY.search(raw)) and not re.search(
-                r"\b(?:no|not|never)\b|[未不无]", raw[:feature.start()], re.I):
+        elif (feature := _CAPABILITY.search(visible)) and not re.search(
+                r"\b(?:no|not|never|\w+n['’]t)\b|[未不无]", visible[:feature.start()], re.I):
             role, strength = "capability", 0
         else:
             continue
-        matched = terms.intersection(_terms(raw))
-        if len(matched) < 2 and not matched.intersection(ids):
+        sentences.append((a, b, visible, role, strength))
+    for (a, b, _, role, strength), matched in zip(sentences, _matches(terms, sentences), strict=True):
+        if len(matched) < 2 and not (matched & ids and (role == "qualification" or len(terms) == 1)):
             continue
-        score = (bool(matched & ids), strength, len(matched))
-        if score <= scores.get(role, ()) or scrub_credentials(raw) != raw:
+        if scrub_credentials(text[a:b]) != text[a:b]:
             continue
-        scores[role] = score
-        best[role] = {"start": a, "end": b, "excerpt": raw, "matched": sorted(matched)}
-    return best
+        # Keep alternative contexts until the other half of the comparison
+        # is known. Do not collapse a broad rule into one special case.
+        point = {"start": a, "end": b, "excerpt": text[a:b], "matched": sorted(matched)}
+        score = (strength, len(matched), bool(matched & ids))
+        choices.setdefault(role, []).append((score, point))
+    return {role: [p for _, p in sorted(rows, key=lambda item: item[0], reverse=True)[:6]]
+            for role, rows in choices.items()}
 
 
 def limitation_query(query: str, observations: list[dict]) -> str:
@@ -69,30 +109,35 @@ def limitation_query(query: str, observations: list[dict]) -> str:
     if not any("capability" in p for p in observations):
         return ""
     if any(t in {"AND", "OR", "NOT"} or not re.fullmatch(r"(?:site:)?\w[\w.-]*", t, re.I)
-           for t in query.split()):
+           for t in query.rstrip("?？").split()):
         return ""
     suffix = "限制" if re.search(r"[\u3400-\u9fff]", query) else "limitations"
     if suffix in query.lower():
         return ""
-    return f"{query} {suffix}"
+    return f"{query.rstrip('?？')} {suffix}"
 
 
 def compare_statements(observations: list[dict], query: str) -> dict:
     """Same question and shared subject, not a vote or a truth label."""
     _, ids = _subject(query)
-    pairs = []
-    for left in observations:
-        if not (claim := left.get("capability")):
-            continue
-        for right in observations:
-            if not (limit := right.get("qualification")):
-                continue
+    def passages(role):
+        for page in observations:
+            for point in page.get(role, ()):
+                yield {"url": page["url"], **point}
+
+    best, result = (), {}
+    limits = list(passages("qualification"))
+    for claim in passages("capability"):
+        for limit in limits:
             common = set(claim["matched"]) & set(limit["matched"])
-            if not (common & ids) and len(common) < 2:
+            local = claim["url"] == limit["url"] and abs(claim["start"] - limit["start"]) < 900
+            if len(common) < 2 and not (common & ids and local):
                 continue
-            score = (bool(common & ids), bool(_LIMIT.search(limit["excerpt"])),
-                     len(common), len(claim["matched"]), len(limit["matched"]))
-            pairs.append((score, {"capability": {"url": left["url"], **claim},
-                                  "qualification": {"url": right["url"], **limit},
-                                  "shared_terms": sorted(common)}))
-    return max(pairs, key=lambda item: item[0])[1] if pairs else {}
+            # Prefer direct exclusions over generic prerequisites. When there
+            # are several, an adjacent warning qualifies the passage in situ.
+            score = (bool(_LIMIT.search(" ".join(limit["excerpt"].split()))),
+                     len(claim["matched"]), local, len(common))
+            if score > best:
+                best = score
+                result = {"capability": claim, "qualification": limit, "shared_terms": sorted(common)}
+    return result

@@ -111,3 +111,58 @@ def test_zero_fetch_budget_and_legacy_do_not_probe(routes):
     assert queries == [Q] and not reads and "applicability" not in data["evidence"]
     legacy = dr.deep_research(Q, schema_version=1)
     assert "evidence" not in legacy and len(queries) == 2
+
+
+@pytest.mark.parametrize("line", ["LUMA doesn't support parallel exports.", "LUMA parallel exports don't work here.",
+                                  "LUMA parallel exports do not require admin.", "折叠支架横向安装不需要钻孔。"])
+def test_negation_does_not_invert_a_condition(line):
+    got = statements(line, Q if "LUMA" in line else "折叠支架 横向安装")
+    assert "capability" not in got
+    assert ("qualification" in got) == ("n't" in line)
+
+
+def test_a_name_alone_does_not_beat_the_requested_property(routes):
+    _, _, pages = routes
+    pages[ONE] = "LUMA supports dark mode. " + CLAIM
+    pages[TWO] = "LUMA does not support Windows 7. Parallel exports do not work on shared drives."
+    c = dr.deep_research(Q)["evidence"]["applicability"]
+    assert c["qualification"]["excerpt"].startswith("Parallel exports")
+    assert not statements("LUMA supports dark mode.", Q)
+
+
+def test_distinguish_two_modes_and_ignore_link_terms(routes):
+    _, _, pages = routes
+    q = "site:sample.example service windows subprocess"
+    pages[ONE] = "Subprocesses are available on Windows if the native driver is enabled."
+    contrast = "On Windows, the native driver supports subprocesses, whereas the other driver does not."
+    pages[TWO] = ("See [Platform Support](service-windows-subprocess.html) for details. "
+                  "Subprocesses are not supported, for example. " + contrast)
+    c = dr.deep_research(q)["evidence"]["applicability"]
+    assert c["capability"]["excerpt"] == pages[ONE]
+    assert c["qualification"]["excerpt"] == contrast
+    assert not statements("See [Service Support](windows-subprocess.html) for details.", q)
+
+
+def test_third_round_can_refine_from_a_qualification(routes):
+    queries, _, _ = routes
+    dr.deep_research(Q, rounds=3)
+    assert len(queries) == 3 and queries[1] == Q + " limitations"
+    assert queries[2].startswith(Q + " ") and queries[2] != queries[1]
+
+
+def test_retain_competing_contexts_until_the_other_page_is_read(routes):
+    _, _, pages = routes
+    pages[ONE] = "Solar storage supports recording. LUMA supports parallel exports. " + (
+        "Parallel exports are available on Windows with the native driver.")
+    pages[TWO] = "On Windows, parallel exports work with driver A, whereas driver B does not."
+    data = dr.deep_research("site:sample.example LUMA Windows parallel exports")
+    pair = data["evidence"]["applicability"]
+    assert set(pair["shared_terms"]) == {"windows", "parallel", "exports"}
+    assert "driver B" in pair["qualification"]["excerpt"]
+
+
+def test_distant_id_alone_is_not_enough(routes):
+    _, _, pages = routes
+    pages[ONE] = CLAIM + " More material. " * 200 + "LUMA cannot play podcasts."
+    pages[TWO] = "Everything else is unrelated."
+    assert "qualification" not in dr.deep_research(Q)["evidence"]["applicability"]
