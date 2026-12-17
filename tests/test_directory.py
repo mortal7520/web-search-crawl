@@ -24,6 +24,7 @@ def route(monkeypatch):
         <a href="library/pathlib.html#glob">Comparing glob</a>
         <a href="//evil.example/pathlib.html">pathlib glob</a>
         <a href="../2/pathlib.html">pathlib glob</a>
+        <a href="/2/library/pathlib.html">pathlib glob</a>
         <a href="library/x.html?next=test">pathlib glob</a>
       </div>""")
 
@@ -99,3 +100,19 @@ def test_json_catalogue(route):
                                 for p in (path, "/en-US/docs/../settings", "/login", "//evil.example")])
     hit, = dr.federated_search("MDN Intersection Observer API")["results"]
     assert hit["url"] == "https://developer.mozilla.org" + path
+    page.markdown = "["
+    assert dr.federated_search("MDN Intersection Observer API")["directory_status"] == "no_usable_match"
+
+
+def test_strong_lead_survives_rerank_cutoff_only_on_requested_site(route, monkeypatch):
+    other = "https://docs.python.org/3/library/glob.html"
+    monkeypatch.setattr(dr, "search_ddgs", lambda *_: [{"url": other}])
+
+    def choose_other(q, rows, top_k):
+        return [r for r in rows if r["url"] == other][:top_k], "fixture"
+
+    monkeypatch.setattr(dr, "rerank", choose_other)
+    for q, expected in [(QUERY, DOC), ("Python pathlib glob", other),
+                        ("site:docs.python.org comparing obscure", other)]:
+        hit, = dr.federated_search(q, limit=1)["results"]
+        assert hit["url"] == expected

@@ -14,7 +14,7 @@ from wsc.search.providers import clean_rows, target_sites
 
 SOURCE = "firstparty:directory"
 _INDEXES = {
-    "docs.python.org": ("python", "/3/contents.html", r"(?:/3/)?[\w/-]+\.html"),
+    "docs.python.org": ("python", "/3/contents.html", r"(?:/3/)?[\w-][\w/-]*\.html"),
     "sqlite.org": ("sqlite", "/doclist.html", r"/?[\w-]+\.html"),
     "developer.mozilla.org": ("mdn", "/en-US/search-index.json", r"/en-US/docs/[\w./-]+"),
 }
@@ -41,7 +41,10 @@ def select_index(query: str) -> tuple[str, list[str]] | None:
 
 def _entries(page, index: str):
     if index.endswith(".json"):
-        rows = json.loads(page.markdown)
+        try:
+            rows = json.loads(page.markdown)
+        except (ValueError, TypeError):
+            return
         if isinstance(rows, list):
             for row in rows:
                 if isinstance(row, dict):
@@ -105,3 +108,9 @@ def search_directory(spec: tuple[str, list[str]], query: str, limit: int, cancel
     ranked = sorted(best.values(), key=lambda pair: -pair[0])
     rows = clean_rows([row for _, row in ranked[:min(limit, 6)]], query=query, source=SOURCE)
     return [dict(row, directory=index, entry=row["title"]) for row in rows]
+
+
+def strong_lead(row: dict, terms: list[str]) -> bool:
+    """A filename match or several literal terms can justify one protected read."""
+    common = set(terms).intersection(_terms(f"{row['entry']} {row['snippet']}"))
+    return row["snippet"].casefold() in terms or len(common - {"web", "api"}) >= 2 or set(terms) == common
