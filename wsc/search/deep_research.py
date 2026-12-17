@@ -691,7 +691,7 @@ def deep_research(
         "fetched": all_pages,
         "search_hits": all_search_hits[: limit * 2],
     }
-    if sources is not None and not citations:
+    if (sources is not None or locator) and not citations:
         out_v2.update(ok=False, error="no_readable_sources")
     elif not out_v2["ok"]:
         out_v2["error"] = last_search_err or "all search rounds failed"

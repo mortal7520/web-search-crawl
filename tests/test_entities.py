@@ -87,3 +87,12 @@ def test_first_round_hit_is_not_requested_twice(local, monkeypatch):
     monkeypatch.setattr(dr, "federated_search", lambda *a, **k: dict(ok=True, results=[{"url": URL}]))
     result = dr.deep_research(Q)
     assert local == [URL] and result["evidence"]["catalogue"]["records"][0]["object_id"] == "20"
+
+
+def test_search_success_without_readable_material_is_not_a_work(local, monkeypatch):
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **k: dict(
+        ok=True, results=[{"url": "https://example.org/no-access"}]))
+    monkeypatch.setattr(dr, "fetch", lambda url, **kw: Page(url=url, status=404))
+    result = dr.deep_research(Q)
+    assert not result["ok"] and result["error"] == "no_readable_sources"
+    assert not result["citations"] and len(result["failed_fetches"]) == 2
