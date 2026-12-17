@@ -358,3 +358,32 @@ def test_name_cannot_displace_the_matching_manual_or_paper_title():
     for match in [first, dict(other, title="InkMill: Paper Conversion")]:
         original = [match, other]
         assert dr.keep_identity(QUERY, "InkMill", [project], original, [], set()) == original
+
+
+def test_unknown_assumptions_never_trigger_hidden_domain_or_version_queries(gh):
+    calls, _ = gh
+    for term in ["v3.0", "example.com", "v2", "X1", "Foo2", "v1.0-RC"]:
+        dr.federated_search(term+" 说明", limit=3, engines=("ddgs", "firstparty"), _research_pool=True)
+    assert not calls
+
+
+def test_name_only_fallback_discloses_uncertainty(gh):
+    _, replies = gh
+    replies[:] = [[ROOT]]
+    result = dr.federated_search("InkMill 本地部署", limit=3, engines=("ddgs", "firstparty"),
+                                 _research_pool=True)
+    one, = result["results"]
+    assert one["selection_reason"] == "project_name"
+
+
+def test_unique_project_aliases_share_a_slot_and_do_not_cost_an_exact_title():
+    project = dict(url=BASE+ROOT)
+    alt = dict(url=BASE+ROOT.lower()+"/")
+    neighbor = dict(url="https://notes.example/work")
+    rest = [neighbor, dict(neighbor, url="https://guide.example"), dict(neighbor, url="https://source.example")]
+    assert dr.keep_identity(QUERY, "InkMill", [project], rest, [alt], set())[1]["url"] == project["url"]
+    lead = [alt, neighbor]
+    assert dr.keep_identity(QUERY, "InkMill", [project], lead, [], set()) == lead
+    rest[-1].update(selection_reason="exact_title", title=QUERY)
+    result = dr.keep_identity(QUERY, "InkMill", [project], rest, [], set())
+    assert rest[-1] in result and len(result) == 3

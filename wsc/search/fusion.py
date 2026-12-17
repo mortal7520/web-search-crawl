@@ -158,7 +158,7 @@ def preserve_title(query: str, candidates: list[dict[str, Any]], ranked: list[di
 
 def keep_identity(query, name, candidates, ranked, supplements, first_urls):
     """One precise lead after the primary hit. A matching name never certifies an owner."""
-    if len(ranked) < 2:
+    if len(ranked) < 2 or ranked[-1].get("selection_reason") == "exact_title":
         return ranked
 
     def key(text):
@@ -181,10 +181,16 @@ def keep_identity(query, name, candidates, ranked, supplements, first_urls):
         # Keep project documentation ahead of a repository by the same name.
         if any(name.casefold() in (urllib.parse.urlsplit(r["url"]).hostname or "").split(".") for r in ranked[:2]):
             return ranked
-        choices = {r["url"]: r for r in [*supplements, *candidates] if repository_matches(r["url"], name)
-                   and not r.get("is_fork")}
+        # Only root repository identities have these alias semantics.
+        def project_id(row):
+            return row["url"].rstrip("/").casefold() if repository_matches(row["url"], name) else None
+
+        choices = {project_id(r): r for r in [*supplements, *candidates] if project_id(r) and not r.get("is_fork")}
         if len(choices) == 1:
-            hit = next(iter(choices.values()))
+            if any(project_id(r) in choices for r in ranked[:2]):
+                return ranked
+            hit = next((r for r in ranked if project_id(r) in choices), next(iter(choices.values())))
+            ranked = [r for r in ranked if project_id(r) not in choices or r is hit]
             reason = "project_name"
     if not hit or any(row["url"] == hit["url"] for row in ranked[:2]):
         return ranked

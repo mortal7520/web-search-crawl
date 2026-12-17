@@ -198,12 +198,13 @@ def federated_search(
             project = web_project_name(terms)
         if _CODE_INTENT_RE.search(q) and (not sites or matches_site("github.com", sites)):
             task_map["firstparty:github"] = lambda: search_github(q, min(limit, 6), cancel_event=cancel_ev, source="firstparty:github")
-        elif project and cross_script_context(project, terms):
+        elif project.isalpha() and cross_script_context(project, terms):
             # Keep the full query on the original web routes. This parallel,
             # single lookup may contribute only exact, non-fork repositories.
             def names():
                 hits = search_github(project, min(limit, 6), cancel_event=cancel_ev, source="firstparty:github")
-                rows = [r for r in hits if not r.get("is_fork") and repository_matches(r["url"], project)]
+                rows = [dict(r, selection_reason="project_name") for r in hits
+                        if not r.get("is_fork") and repository_matches(r["url"], project)]
                 selected = ProviderRows(rows, state="" if hits else getattr(hits, "state", "unknown"),
                                         filtered=len(hits) - len(rows) + getattr(hits, "filtered", 0))
                 selected.lookups = [dict(scope="name", hits=len(hits), state=getattr(hits, "state", "unknown"))]
@@ -226,7 +227,7 @@ def federated_search(
     ranked = preserve_title(q, deduped, ranked)
     if _research_pool and not sites and not index and len(q.split()) > 1:
         ranked = keep_identity(q, project, deduped, ranked, grouped.get(auxiliary, ()),
-                                {rows[0]["url"] for rows in grouped.values() if rows})
+                                {rows[0]["url"] for k, rows in grouped.items() if rows and k != auxiliary})
     if index:
         # Fusion may have selected another provider's longer snippet.
         matches = {candidate_key(r["url"]): r for r in grouped.get(directory.SOURCE, ())}
