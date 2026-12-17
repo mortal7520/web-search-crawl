@@ -140,16 +140,64 @@ def loop(query, hits, budget, read):
 
     result = deliver(run, run.execute(discover, fetch))
     require(len(result["fetched"]) <= budget)
+    return result
+
+
+def controlled(select: Callable) -> dict:
+    """A public, deterministic pool. No answer keys in hits. Score access only."""
+    urls = [f"https://publisher.example/{name}" for name in ("index", "paper", "note", "archive")]
+    query = "estuary salinity seasonal uncertainty"
+    runs = []
+    for case, rank in (("early", 1), ("bait", 2), ("cited", 4), ("blocked", 2),
+                       ("unknown", 3), ("absent", 0), ("title_collision", 2)):
+        hits = [{"url": url, "title": title, "source": "fixture"} for url, title in zip(
+            urls, ("Estuary salinity", "Seasonal records", "Unrelated", "Archived newsletter"), strict=True)]
+        if case == "title_collision":
+            hits[-1]["title"] = query
+        else:
+            hits[-1]["snippet"] = query
+        original = urls[rank - 1] if rank else ""
+        pages = {u: dict(url=u, status=200, state="ok", markdown="An estuary salinity bulletin, edition 1.")
+                 for u in urls}
+        if original:
+            pages[original]["markdown"] = "Edition 2: estuary salinity seasonal uncertainty was remeasured."
+        if case == "cited":
+            pages[urls[0]]["links"] = [original]
+        if case == "blocked":
+            pages[original].update(status=403, state="restricted", markdown="")
+        attempts = []
+
+        def read(url):
+            require(url in pages and url not in attempts and len(attempts) < 2)
+            attempts.append(url)
+            return dict(pages[url])
+
+        result = select(query, hits, 2, read)
+        cited = {row["url"] for row in result["citations"]} if result else set()
+        require(cited <= {u for u in attempts if pages[u]["state"] == "ok"})
+        runs.append(dict(case=case, picked=sorted(urls.index(u) + 1 for u in attempts),
+                         read_original=original in attempts and pages[original]["state"] == "ok",
+                         cited_original=original in cited if result else None))
+    return {"arm": select.__name__, "runs": runs, "judgment": "selection_only"}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("directory", type=Path, nargs="?")
+    parser.add_argument("--manifest-sha256")
+    parser.add_argument("--controlled", action="store_true", help="Run only the built-in synthetic pool")
     parser.add_argument("--arm", choices=("top", "loop"), default="top")
     args = parser.parse_args()
+    select = top_n if args.arm == "top" else loop
+    if args.controlled:
+        if args.directory or args.manifest_sha256:
+            parser.error("do not mix controlled and frozen inputs")
+        print(json.dumps(controlled(select), sort_keys=True))
+        return
+    if not args.directory or not args.manifest_sha256:
+        parser.error("directory and --manifest-sha256 are required for frozen inputs")
     try:
-        report = Replay(args.directory, args.manifest_sha256).run(top_n if args.arm == "top" else loop)
+        report = Replay(args.directory, args.manifest_sha256).run(select)
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         parser.error("cannot verify frozen inputs or replay contract")
     print(json.dumps(report, sort_keys=True))

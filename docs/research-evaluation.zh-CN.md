@@ -42,7 +42,14 @@ python -m scripts.benchmark_research $bundle --manifest-sha256 $digest --arm top
 python -m scripts.benchmark_research $bundle --manifest-sha256 $digest --arm loop
 ```
 
-第一条按原序读取，第二条只替换检索与读取，执行一次真实研究轮次。两者均不补搜。输出中的时间取自冻结快照，不能用作新版墙钟耗时。缺文件、摘要变化、超额、重复或越池读取均应失败。脚本不加载题包中的可执行代码，也不代替人工判定。
+没有私有题包时，使用内置公开合成池检验选读与限额。
+
+```powershell
+python -m scripts.benchmark_research --controlled --arm top
+python -m scripts.benchmark_research --controlled --arm loop
+```
+
+两组命令中第一条按原序读取，第二条只替换检索与读取，执行一次真实研究轮次。两者均不补搜。输出中的时间取自冻结快照，不能用作新版墙钟耗时。缺文件、摘要变化、超额、重复或越池读取均应失败。脚本不加载题包中的可执行代码，也不代替人工判定。
 
 ## 双轨验收
 

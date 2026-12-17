@@ -70,3 +70,17 @@ def test_mutation_rejected(bundle, file):
     (bundle[0] / file).write_text("{}", encoding="utf8")
     with pytest.raises(ValueError):
         Replay(*bundle)
+
+
+def test_controlled_isolates_selection_from_discovery(monkeypatch):
+    import socket
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args: pytest.fail("network used"))
+    cases = benchmark["controlled"](benchmark["loop"])["runs"]
+    read = {row["case"] for row in cases if row["read_original"]}
+    cited = {row["case"] for row in cases if row["cited_original"]}
+    assert {"early", "bait", "cited"} <= read == cited
+    assert not {"blocked", "absent"} & cited
+    assert next(row["picked"] for row in cases if row["case"] == "blocked") == [1, 2]
+    assert all(len(row["picked"]) == 2 for row in cases)
+    assert {row["case"] for row in benchmark["controlled"](top_n)["runs"]
+            if row["read_original"]} == {"early", "bait", "title_collision"}
