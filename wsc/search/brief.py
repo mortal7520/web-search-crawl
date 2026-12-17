@@ -108,6 +108,20 @@ def render_brief(result: dict[str, Any]) -> str:
     failed = result["failed_fetches"]
     lines = [_clean(result["query"]), "",
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
+    catalogue = evidence.get("catalogue", {})
+    if catalogue.get("records"):
+        lines += ["", "纽约现代艺术博物馆公开目录（馆方数据快照）"]
+        for item in catalogue["records"]:
+            fields = " · ".join(_clean(item[key]) for key in ("title", "artist", "date", "classification")
+                                if item[key])
+            basis = "题名和作者" if item["basis"] == "title_and_artist" else "题名"
+            lines.append(f"第 {item['record']} 条  {basis}相符  {fields}")
+            lines.append(f"馆藏号 {_clean(item['accession']) or '未列'}  作品 ID {_clean(item['object_id'])}")
+        if catalogue["more"]:
+            lines.append("另有匹配记录未列出。")
+        lines.append(f"原始目录（不计表头）  {catalogue['source']}")
+        if catalogue["phrase"]:
+            lines.append(f"首轮分组检索  {_clean(catalogue['phrase'])}")
     for turn in result["rounds"][1:]:
         if not turn["reused"]:
             lines.append(f"补查词  {_clean(turn['query'])}")
@@ -162,7 +176,9 @@ def render_brief(result: dict[str, Any]) -> str:
     gaps = {"identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
             "pending_sources": "有检索来源未及时返回", "search_failed": "有检索失败",
-            "no_readable_evidence": "无可用原文", "unread_candidates": "还有未读候选",
+            "no_readable_evidence": "无可用网页原文", "unread_candidates": "还有未读候选",
+            "catalogue_unavailable": "本机公开目录不可用",
+            "ambiguous_catalogue_records": "同一查询匹配多条馆藏，尚未确定具体对象",
             "fts5_unavailable": "此环境缺少段落检索组件 FTS5"}
     if evidence["gaps"] or failed:
         lines += ["", "缺口与失败"]

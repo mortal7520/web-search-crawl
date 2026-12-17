@@ -1,0 +1,78 @@
+"""A licensed catalogue is evidence even when a provider is offline. Never infer web access."""
+import hashlib
+import importlib
+import json
+
+import pytest
+
+from wsc.search import catalogue as cat
+from wsc.surfaces.mcp_search import research
+
+dr = importlib.import_module("wsc.search.deep_research")
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    src = tmp_path / "works.csv"
+    src.write_text(
+        "Title,Artist,Date,Classification,AccessionNumber,ObjectID\n"
+        '"Cold\nSky",Joan Lune,2002,Print,A.2,72\n'
+        "Cold Sky,René Couleur,1882,Painting,B.9,34\n"
+        "Sky,Rain Winter,1980,Drawing,C.7,02\n", encoding="utf-8")
+    monkeypatch.setattr(cat, "_INDEX", tmp_path / "test.db")
+    monkeypatch.setattr(cat, "_DIGEST", hashlib.sha256(src.read_bytes()).hexdigest())
+    assert cat.install(src) == 3
+    return src
+
+
+def test_title_only_keeps_different_creators(installed, monkeypatch):
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=False, error="offline"))
+    monkeypatch.setattr(dr, "fetch", lambda *a, **kw: pytest.fail("must never fetch a catalogue URL"))
+    out = json.loads(research("Cold Sky"))
+    assert out["ok"] and not out["citations"] and not out["fetched"]
+    assert "search_failed" in out["evidence"]["gaps"]
+    assert "ambiguous_catalogue_records" in out["evidence"]["gaps"]
+    rows = out["evidence"]["catalogue"]["records"]
+    assert [(r["record"], r["accession"]) for r in rows] == [(1, "A.2"), (2, "B.9")]
+    assert cat.lookup("Cold Sky", 1)["more"]
+    assert "未确定具体对象" in research("Cold Sky", brief=True)
+
+
+def test_title_and_artist_hold_together_when_web_results_are_namesakes(installed, monkeypatch):
+    from wsc.kernel.models import Page
+    queries = []
+
+    def web(query, **kw):
+        queries.append(query)
+        return dict(ok=True, results=[dict(url="https://example.org/soda")])
+
+    monkeypatch.setattr(dr, "federated_search", web)
+    monkeypatch.setattr(dr, "fetch", lambda url, **kw: Page(
+        url=url, title="Sky (soft drink)", status=200, markdown="Sky is a new drink."))
+    out = dr.deep_research("Rene Couleur Cold Sky")
+    assert queries == ['"Cold Sky" "Rene Couleur"', "Rene Couleur Cold Sky"]
+    hit, = out["evidence"]["catalogue"]["records"]
+    assert hit["artist"] == "René Couleur" and hit["basis"] == "title_and_artist"
+    assert not out["evidence"]["direct"]
+    assert "B.9" in research("Cold Sky Rene Couleur", brief=True)
+    for s in ["Cold Sky Joan", "Cold Sky 2003", "Cold Sky OR Sky", "Cold Sky -Rain", "Sky Cold"]:
+        assert not cat.lookup(s, 6)
+
+
+def test_catalogue_cannot_override_user_scope_or_budget(installed, monkeypatch):
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=[]))
+    for opts in (dict(max_fetch=0), dict(limit=0), dict(platform="github"), dict(target="Cold"),
+                 dict(schema_version=1)):
+        assert "catalogue" not in dr.deep_research("Cold Sky", **opts).get("evidence", {})
+    assert "catalogue" not in dr.deep_research("site:example.org Cold Sky")["evidence"]
+    monkeypatch.setattr(dr, "is_module_enabled", lambda module: False)
+    assert "catalogue" not in dr.deep_research("Cold Sky")["evidence"]
+
+
+def test_bad_update_does_not_replace_installed_records(installed):
+    installed.write_bytes(b"bad data")
+    with pytest.raises(ValueError):
+        cat.install(installed)
+    assert len(cat.lookup("Cold Sky", 6)["records"]) == 2
+    cat._INDEX.write_bytes(b"corrupt")
+    assert cat.lookup("Cold Sky", 6) == {"error": "catalogue_unavailable"}

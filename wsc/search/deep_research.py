@@ -19,6 +19,7 @@ from wsc.kernel.registry import is_module_enabled
 from wsc.search.aliases import language_titles
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
+from wsc.search.catalogue import lookup
 from wsc.search.fusion import fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, arxiv_version, verify_version
 from wsc.search.providers import (
@@ -354,6 +355,13 @@ def deep_research(
             return {"ok": False, "error": "conflicting_site", "schema_version": schema_version}
         sites = sites or ("github.com",)
 
+    catalogue = (lookup(title_query, limit) if title_query and fetch_budget and not version
+                 and is_module_enabled("search_oss") else {})
+    if catalogue.get("phrase"):
+        # Only regroup words the user already provided. Never send catalogue
+        # text or an identifier learned from the record to a provider.
+        cur_query = catalogue["phrase"]
+
     for ridx in range(1, n_rounds + 1):
         reuse = any(r["query"] == cur_query for r in round_logs)
         if version:
@@ -437,6 +445,10 @@ def deep_research(
                 # as operators. Narrow only a plain question to the supplied name.
                 if ridx == 1 and re.fullmatch(r"[\w][\w. ]*", q):
                     cur_query = f"{target.rsplit('/', 1)[-1]} in:name" if platform == "github" else f'"{target}"'
+            elif catalogue.get("phrase") or catalogue.get("more") or len(catalogue.get("records", ())) > 1:
+                # An unrelated title can turn an artwork into a book or a
+                # product. Fall back to the user's exact words instead.
+                cur_query = q
             elif ridx == 1 and task.aliases:
                 cur_query = f'"{task.aliases[0]["title"]}"'
             elif ridx == 1 and not hits and s_ok and fetch_budget and limit > 0 and platform == "web":
@@ -446,6 +458,12 @@ def deep_research(
 
     any_round_ok = any(r["ok"] for r in round_logs)
     evidence = task.summary(version, fetch_budget, round_logs) if int(schema_version) > 1 else {}
+    if catalogue:
+        evidence["catalogue"] = catalogue
+        if catalogue.get("error"):
+            evidence["gaps"].append("catalogue_unavailable")
+        elif catalogue.get("more") or len(catalogue["records"]) > 1:
+            evidence["gaps"].append("ambiguous_catalogue_records")
     for page in all_pages:
         body = page.get("markdown") or ""
         page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
@@ -483,7 +501,7 @@ def deep_research(
         for i, p in enumerate(task.originals.values(), 1)
     ]
     out_v2: dict[str, Any] = {
-        "ok": any_round_ok,
+        "ok": any_round_ok or bool(catalogue.get("records")),
         "schema_version": 2,
         "query": q,
         "rounds": round_logs,
@@ -493,7 +511,7 @@ def deep_research(
         "fetched": all_pages,
         "search_hits": all_search_hits[: limit * 2],
     }
-    if not any_round_ok:
+    if not out_v2["ok"]:
         out_v2["error"] = last_search_err or "all search rounds failed"
     elif target and not task.matches:
         out_v2.update(ok=False, error="target_not_found")
