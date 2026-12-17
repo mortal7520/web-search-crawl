@@ -24,6 +24,15 @@ DOC = ("Network Working Group\nRequest for Comments: 1234    Publisher\n" + "Pre
 def calls(monkeypatch):
     log = []
 
+    def unexpected(*a, **kw):
+        pytest.fail("The offline contract cannot use a live provider")
+
+    for key in ("API_BASE", "API_MODEL", "API_CALLS", "LOCAL"):
+        monkeypatch.delenv("WSC_RESEARCH_" + key, raising=False)
+    monkeypatch.setattr(dr, "federated_search", unexpected)
+    monkeypatch.setattr("http.client.HTTPConnection", unexpected)
+    monkeypatch.setattr("http.client.HTTPSConnection", unexpected)
+
     def read(url, **opts):
         assert opts["respect_robots"] is True and opts["exact_url"] is True
         log.append(url)
@@ -158,6 +167,63 @@ def test_no_paid_calls_on_empty_or_bad_scope(calls):
                {"purpose": "browse_anything"}, {"schema_version": 1, "max_reads": 6}):
         assert research_result(QUERY, cognition=cog, **kw)["ok"] is False
     assert not calls and not cog.calls and not cog.log
+
+
+def test_gateway_limit_uses_local_then_deterministic_without_resending(monkeypatch, calls):
+    import http.client
+    import json
+    from wsc.surfaces import research as surface
+
+    attempts = []
+
+    class Connection:
+        status = 200
+
+        def __init__(self, host, port, timeout):
+            assert (host, port) == ("127.0.0.1", 32123)
+
+        def request(self, method, path, raw, headers):
+            assert method == "POST" and path == "/v1/chat/completions"
+            assert json.loads(raw)["model"] == "demo" and "Authorization" not in headers
+            attempts.append("api")
+
+        def getresponse(self):
+            return self
+
+        def read(self, limit):
+            answer = json.dumps({"result": {"purpose": "investigate", "needs": ["choice"]}})
+            return json.dumps({"choices": [{"message": {"content": answer}}]}).encode()
+
+        def close(self):
+            pass
+
+    def local(prompt):
+        attempts.append("local")
+        return {"result": [proposal(SUPPORTED)]} if "extract_claims" in prompt else None
+
+    monkeypatch.setattr(http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(surface, "_local", local)
+    monkeypatch.setenv("WSC_RESEARCH_API_BASE", "http://127.0.0.1:32123")
+    monkeypatch.setenv("WSC_RESEARCH_API_MODEL", "demo")
+    monkeypatch.setenv("WSC_RESEARCH_API_CALLS", "1")
+    monkeypatch.setenv("WSC_RESEARCH_LOCAL", "1")
+    r = research_result(QUERY, cognition=cli_cognition("auto"))["research"]
+    assert attempts == ["api", "local", "local"] and calls == [URL]
+    assert r["claims"][0]["entailment"] == r["entailment"] == UNVERIFIED
+    assert r["cognition"]["tiers"] == ["api", "local", "tier0"]
+    assert r["state"] == "candidate" and not r["findings"]
+
+
+@pytest.mark.parametrize("draft", ["wrong", {"purpose": None, "needs": None},
+                                    {"purpose": "discover", "needs": "not a list"},
+                                    {"purpose": "locate", "needs": [], "sources": ["https://outside.example"]}])
+def test_invalid_draft_cannot_change_task_or_raise(monkeypatch, calls, draft):
+    runner = research_result(QUERY, cognition=Cognition(hosted=True), max_reads=1)
+    next(runner)
+    step = runner.send(draft)
+    assert step["method"] == "extract_claims" and calls == [URL]
+    assert step["arguments"]["spec"]["needs"] == [] and step["arguments"]["spec"]["purpose"] == "locate"
+    runner.close()
 
 def test_render_does_not_hide_contradiction_or_uncertainty(calls):
     result = run([proposal(SUPPORTED, inferred=True)], [review(1, "contradicted", False)])

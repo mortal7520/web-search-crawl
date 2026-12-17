@@ -19,6 +19,8 @@ TEXT = ["Quartz calibration is optional.", "Quartz calibration was performed in 
 @pytest.fixture
 def reads(monkeypatch):
     log = []
+    for key in ("API_BASE", "API_MODEL", "API_CALLS", "LOCAL"):
+        monkeypatch.delenv("WSC_RESEARCH_" + key, raising=False)
     monkeypatch.setenv("WSC_MCP_TRANSPORT", "stdio")
     monkeypatch.setattr(mcp, "_sessions", {})
 
