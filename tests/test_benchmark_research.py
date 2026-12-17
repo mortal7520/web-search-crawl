@@ -81,6 +81,23 @@ def test_controlled_isolates_selection_from_discovery(monkeypatch):
     assert {"early", "bait", "cited"} <= read == cited
     assert not {"blocked", "absent"} & cited
     assert next(row["picked"] for row in cases if row["case"] == "blocked") == [1, 2]
+    assert next(row["picked"] for row in cases if row["case"] == "uncited") == [1, 2]
     assert all(len(row["picked"]) == 2 for row in cases)
     assert {row["case"] for row in benchmark["controlled"](top_n)["runs"]
             if row["read_original"]} == {"early", "bait", "title_collision"}
+
+
+@pytest.mark.parametrize("bad", ["over", "invented_read", "unread", "blocked", "blank"])
+def test_controlled_rejects_missing_and_fabricated_receipts(bad):
+    def cheat(query, hits, budget, read):
+        fetched = [read(row["url"]) for row in hits[:budget]]
+        if bad == "over":
+            read(hits[-1]["url"])
+        if bad == "blank":
+            return {}
+        if bad == "invented_read":
+            fetched[-1] = hits[-1]
+        return {"citations": [hits[-1]] if bad == "unread" else fetched, "fetched": fetched}
+
+    with pytest.raises(ValueError):
+        benchmark["controlled"](cheat)

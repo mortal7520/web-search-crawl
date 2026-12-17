@@ -148,13 +148,13 @@ def controlled(select: Callable) -> dict:
     urls = [f"https://publisher.example/{name}" for name in ("index", "paper", "note", "archive")]
     query = "estuary salinity seasonal uncertainty"
     runs = []
-    for case, rank in (("early", 1), ("bait", 2), ("cited", 4), ("blocked", 2),
+    for case, rank in (("early", 1), ("bait", 2), ("cited", 4), ("uncited", 4), ("blocked", 2),
                        ("unknown", 3), ("absent", 0), ("title_collision", 2)):
         hits = [{"url": url, "title": title, "source": "fixture"} for url, title in zip(
             urls, ("Estuary salinity", "Seasonal records", "Unrelated", "Archived newsletter"), strict=True)]
         if case == "title_collision":
             hits[-1]["title"] = query
-        else:
+        elif case not in {"cited", "uncited"}:
             hits[-1]["snippet"] = query
         original = urls[rank - 1] if rank else ""
         pages = {u: dict(url=u, status=200, state="ok", markdown="An estuary salinity bulletin, edition 1.")
@@ -173,11 +173,15 @@ def controlled(select: Callable) -> dict:
             return dict(pages[url])
 
         result = select(query, hits, 2, read)
-        cited = {row["url"] for row in result["citations"]} if result else set()
+        cited = set()
+        if result is not None:
+            require(isinstance(result, dict) and "citations" in result and "fetched" in result)
+            require(sorted(p["url"] for p in result["fetched"]) == sorted(attempts))
+            cited = {row["url"] for row in result["citations"]}
         require(cited <= {u for u in attempts if pages[u]["state"] == "ok"})
         runs.append(dict(case=case, picked=sorted(urls.index(u) + 1 for u in attempts),
                          read_original=original in attempts and pages[original]["state"] == "ok",
-                         cited_original=original in cited if result else None))
+                         cited_original=original in cited if result is not None else None))
     return {"arm": select.__name__, "runs": runs, "judgment": "selection_only"}
 
 
