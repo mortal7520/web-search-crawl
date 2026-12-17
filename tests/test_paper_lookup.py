@@ -16,6 +16,53 @@ PDF = "https://arxiv.org/pdf/" + V
 ABS = "https://arxiv.org/abs/" + V
 
 
+@pytest.mark.parametrize("case", ["named", "direct", "using", "prefix", "wrong_id", "redirect", "empty", "denied"])
+def test_origin_search_needs_first_version_and_method_claim(monkeypatch, case):
+    queries, reads = [], []
+
+    def search(q, **opts):
+        queries.append(q)
+        if len(queries) == 1:
+            return dict(ok=True, results=[])
+        return dict(ok=True, results=[{"url": "https://arxiv.org.example/abs/2101.12345"},
+                                      {"url": PDF.replace("v1", "v7")}, {"url": ABS}])
+
+    claim = {"direct": "We propose a new architecture, the DeltaNet, for maps.",
+             "using": "We introduce a system based on DeltaNet.",
+             "prefix": "We introduce DeltaNet-Plus, a variant."}.get(case, "We introduce a method called DeltaNet.")
+    stamp = V if case != "wrong_id" else V[:-1] + "2"
+    text = (f"**arXiv:{stamp}**\n[Submitted on 5 Jul 2017 (this version)]\n# Title:Survey maps\n"
+            "Authors:[A Smith](https://arxiv.org/search/cs?query=Smith)\n> Abstract:" + claim)
+
+    def read(url, **opts):
+        assert opts["respect_robots"]
+        reads.append(url)
+        if case == "denied":
+            return Page(url=url, status=451, error="robots")
+        return Page(url=url, title=f"[{V}] Survey maps", status=200, markdown="" if case == "empty" else text,
+                    meta={"final_url": url if case != "redirect" else url[:-1]+"2"})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research("帮我找最早提出 DeltaNet 的原始论文，最多读 1 页", rounds=3)
+    assert len(queries) == 2 and reads == [ABS]
+    assert d["evidence"]["assessment"]["reads"] == 1
+    if case not in {"named", "direct"}:
+        assert not d["ok"] and not d["evidence"]["proposals"]
+        return
+    point, = d["evidence"]["proposals"]
+    assert point["authors"] == ["A Smith"] and point["submitted"] == "2017-07-05"
+    assert text[point["start"]:point["end"]] == point["excerpt"] == claim
+    assert "不能据此认定全球首发" in render_brief(d)
+
+
+@pytest.mark.parametrize("q", ["DeltaNet", "DeltaNet original implementation", "original paper on DeltaNet OR Air",
+                               "帮我找最早提出 DeltaNet 的原始论文，不要预印本", "site:foo.test DeltaNet 原始论文"])
+def test_origin_route_does_not_take_over_general_or_qualified_queries(q):
+    from wsc.search.papers import origin_topic
+    assert not origin_topic(q)
+
+
 @pytest.fixture
 def route(monkeypatch):
     seen = []

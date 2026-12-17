@@ -12,6 +12,7 @@ from wsc.search.editions import ManualEntry, later_change
 from wsc.search.aliases import locate_title, shared_excerpt, signature_excerpt
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
+from wsc.search.papers import proposal
 from wsc.search.providers import is_cjk_query, repository_matches
 from wsc.search.qualifications import limitation_query
 from wsc.search.sections import main_heading
@@ -75,6 +76,7 @@ class ResearchPlan:
     work: str = ""
     registry: bool = False
     allow_directory: bool = True
+    origin_topic: str = ""
 
     def document_path(self, url: str) -> bool:
         label = self.request.document.casefold()
@@ -185,7 +187,11 @@ class ResearchPlan:
                       input_url=source)
         if req.target and not req.required_text:
             check("target", task.matches, candidate=req.platform != "github" or "/" not in req.target)
-        if req.manual:
+        if self.origin_topic:
+            points = [p for page in task.originals.values() if (p := proposal(page, self.origin_topic))]
+            points.sort(key=lambda p: p["submitted"])
+            check("proposal", [p["url"] for p in points], points=points)
+        elif req.manual:
             entries = task.manual_entries
             check("manual_entry", [p["url"] for p in entries if p["pinned"]], points=entries)
         elif self.standard_url:
@@ -271,7 +277,11 @@ class ResearchPlan:
         text_support = self._text_support(checks)
         status = task.progress()
         observed = {c["kind"] for c in checks if c["state"] == "observed"}
-        if self.request.manual:
+        if self.origin_topic:
+            evidence["proposals"] = next((c["points"] for c in checks if c["kind"] == "proposal"), [])
+            gaps.append("priority_unverified" if evidence["proposals"] else "proposal_unverified")
+            status = "proposal_located" if evidence["proposals"] else "unresolved"
+        elif self.request.manual:
             status = "entry_located" if "manual_entry" in observed else "unresolved"
             if change := later_change(task.manual_entries):
                 evidence["later_change"] = change
@@ -306,7 +316,7 @@ class ResearchPlan:
         elif status == "unresolved" and task.originals:
             gaps.append("no_matching_passage")
         req = self.request
-        required = ("manual_entry" if req.manual else "pdf_passage" if req.find else "section" if self.standard_url else
+        required = ("proposal" if self.origin_topic else "manual_entry" if req.manual else "pdf_passage" if req.find else "section" if self.standard_url else
                     "version" if self.version else "signature" if req.symbol else
                     "target_text" if req.target and req.terms else "target" if req.target else
                     "document_terms" if req.document else
@@ -314,7 +324,7 @@ class ResearchPlan:
                     "supplied_sources" if req.sources else "relevant_passages")
         # Reference only the check that establishes this particular status.
         # An accessible source or a matching name is not proof of the requested passage.
-        basis = {"entry_located": "manual_entry", "passages": "passage", "version_located": "version", "section_located": "section",
+        basis = {"proposal_located": "proposal", "entry_located": "manual_entry", "passages": "passage", "version_located": "version", "section_located": "section",
                  "passage_located": "pdf_passage", "address_located": "target"}.get(status)
         support = dict.fromkeys(u for c in checks if c["kind"] == basis and c["state"] == "observed"
                                 for u in c["urls"])
@@ -348,6 +358,9 @@ class ResearchPlan:
                 return halt("unresolved_title")
             return Decision("paper_directory", self.request.paper_title[0], 0, ())
         if count == 0:
+            if self.origin_topic:
+                return Decision("paper_origin", f'site:arxiv.org "we propose" "{self.origin_topic}" original paper',
+                                self.request.budget, ("arxiv.org",))
             query = f"{target} {q}" if target and target.casefold() not in q.casefold() else q
             if task.focus and not self.request.legacy and self.request.budget and not self.version:
                 query = task.focus
@@ -362,6 +375,8 @@ class ResearchPlan:
 
         if self.standard_url or self.version:
             return halt("identifier_checked")
+        if self.origin_topic and any(c["kind"] == "proposal" and c["urls"] for c in task.checks):
+            return halt("proposal_located")
         if platform == "supplied":
             return halt("closed_pool")
         if self.request.manual and any(c["kind"] == "manual_entry" and c["urls"] for c in task.checks):
@@ -399,6 +414,13 @@ class ResearchPlan:
                 return Decision("remaining", query, cap, self.request.sites)
             return Decision(action, query, cap, self.request.sites, **kwargs)
 
+        if self.origin_topic:
+            if count == 1:
+                return Decision("paper_origin", f'site:arxiv.org "{self.origin_topic}" "we introduce"',
+                                cap, ("arxiv.org",))
+            if task.remaining():
+                return Decision("remaining", q, cap, ("arxiv.org",))
+            return halt("no_new_candidates")
         if manual := self.request.manual:
             if any(all(manual.priority(u)) for u in task.remaining()):
                 return Decision("remaining", q, cap, self.request.sites)

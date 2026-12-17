@@ -3,11 +3,70 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from urllib.parse import urlencode
 
 from wsc.fetch.router import fetch
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.criteria import version_request
+
+
+def origin_topic(text):
+    """Consume only requests for a named method's original paper."""
+    term = r"([A-Za-z][A-Za-z0-9-]*(?: [A-Za-z0-9-]+){0,7})"
+    match = re.fullmatch(r"(?:请)?(?:帮我|给我)?(?:查找|找|查)?\s*(?:最早提出|首次提出|提出)?\s*" +
+                         term + r"\s*(?:的)?(?:原始论文|首篇论文|首发论文|开山论文)[。？?]?", text)
+    if not match:
+        match = re.fullmatch(r"(?i)(?:find )?(?:the )?original paper (?:introducing|on|for) " + term + r"[.?]?", text)
+    if match and not re.search(r"(?i)\b(?:not|or|and|without|except|excluding)\b| -", match[1]):
+        return match[1]
+    return ""
+
+
+def first_versions(hits):
+    """Use only validated identifiers from research results, one attempt per paper."""
+    unique = {}
+    for rank, hit in enumerate(hits, 1):
+        match = re.fullmatch(r"https://arxiv\.org/(?:abs|pdf|html)/([0-9]{4}\.[0-9]{4,5})(?:v[1-9]\d*)?(?:\.pdf)?",
+                             str(hit.get("url") or ""))
+        if match and (version := version_request(match[1] + "v1")):
+            unique.setdefault(version, dict(url=f"https://arxiv.org/abs/{version}", source="arxiv",
+                                            edition_of=hit["url"], result_rank=rank))
+    return list(unique.values())
+
+
+def proposal(page, topic):
+    """A pinned abstract may contain a proposal. It cannot establish historical priority."""
+    text = page["markdown"][:12000]
+    title = re.search(r"(?m)^# Title:\s*([^\n]+)", text)
+    submitted = re.search(r"(?m)^\[Submitted on (\d{1,2} [A-Za-z]{3} \d{4})\b", text)
+    authors = re.search(r"(?m)^Authors?:([^\n]+)", text)
+    abstract = re.search(r"(?m)^> Abstract:[ \t]*([^\n]+)", text)
+    if not (title and submitted and authors and abstract):
+        return
+    if not same_title(page["title"].partition("]")[2], title[1]):
+        return
+    try:
+        day, month, year = submitted[1].split()
+        number = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split().index(month) + 1
+        posted = date(int(year), number, int(day)).isoformat()
+    except ValueError:
+        return
+    names = re.findall(r"\[([^\]\n]{1,120})\]\(https://arxiv\.org/search/", authors[1])
+    if not names:
+        return
+    for sentence in re.finditer(r"[^.!?]+[.!?]?", abstract[1]):
+        claim = sentence[0].strip()
+        if len(claim) > 600 or scrub_credentials(claim) != claim:
+            continue
+        # A method used as a baseline or a component is not the proposed object.
+        if re.search(r"(?i)\b(?:we|this paper)\s+(?:propose|present|introduce)s?\s+"
+                     r"(?:[^.!?]{1,150}?(?:called |named |termed |, |: |\())?(?:the )?"
+                     + re.escape(topic) + r"(?=[,:;.)]|\s+(?:which|that|for|as)\b|$)", claim):
+            start = abstract.start(1) + sentence.start() + len(sentence[0]) - len(sentence[0].lstrip())
+            return dict(url=page["url"], title=scrub_credentials(title[1]), submitted=posted,
+                        authors=[scrub_credentials(n) for n in names], start=start, end=start+len(claim),
+                        excerpt=claim)
 
 
 def paper_title(q):

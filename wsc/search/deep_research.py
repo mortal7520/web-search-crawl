@@ -24,7 +24,7 @@ from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, _usable, arxiv_version, verify_version
-from wsc.search.papers import lookup_title, paper_title, same_title
+from wsc.search.papers import first_versions, lookup_title, origin_topic, paper_title, same_title
 from wsc.search.provenance import declarations
 from wsc.search.planning import Decision, ResearchPlan, ResearchRequest, _document_query
 from wsc.search.editions import ManualEntry
@@ -457,7 +457,7 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         # Exhaust untried sources within this round's budget, without
         # repeating a search or counting the same hits a second time.
         return {"ok": True, "stop_reason": "reused"}
-    elif step.action in {"discover", "document", "alias", "focus", "target", "upstream",
+    elif step.action in {"discover", "paper_origin", "document", "alias", "focus", "target", "upstream",
                          "original", "manual", "conditions", "title_context"}:
         # Only the initial general search can use the title directory.
         # A cited-document lookup above replaces a whole search round.
@@ -691,7 +691,8 @@ def _prepare(req: ResearchRequest) -> _Run:
             standard, registry = entry
         else:
             registry = {"url": standards.REGISTRY, "error": "unverified_reference"}
-    if eligible and not standard and (title_query or "《" in q):
+    topic = origin_topic(q) if eligible and not standard else ""
+    if eligible and not standard and not topic and (title_query or "《" in q):
         from wsc.search.catalogue import lookup
 
         catalogue = lookup(q, limit)
@@ -699,7 +700,7 @@ def _prepare(req: ResearchRequest) -> _Run:
             work = work_request(q).get("title", "")
             locator = work_locator(work)
     task = Observation(q, target=target, platform=platform, catalogue=catalogue)
-    plan = ResearchPlan(req, task, version=version,
+    plan = ResearchPlan(req, task, version=version, origin_topic=topic,
                         standard_url=standard.url if standard else "",
                         locator=locator, work=work, registry=bool(registry),
                         allow_directory=is_module_enabled("search_oss"))
@@ -741,6 +742,9 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
         hits = [hit for hit in hits if _in_scope(hit.get("url", ""), req.sites)]
     run.hits.extend(hits)
     ranks = {}
+    if plan.origin_topic:
+        hits = first_versions(hits)
+        ranks = {h["url"]: h["result_rank"] for h in hits}
     if (step.action == "discover" and req.platform == "web" and not req.legacy and not req.target
             and not req.sources and not req.terms and not req.sites and cap > 0):
         reordered = standards.text_edition(task.question, hits)
@@ -757,7 +761,7 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
                                                if isinstance(u, str) and _in_scope(u, scope)
                                                and (not host or directory.manual(u, host))]}
             task.offer(hit, cur_query, ranks.get(url, rank), ridx)
-            if ranks and rank == 1:
+            if ranks and (plan.origin_topic or rank == 1):
                 task.discovery[url]["edition_of"] = hit["edition_of"]
             if req.terms and not req.sources:
                 sample = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"[:2048]
@@ -769,7 +773,7 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
             if host and sres.get("stop_reason") == "reference_index":
                 task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
             fresh.append(url)
-    if s_ok and sres.get("_pool"):
+    if s_ok and sres.get("_pool") and not plan.origin_topic:
         for entry in sres["_pool"]:
             if _in_scope(entry["url"], scope):
                 task.retain(entry, cur_query, ridx, document=plan.document_path(entry["url"]))
@@ -794,7 +798,8 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
                 return next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
 
             pages = ex.map(lambda url: _read_candidate(url, allowance, read_scope(url),
-                                                       version, platform, title_query,
+                                                       url.rsplit("/", 1)[-1] if plan.origin_topic else version,
+                                                       platform, title_query,
                                                        provenance=int(schema_version) > 1,
                                                        work=work if url == locator else "",
                                                        fresh=bool(track), exact=bool(req.strict_host or standard or host and url in fresh)), to_fetch)
@@ -924,7 +929,7 @@ def _deliver(run: _Run, halt: str, binding, previous) -> dict:
             evidence["direct"] = [d for d in evidence["direct"] if d["url"] in support]
             if target and not support and evidence["stop"] == "name_matched":
                 evidence["stop"] = "target_terms_missing"
-        if req.find or req.terms:
+        if req.find or req.terms or plan.origin_topic:
             task.rounds[-1]["progress"] = evidence["assessment"]["status"]
     tracking = {}
     if track:
@@ -991,6 +996,8 @@ def _deliver(run: _Run, halt: str, binding, previous) -> dict:
         out_v2.update(ok=False, error="target_not_found")
     elif req.manual and not evidence["assessment"]["supported_by"]:
         out_v2.update(ok=False, error="manual_entry_missing")
+    elif plan.origin_topic and not evidence.get("proposals"):
+        out_v2.update(ok=False, error="proposal_unverified")
     elif req.required_text and (req.symbol or target) and not evidence["assessment"]["supported_by"]:
         out_v2.update(ok=False, error="signature_missing" if req.symbol else "target_terms_missing")
     if track:

@@ -222,6 +222,8 @@ _GAPS = {"section_without_prose": "只找到相关章节线索，未定位到可
          "signature_missing": "尚未在指定名称的同一个签名内核到全部文字。其他位置的文字只能当作线索。",
          "target_terms_missing": "没有在名称或地址相符的同一份材料中核到全部文字。",
          "no_candidates": "本次未获得可读候选，不能断定原文不存在。",
+         "proposal_unverified": "未能在已读的 arXiv 初版摘要里核到作者提出该方法的原句。",
+         "priority_unverified": "尚未核对会议、期刊或其他更早发表记录。",
          "no_matching_passage": "已读网页未能定位匹配片段。",
          "ambiguous_paper_title": "同名论文不止一条，无法判断要查哪一篇。",
          "incomplete_title_results": "论文目录只返回了部分候选。",
@@ -269,6 +271,7 @@ _HALTS = {
     "round_limit": "已到本次轮数上限。",
     "no_available_sources": "当前没有可继续查询的渠道。",
     "no_new_candidates": "没有新的候选可读。",
+    "proposal_located": "已核到初版摘要中的相关表述，未穷尽其他发表渠道。",
 }
 
 
@@ -279,7 +282,9 @@ def _status_label(assessment):
               "document_terms_located": "同一页的地址和标题符合文档标识，已在该页定位所列文字。",
               "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
               "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
-    if assessment.get("required") == "signature":
+    if assessment.get("required") == "proposal":
+        labels["proposal_located"] = "找到原论文候选。下列日期是 arXiv 首次提交时间，不能据此认定全球首发。"
+    elif assessment.get("required") == "signature":
         labels["text_located"] = "已在指定名称的同一个签名中定位全部文字。"
     elif assessment.get("required") == "manual_entry":
         labels["entry_located"] = "已核到指定版本的接口条目，具体行为仍需结合原文判断。"
@@ -295,6 +300,11 @@ def _outcome(result, by_url):
     if assessment := evidence.get("assessment"):
         refs = [by_url[u] for u in assessment.get("supported_by", ()) if u in by_url]
         lines.append(_status_label(assessment) + "".join(f" [{i}]" for i in refs))
+        for item in evidence.get("proposals", ()):
+            lines.append(f"[{by_url[item['url']]}] {_clean(item['title'])}  {item['submitted']}  arXiv v1")
+            lines.append("作者  " + "、".join(map(_clean, item["authors"])))
+            lines.append(f"摘要字符 {item['start']}–{item['end']}  {_clean(item['excerpt'])}")
+            lines.append(_clean(item["url"]))
         if change := evidence.get("later_change"):
             lines.append(f"版本差异  [{by_url[change['comparison']]}] 标明 {change['anchor']} "
                          f"在 {change['changed_in']} 有改动。核对 {assessment['version']} "
@@ -682,6 +692,9 @@ def render_brief(result: dict[str, Any]) -> str:
             lines.append(f"首轮分组检索  {_clean(catalogue['phrase'])}")
         if evidence.get("weak_matches"):
             lines.append(f"另有 {len(evidence['weak_matches'])} 条候选与提问重合不足两个词，保留地址，未读取。")
+    if evidence.get("assessment", {}).get("required") == "proposal":
+        return "\n".join(lines + _references(citations, by_url) + _search_limits(result, evidence, citations)
+                         + _failures(evidence, failed, by_url))
     if passages:
         lines += _passage_lines(passages, by_url,
                                 supplemental=evidence.get("assessment", {}).get("required") in
