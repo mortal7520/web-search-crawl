@@ -71,12 +71,16 @@ def parse_content_signals(headers: dict[str, str] | None) -> dict[str, Any]:
 _PRIVATE_GLYPH = re.compile("[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]")
 
 
+def has_visible_text(text: str) -> bool:
+    return any(not ch.isspace() and unicodedata.category(ch) not in {"Cc", "Cf"} for ch in text)
+
+
 def assess_text_quality(page: Page) -> Page:
     """Retain partial evidence but keep corrupted or font-dependent prose out of success paths."""
     if page.error or not 200 <= page.status < 300:
         return page
     text = page.markdown or page.text
-    if not any(not ch.isspace() and unicodedata.category(ch) not in {"Cc", "Cf"} for ch in text):
+    if not has_visible_text(text):
         page.error = "empty_content"
         return page
     # A few decorative icons or a quoted replacement character are normal.

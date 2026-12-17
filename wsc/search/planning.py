@@ -33,7 +33,7 @@ class Decision:
 
 
 @dataclass(frozen=True)
-class ResearchRequest:
+class TaskSpec:
     """Immutable user scope. Never replace the user's question with a discovered identifier."""
     question: str
     platform: str
@@ -60,10 +60,16 @@ class ResearchRequest:
     required_text: tuple[str, ...] = ()
     symbol: str = ""
     manual: ManualEntry | None = None
+    purpose: str = "locate"
+    needs: tuple[str, ...] = ()
 
     @property
     def legacy(self):
         return self.schema_version <= 1
+
+
+# Keep the import used by earlier Python integrations.
+ResearchRequest = TaskSpec
 
 
 @dataclass(frozen=True)
@@ -120,6 +126,10 @@ class ResearchPlan:
     def batches(self, step: Decision, fresh: list[str], cap: int):
         """Select reads under one decision. Never reorder or shorten an explicit source list."""
         req, task = self.request, self.task
+        # Reads for a hard constraint or a known object take precedence.
+        task.frontier.exploring = (req.purpose != "locate" and not req.legacy
+                                   and not (req.target or req.sources or req.manual or req.terms or self.version
+                                            or self.standard_url or step.host))
         if req.legacy:
             yield list(dict.fromkeys(fresh))[:cap]
         elif step.action in {"supplied", "paired_indexes"}:

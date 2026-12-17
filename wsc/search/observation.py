@@ -6,6 +6,7 @@ import re
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from wsc.fetch.distill import has_visible_text
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.search import directory
 from wsc.search.aliases import compare_titles, identifiers, locate_title
@@ -14,6 +15,7 @@ from wsc.search.bridges import method_link, operation_profile
 from wsc.search.comparison import cited_candidate, compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
+from wsc.search.frontier import LeadFrontier
 from wsc.search.provenance import preferred, relative_references, trace
 from wsc.search.qualifications import (
     aligned_items, compare_statements, comparison_subjects, decision_note, other_scenario,
@@ -24,7 +26,7 @@ from wsc.search.sections import section_topic, topic_terms
 
 def _usable(page: dict[str, Any]) -> bool:
     return (not page.get("error") and 200 <= int(page.get("status") or 0) < 300
-            and bool((page.get("markdown") or "").strip())
+            and has_visible_text(page.get("markdown") or "")
             and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
 
 
@@ -56,7 +58,7 @@ def _record_candidate(hit: dict, question: str) -> bool:
     return len(visible & terms) >= 2 and terms <= visible | set(_terms(path))
 
 
-class Observation:
+class EvidenceGraph:
     """One research request, no cross-task state, no implicit link traversal."""
 
     def __init__(self, query: str, *, target: str = "", platform: str = "web",
@@ -76,7 +78,11 @@ class Observation:
         if directory.covers_pair(self.publishers):
             from wsc.search.connectors.writers import topics
             self.writer_comparison = topics(query)
-        self.deferred: set[str] = set()
+        self.frontier = LeadFrontier()
+        self.artifacts: dict[int, dict] = {}
+        self.anchors: dict[str, dict] = {}
+        self.claims: dict[str, dict] = {}
+        self.deferred = self.frontier.deferred
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
         self.passage_errors: list[dict] = []
@@ -85,17 +91,17 @@ class Observation:
         self.probe = ""
         self.target = target
         self.platform = platform
-        self.discovery: dict[str, dict[str, Any]] = {}
+        self.discovery = self.frontier.discovery
         self.targets: set[str] = set()
-        self.reserve: dict[str, dict] = {}
+        self.reserve = self.frontier.reserve
         self.records: set[str] = set()
-        self.seen: set[str] = set()
+        self.seen = self.frontier.seen
         self.links: dict[str, str] = {}
         self.originals: dict[str, dict[str, Any]] = {}
         self.origins: dict[tuple[str, str], dict] = {}
         self.landings: dict[str, dict] = {}
         self.matches: list[str] = []
-        self.attempted: set[str] = set()
+        self.attempted = self.frontier.attempted
         self.topic = (topic_terms(query) if platform == "web" and not target and not self.catalogue.get('records')
                       and not self.catalogue.get("criteria")
                       and not re.search(r"(?:^|\s)(?:-|NOT\s|OR\s)", query) else set())
@@ -228,7 +234,7 @@ class Observation:
             del self.reserve[key]
 
     def remaining(self) -> list[str]:
-        return [u for u in self.discovery if candidate_key(u) not in self.seen and u not in self.deferred]
+        return self.frontier.remaining()
 
     def linked_evidence(self, missing: set[str]) -> set[str]:
         """A menu destination alone says nothing about the missing text."""
@@ -420,6 +426,12 @@ class Observation:
         if linked and len(chosen) < cap:
             take(linked, "linked_candidate")
             self.discovery[linked]["linked_from"] = self.links[candidate_key(linked)]
+        # A soft nomination must not displace the first ranked lookup on a
+        # precision task. An exploration task may spend its first slot on it.
+        if (len(chosen) < cap and (chosen or self.readings or self.frontier.exploring)
+                and (nominated := self.frontier.next_suggestion(pending))):
+            take(nominated, "proposed_lead")
+            self.discovery[nominated]["proposal"] = self.frontier.suggestions[nominated]
         if reserved and not chosen and not any(candidate_key(u) in self.seen for u in self.records):
             record = next((u for u in pending if u in self.records), None)
             if record:
@@ -439,6 +451,9 @@ class Observation:
             if candidate_key(url) in self.seen:
                 continue
             if len(chosen) + 1 == cap:
+                if self.frontier.exploring and (alternative := self.frontier.new_host(pending)):
+                    take(alternative, "unread_host")
+                    break
                 alternative = providers and next((u for u in pending if candidate_key(u) not in self.seen
                                                  and set(self.discovery[u]["sources"]) - providers), None)
                 first = alternative or url
@@ -678,3 +693,7 @@ class Observation:
         if self.aliases:
             evidence.update(compare_titles(self.aliases, list(self.originals.values())))
         return evidence
+
+
+# Existing imports keep referring to the same task-local graph.
+Observation = EvidenceGraph
