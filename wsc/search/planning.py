@@ -52,6 +52,9 @@ class ResearchRequest:
     title_query: str = ""
     document: str = ""
     terms: tuple[str, ...] = ()
+    search_query: str = ""
+    read_ceiling: int | None = None
+    strict_host: bool = False
 
     @property
     def legacy(self):
@@ -204,6 +207,7 @@ class ResearchPlan:
         support = dict.fromkeys(u for c in checks if c["kind"] == basis and c["state"] == "observed"
                                 for u in c["urls"])
         return {"status": status, "checks": checks, "required": required, "supported_by": list(support),
+                **({"total_read_limit": req.read_ceiling} if req.read_ceiling is not None else {}),
                 "platform": req.platform, "target": req.target,
                 "reads": len(task.readings), "failed_reads": len(task.failures),
                 "sites": list(self.request.sites), "source_count": len(self.request.sources),
@@ -242,6 +246,10 @@ class ResearchPlan:
             return halt("target_matched")
         if self.request.document and not logs[-1]["pending_checks"]:
             return halt("document_terms_located")
+        ceiling = self.request.read_ceiling
+        remaining = None if ceiling is None else ceiling - len(task.readings)
+        if remaining is not None and remaining <= 0:
+            return halt("total_read_limit")
         if not self.request.budget or self.request.limit <= 0:
             return halt("no_read_budget")
         if count >= self.request.rounds:
@@ -256,6 +264,9 @@ class ResearchPlan:
             cap = min(self.request.budget, cap + self.request.budget - logs[0]["fetched"])
         if target:
             cap = 1
+
+        if remaining is not None:
+            cap = min(cap, remaining)
 
         def search(action, query, **kwargs):
             if any(log["query"] == query for log in logs):
@@ -304,9 +315,9 @@ class ResearchPlan:
             return search("original", q)
         if count == 1 and task.aliases:
             return search("alias", f'"{task.aliases[0]["title"]}"')
-        if count == 1 and task.publishers and self.allow_directory and logs[-1]["ok"] and (missing := task.missing_manuals()):
+        if count == 1 and not self.request.sites and task.publishers and self.allow_directory and logs[-1]["ok"] and (missing := task.missing_manuals()):
             host = missing[0]
-            if directory.paired_indexes(missing) and self.request.limit >= 2 and self.request.budget >= 4:
+            if directory.paired_indexes(missing) and self.request.limit >= 2 and self.request.budget >= 4 and cap >= 2:
                 return Decision("paired_indexes", q, cap, tuple(missing), host)
             refs, heading = task.manual_leads(host)
             action = "reference_index" if refs or heading else "manual"

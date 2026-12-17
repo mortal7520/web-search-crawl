@@ -110,3 +110,11 @@ def test_one_match_does_not_hide_unknowns(catalogue_data, monkeypatch):
     result = json.loads(research("查《绿野》，1900年，只要油画", limit=1))
     assert result["ok"] and "unverified_catalogue_records" in result["evidence"]["gaps"]
     assert "同名记录缺少" in render_brief(result)
+
+
+@pytest.mark.parametrize("text", ["只在 x.example/path 查 test", "只在 x.example 查 site:evil.example test",
+                                  "只在 https://x.example 查 test",
+                                  "只在 x.example 和 y.example 查 test", "test，最多读 -1 页"])
+def test_ambiguous_bounds_do_not_fall_back_to_web(text, monkeypatch):
+    monkeypatch.setattr(dr, "_execute", lambda *args: pytest.fail("unexpected request"))
+    assert dr.deep_research(text)["error"] in {"invalid_site_scope", "invalid_read_limit"}

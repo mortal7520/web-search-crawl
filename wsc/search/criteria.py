@@ -8,6 +8,27 @@ _NUMBER = r"[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}"
 _EDITION = r"[1-9][0-9]*"
 
 
+def request_limits(text: str) -> tuple[str, str, int | None]:
+    """Separate explicit controls from the user's topic. Never guess a domain or a budget."""
+    host, ceiling = "", None
+    budget = re.search(r"[,，;；]\s*(?:总共|一共)?最多(?:读取|读)\s*([0-9]{1,6})\s*页[。.]?$", text)
+    if budget:
+        ceiling = int(budget[1])
+        text = text[:budget.start()].strip()
+    # Do not interpret a quoted example, URL path, or a list as a single host.
+    prefix = re.match(r"^(?:请)?(?:帮我)?只在\s*([\w.-]+\.[\w-]+?)\s*(?:搜索|查询|查找|查|找|搜)(?:一下)?[：:\s]*", text)
+    if prefix:
+        host = prefix[1].lower()
+        text = text[prefix.end():].strip()
+        if re.search(r"(?i)(?:^|\s)site:", text):
+            raise ValueError("invalid_site_scope")
+    elif re.match(r"^(?:请)?(?:帮我)?只在\s*(?:(?i:https?)://|[\w-]+\.)", text):
+        raise ValueError("invalid_site_scope")
+    if not text or re.search(r"[,，;；]\s*(?:总共|一共)?最多(?:读取|读)\s*[^,，;；]*页[。.]?$", text):
+        raise ValueError("invalid_read_limit")
+    return text, host, ceiling
+
+
 def version_request(text: str) -> str:
     """Only one pinned version, no search operators or dropped qualifiers."""
     bare = re.fullmatch(rf"({_NUMBER}v{_EDITION})", text, re.I | re.ASCII)

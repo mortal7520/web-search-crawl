@@ -19,7 +19,7 @@ from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.kernel.registry import is_module_enabled
 from wsc.search import directory, standards
 from wsc.search.aliases import language_titles, work_locator
-from wsc.search.criteria import work_request
+from wsc.search.criteria import request_limits, work_request
 from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
@@ -498,7 +498,21 @@ def deep_research(
         return {"ok": False, "error": "empty query", "schema_version": schema_version}
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
-    fetch_budget = max(0, int(max_fetch)) if max_fetch is not None else 4
+    default_budget = len(sources) if isinstance(sources, list) else 4
+    fetch_budget = max(0, int(max_fetch)) if max_fetch is not None else default_budget
+    host, ceiling = "", None
+    if int(schema_version) == 2:
+        try:
+            q, host, ceiling = request_limits(q)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "schema_version": schema_version}
+        if host:
+            if not matches_site(host, (host,)) or arxiv_version(q):
+                return {"ok": False, "error": "invalid_site_scope", "schema_version": schema_version}
+            q = f"site:{host} {q}"
+        if ceiling is not None:
+            fetch_budget = min(fetch_budget, ceiling)
+    search_query = q
     if find is None:
         match = re.fullmatch(r'([^“"]{1,240}?)\s*中?\s*(?:“([^”]+)”|"([^"]+)")\s*在哪一?页[?？]?', q)
         if match and (arxiv_version(match[1].strip()) or paper_title(match[1].strip())):
@@ -551,7 +565,7 @@ def deep_research(
             except ValueError:
                 return {"ok": False, "error": "invalid_source", "index": index, "schema_version": schema_version}
         platform, n_rounds, title_query = "supplied", 1, ""
-        fetch_budget = min(len(sources) if max_fetch is None else fetch_budget, max(0, limit))
+        fetch_budget = min(fetch_budget, max(0, limit))
 
     document, terms = "", ()
     if sites and not target and platform in {"web", "supplied"} and int(schema_version) == 2 and not find:
@@ -565,7 +579,8 @@ def deep_research(
                           limit=limit, rounds=n_rounds, budget=fetch_budget, timeout=timeout,
                           version=version, sources=tuple(sources or ()), schema_version=int(schema_version),
                           track=track, recall=recall, find=find, column=column, paper_title=title,
-                          title_query=title_query, document=document, terms=terms)
+                          title_query=title_query, document=document, terms=terms,
+                          search_query=search_query, read_ceiling=ceiling, strict_host=bool(host))
     return _execute(req, paper_reader)
 
 
@@ -636,7 +651,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
 
 def _prepare(req: ResearchRequest) -> _Run:
     """Resolve identifiers once, preserving first-round reservations and receipts."""
-    q, target, platform, sites = req.question, req.target, req.platform, req.sites
+    q, target, platform, sites = req.search_query or req.question, req.target, req.platform, req.sites
     limit, fetch_budget, timeout = req.limit, req.budget, req.timeout
     track, schema_version = req.track, req.schema_version
     title_query, version = req.title_query, req.version
@@ -707,6 +722,8 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
         alias = task.aliases[0]["title"].casefold()
         hits = [h for h in hits if alias in
                 f"{h.get('title', '')} {h.get('snippet', '')} {urllib.parse.unquote(h.get('url') or '')}".casefold()]
+    if req.sites:
+        hits = [hit for hit in hits if _in_scope(hit.get("url", ""), req.sites)]
     run.hits.extend(hits)
     fresh = []
     for rank, hit in enumerate(hits, 1):
@@ -748,7 +765,7 @@ def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None
                                                        version, platform, title_query,
                                                        provenance=int(schema_version) > 1,
                                                        work=work if url == locator else "",
-                                                       fresh=bool(track), exact=bool(standard or host and url in fresh)), to_fetch)
+                                                       fresh=bool(track), exact=bool(req.strict_host or standard or host and url in fresh)), to_fetch)
             for requested, page in zip(to_fetch, pages, strict=True):
                 if int(schema_version) > 1:
                     page["input_url"] = requested

@@ -230,6 +230,7 @@ _HALTS = {
     "closed_pool": "仅核对指定来源，未向外搜索。",
     "target_matched": "已定位指定地址。",
     "document_terms_located": "所列文字均在同一份文档中找到。",
+    "total_read_limit": "已用完这次任务的总读取额度。",
     "no_read_budget": "没有可用的正文读取额度。",
     "round_limit": "已到本次轮数上限。",
     "no_available_sources": "当前没有可继续查询的渠道。",
@@ -253,6 +254,8 @@ def _outcome(result, by_url):
             lines.append("指定目标  " + _clean(assessment["target"]))
         if assessment.get("sites"):
             lines.append("限定站点  " + "、".join(map(_clean, assessment["sites"])))
+        if "total_read_limit" in assessment:
+            lines.append(f"全程读取上限  {assessment['total_read_limit']} 页，失败尝试也计入。")
         if assessment.get("source_count"):
             given = [c for c in assessment["checks"] if c["kind"] == "source"]
             count = sum(c["state"] == "observed" for c in given)
@@ -579,7 +582,10 @@ def render_brief(result: dict[str, Any]) -> str:
     if "evidence" not in result:
         if "paper_lookup" in result:
             return _HALTS["unresolved_title"] + " " + _clean(result["error"])
-        return _clean(result.get("error") or "需要使用研究接口 v2")
+        errors = {"invalid_site_scope": "未能确定唯一的限定域名，未开始检索。",
+                  "invalid_read_limit": "未能确认任务和总页数，未开始检索。",
+                  "invalid_source": "指定来源不符合范围或地址要求，未开始读取。"}
+        return errors.get(result.get("error"), _clean(result.get("error") or "需要使用研究接口 v2"))
     evidence = result["evidence"]
     citations = result["citations"]
     by_url = {item["url"]: item["index"] for item in citations}

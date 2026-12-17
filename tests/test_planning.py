@@ -315,3 +315,69 @@ def test_stopped_run_needs_no_more_network(routes, opts, monkeypatch):
     result = dr.deep_research("sample", rounds=3, limit=7, **opts)
     assert seen == [result["evidence"]["halt"]]
     assert result["evidence"]["assessment"]["reads"] == len(routes[1])
+
+
+@pytest.mark.parametrize("surface", ["library", "cli", "mcp"])
+def test_one_budget_for_all_rounds_and_user_scope(monkeypatch, capsys, surface):
+    q = "只在 lab.example 查 quartz calibration，最多读 2 页"
+    urls = ["https://lab.example.bad.test/sample", "https://a.lab.example/sample",
+            "https://lab.example/one", "https://lab.example/two"]
+    reads = []
+
+    def search(query, **kwargs):
+        assert query == "site:lab.example quartz calibration"
+        return dict(ok=True, results=[dict(url=url) for url in urls])
+
+    def fetch(url, **kwargs):
+        assert kwargs["respect_robots"] and kwargs["exact_url"]
+        reads.append(url)
+        return Page(url=url, status=403 if url == urls[1] else 200,
+                    markdown="A report about quartz calibration.", meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", fetch)
+    if surface == "cli":
+        assert main(["research", q, "--rounds", "3", "--max-fetch", "1"]) == 0
+        data = json.loads(capsys.readouterr().out)
+    elif surface == "mcp":
+        data = json.loads(research(q, rounds=3, max_fetch=1))
+    else:
+        data = dr.deep_research(q, rounds=3, max_fetch=1)
+    assert data["query"] == q and reads == urls[1:3]
+    assert [r["fetched"] for r in data["rounds"]] == [1, 1]
+    assert urls[0] not in json.dumps(data)
+    assert data["evidence"]["halt"] == "total_read_limit"
+    assert data["evidence"]["assessment"]["total_read_limit"] == 2
+    assert data["evidence"]["unread"] == urls[3:]
+
+
+def test_user_limits_cannot_be_relaxed_by_supplied_sources(routes):
+    q = "只在 sample.example 查询 sample，最多读 1 页"
+    assert dr.deep_research(q, sources=["https://other.example/"])["error"] == "invalid_source"
+    assert routes == ([], [])
+    data = dr.deep_research(q, sources=URLS[4:])
+    assert routes == ([], [URLS[4]])
+    assert data["evidence"]["unread"] == URLS[5:]
+    assert dr.deep_research("sample，最多读 0 页", sources=URLS)["fetched"] == []
+    assert routes == ([], [URLS[4]])
+
+
+def test_limits_reserve_full_paper_cost_before_lookup(monkeypatch):
+    monkeypatch.setattr(dr, "lookup_title", lambda *a: pytest.fail("unexpected lookup"))
+    monkeypatch.setattr(dr, "_prepare", lambda *a: pytest.fail("unexpected read"))
+    result = dr.deep_research("arXiv:2306.12345v3，最多读 1 页", find="Recall", paper_reader=object())
+    assert result["error"] == "insufficient_read_budget"
+
+
+def test_limited_host_uses_existing_idna_and_rejects_redirect(monkeypatch):
+    url = "https://xn--fsqu00a.xn--fiqs8s/item"
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=[dict(url=url)]))
+
+    def redirected(u, **kwargs):
+        assert u == url and kwargs["exact_url"]
+        return Page(url=u, status=200, markdown="A report about quartz calibration.",
+                    meta={"final_url": "https://other.example/sample"})
+
+    monkeypatch.setattr(dr, "fetch", redirected)
+    d = dr.deep_research("只在例子.中国搜索 quartz calibration，最多读 1 页")
+    assert not d["citations"] and d["failed_fetches"][0]["error"] == "unverified_final_url"
