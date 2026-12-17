@@ -397,13 +397,13 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
             return []
         deadline = time.monotonic() + 15.0
 
-        def search(*extra: str) -> list[dict[str, Any]]:
+        def search(*extra: str, words=None) -> list[dict[str, Any]]:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
                 return []
             count = max(limit, 10) if extra and limit > 0 else limit
             cmd = [exe, "search", "repos", "--limit", str(count), "--json",
-                   "fullName,url,description,stargazersCount,isFork", *extra, "--", *terms]
+                   "fullName,url,description,stargazersCount,isFork", *extra, "--", *(words or terms)]
             rc, out_b, _ = run_cmd(cmd, timeout=remaining, cancel_event=cancel_event)
             if rc != 0:
                 return ProviderRows(state="failed")
@@ -423,7 +423,7 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         primary = search()
     except Exception as exc:
         return ProviderRows.failure(exc)
-    if (source != "gh_cli" or limit <= 0 or any(
+    if (source != "gh_cli" or limit <= 0 or getattr(primary, "state", "") in {"failed", "restricted", "timeout"} or any(
             t in {"AND", "OR", "NOT"} or not re.fullmatch(r"\w[\w.\-]*", t) for t in terms) or '"' in query):
         return primary
 
@@ -431,8 +431,17 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
     name = repository_hint(terms, primary)
     exact = [r for r in primary if name and repository_matches(r["url"], name)]
     if len(terms) > 1 and (not primary or (name and not any(not r.get("is_fork") for r in exact))):
+        # Keep the full use case and a separate identity lead if the user
+        # supplies non-Latin context around one unambiguous project token.
+        # No extra call, no dropped version/flag, no relaxed name matching.
+        identity = (name and terms.count(name) == 1 and (not primary or limit >= 2)
+                    and all(t == name or (t.isalpha() and not any(c.isascii() for c in t)) for t in terms))
         try:
-            expanded = search("--match", "name,description,readme")
+            if identity:
+                expanded = search("--match", "name", words=[name])
+                expanded = [r for r in expanded if not r.get("is_fork") and repository_matches(r["url"], name)]
+            else:
+                expanded = search("--match", "name,description,readme")
         except Exception:
             expanded = ProviderRows(state="failed")
         if not primary:

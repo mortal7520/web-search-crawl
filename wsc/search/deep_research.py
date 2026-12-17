@@ -60,7 +60,7 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    version = "v8" if plat == "github" else "v6"
+    version = "v9" if plat == "github" else "v6"
     if "directory" in engines:
         version = "v10"
     raw = f"{version}|reports1|{q}|{plat}|{int(limit)}|{','.join(engines)}"

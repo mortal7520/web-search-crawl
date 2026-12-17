@@ -400,7 +400,9 @@ def _direct_lines(evidence, citations, by_url):
     for c in citations:
         how = c.get("discovery") or {}
         if how.get("repo_match"):
-            route = "扩大检索到 README 后找到" if how.get("match_scope") else "仓库检索找到"
+            scope = how.get("match_scope")
+            route = ("单查项目名找到，用途待核，" if scope == "name" else
+                     "扩大检索到 README 后找到" if scope else "仓库检索找到")
             if how["repo_match"] == "linked_name":
                 route = "已读页面链接与仓库搜索均指向"
             if how.get("unresolved_links"):

@@ -215,3 +215,44 @@ def test_navigation_and_topic_pages_are_not_repository_evidence(gh, monkeypatch)
     data = dr.deep_research(QUERY, platform="github")
     assert len(calls) == 1 and len(data["citations"]) == 1
     assert "unresolved_links" not in data["citations"][0]["discovery"]
+
+@pytest.mark.parametrize("topic", ["部署 步骤", "로컬 추론", "вывод"])
+def test_project_identity_and_cross_language_use_stay_visible(gh, monkeypatch, topic):
+    calls, replies = gh
+    replies[:] = [[WRAPPER, "other/demo"], ["other/InkMills", ROOT, "fork/InkMill"]]
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown="InkMill workspace."))
+    data = dr.deep_research(f"InkMill {topic}", platform="github", limit=2, max_reads=2, rounds=1)
+    assert len(calls) == 2 and calls[1][1] <= calls[0][1] <= 15
+    assert calls[0][0][calls[0][0].index("--") + 1:] == ["InkMill", *topic.split()]
+    assert calls[1][0][-4:] == ["--match", "name", "--", "InkMill"]
+    assert [c["url"] for c in data["citations"]] == [BASE + ROOT, BASE + WRAPPER]
+    assert data["citations"][0]["discovery"]["match_scope"] == "name"
+    assert not data["evidence"]["direct"]
+    assert "用途" in render_brief(data) and "README" not in render_brief(data)
+
+
+@pytest.mark.parametrize("query", ["InkMill 版本 v2.1", "InkMill 3 测试", "InkMill Windows 安装", "InkMill 中文2"])
+def test_name_leads_never_drop_version_or_platform_tokens(gh, query):
+    calls, _ = gh
+    providers.search_github(query, 4)
+    assert all(c[c.index("--") + 1:] == query.split() for c, _ in calls)
+
+
+@pytest.mark.parametrize("reply", [[], ["user/InkMill-helper"], ["fork/InkMill"], TimeoutError()])
+def test_name_only_alternative_never_replaces_context_with_wrappers(gh, reply):
+    calls, replies = gh
+    replies[:] = [[WRAPPER], reply]
+    result = providers.search_github("InkMill 离线运行", 3)
+    assert [r["title"] for r in result] == [WRAPPER]
+    assert len(calls) == 2
+
+
+def test_do_not_expand_after_primary_failure(monkeypatch):
+    calls = []
+    monkeypatch.setattr(providers, "find_bin", lambda *a: "gh.exe")
+    def failed(command, **opts):
+        calls.append(command)
+        return 1, b"", b""
+    monkeypatch.setattr(providers, "run_cmd", failed)
+    assert providers.search_github("InkMill 离线运行", 5).state == "failed"
+    assert len(calls) == 1
