@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import unquote, urlsplit
 
+from markdown_it.helpers import parseLinkDestination
 from selectolax.lexbor import LexborHTMLParser
 
 from wsc.kernel.net_guard import scrub_credentials
@@ -47,17 +48,33 @@ def language_titles(url: str, html: str, question: str) -> list[dict[str, str]]:
     return leads
 
 
+def _destinations(text: str):
+    # Keep offsets in the original Markdown. A closing ')' can be followed
+    # directly by visible text in languages that do not separate words.
+    marker = re.compile(r"\]\([ \t]*|https?://|www\.", re.I)
+    token = re.compile(r"[^\s<>]*")
+    pos = 0
+    while link := marker.search(text, pos):
+        pos = link.end()
+        if link[0].startswith("]"):
+            dest = parseLinkDestination(text, pos, len(text))
+            if dest.ok:
+                pos = dest.pos
+                yield link.start(), pos
+                continue
+        pos = token.match(text, pos).end()
+        yield link.start(), pos
+
+
 def locate_title(text: str, title: str) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
-    # Conservatively skip a complete link destination including nested
-    # parentheses and any fragment, not only up to the first closing ')'.
-    links = iter(re.finditer(r"(?:https?://|www\.|\]\()[^\s<>]+", text, re.I))
+    links = _destinations(text)
     link = next(links, None)
     for match in re.finditer(re.escape(title), text, re.I):
         pos, end = match.span()
-        while link and link.end() <= pos:
+        while link and link[1] <= pos:
             link = next(links, None)
-        if link and link.start() < end:
+        if link and link[0] < end:
             continue
         if pos and (text[pos - 1] in "/=" or (title[0].isascii() and text[pos - 1].isalnum())):
             continue
