@@ -22,7 +22,7 @@ from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.cognition import Cognition, PURPOSES
 from wsc.search.evidence import task_view
-from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
+from wsc.search.fusion import candidate_key, fuse_and_deduplicate, keep_identity, preserve_title, rerank
 from wsc.search.observation import Observation, _usable, arxiv_version, verify_version
 from wsc.search.papers import lookup_title, origin_topic, paper_title
 from wsc.search.provenance import declarations
@@ -34,6 +34,9 @@ from wsc.search.planning import _derive_followup_query as _derive_followup_query
 from wsc.search.providers import (
     ProviderRows,
     available_tier0_providers,
+    cross_script_context,
+    web_project_name,
+    repository_matches,
     is_cjk_query,
     matches_site,
     search_arxiv,
@@ -60,9 +63,9 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    version = "v11" if plat == "github" else "v6"
-    if "directory" in engines:
-        version = "v10"
+    version = "v11" if plat == "github" else "v10" if "directory" in engines else "v6"
+    if "research_pool" in engines:
+        version = "v12"
     raw = f"{version}|reports1|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -188,9 +191,25 @@ def federated_search(
         task_map["openserp"] = lambda: search_openserp(q, depth, engine=engine, cancel_event=cancel_ev)
     if "tailnet" in engines:
         task_map["tailnet"] = lambda: search_tailnet_searxng(q, limit)
+    project = auxiliary = ""
     if "firstparty" in engines:
+        terms = q.split()
+        if _research_pool and limit >= 2 and not sites and not index:
+            project = web_project_name(terms)
         if _CODE_INTENT_RE.search(q) and (not sites or matches_site("github.com", sites)):
             task_map["firstparty:github"] = lambda: search_github(q, min(limit, 6), cancel_event=cancel_ev, source="firstparty:github")
+        elif project and cross_script_context(project, terms):
+            # Keep the full query on the original web routes. This parallel,
+            # single lookup may contribute only exact, non-fork repositories.
+            def names():
+                hits = search_github(project, min(limit, 6), cancel_event=cancel_ev, source="firstparty:github")
+                rows = [r for r in hits if not r.get("is_fork") and repository_matches(r["url"], project)]
+                selected = ProviderRows(rows, state="" if hits else getattr(hits, "state", "unknown"),
+                                        filtered=len(hits) - len(rows) + getattr(hits, "filtered", 0))
+                selected.lookups = [dict(scope="name", hits=len(hits), state=getattr(hits, "state", "unknown"))]
+                return selected
+            auxiliary = "firstparty:github"
+            task_map[auxiliary] = names
         if _PAPER_INTENT_RE.search(q) and (not sites or matches_site("arxiv.org", sites)):
             task_map["firstparty:arxiv"] = lambda: search_arxiv(q, min(limit, 6), cancel_event=cancel_ev)
 
@@ -201,9 +220,13 @@ def federated_search(
     bucket = "zh" if is_cjk_query(q) else "en"
     ordered_names = _BANDIT.rank_arms(list(task_map.keys()), bucket=bucket)
 
-    grouped, deduped, pending_sources, stop = _collect(task_map, ordered_names, sites, bucket, limit, cancel_ev, reports=reports)
+    grouped, deduped, pending_sources, stop = _collect(task_map, ordered_names, sites, bucket, limit, cancel_ev,
+                                                     reports=reports, auxiliary=auxiliary)
     ranked, rr = rerank(q, deduped, top_k=limit)
     ranked = preserve_title(q, deduped, ranked)
+    if _research_pool and not sites and not index and len(q.split()) > 1:
+        ranked = keep_identity(q, project, deduped, ranked, grouped.get(auxiliary, ()),
+                                {rows[0]["url"] for rows in grouped.values() if rows})
     if index:
         # Fusion may have selected another provider's longer snippet.
         matches = {candidate_key(r["url"]): r for r in grouped.get(directory.SOURCE, ())}
@@ -246,7 +269,7 @@ def federated_search(
 
 def _collect(
     task_map: dict[str, Any], ordered_names: list[str], sites: tuple[str, ...],
-    bucket: str, limit: int, cancel_ev: threading.Event, *, reports: dict | None = None,
+    bucket: str, limit: int, cancel_ev: threading.Event, *, reports: dict | None = None, auxiliary: str = "",
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[str], str]:
     """Collect in arrival order, sharing one deadline across all sources."""
     # A slow supplier must not hold the client open after cancellation.
@@ -269,6 +292,7 @@ def _collect(
         threading.Thread(target=_worker, args=(name, task_map[name]), daemon=True).start()
 
     grouped: dict[str, list[dict[str, Any]]] = {}
+    supplement = []
     completed_arms: set[str] = set()
     stop = "complete"
     total_hits = 0
@@ -276,6 +300,11 @@ def _collect(
     deadline = time.monotonic() + 14.0
     grace = False
     while len(completed_arms) < len(ordered_names):
+        if (auxiliary in ordered_names and auxiliary not in completed_arms and grouped
+                and len(completed_arms) == len(ordered_names) - 1 and not grace):
+            cutoff = time.monotonic() + _OVERLAP_GRACE_SEC
+            if cutoff < deadline:
+                deadline, grace = cutoff, True
         wait = deadline - time.monotonic()
         try:
             if wait <= 0:
@@ -288,6 +317,10 @@ def _collect(
         reports[name] = report
         if bucket and not os.environ.get("PYTEST_CURRENT_TEST"):
             _BANDIT.record(name, bucket=bucket, rows=rows, elapsed_sec=elapsed)
+        # A supplemental name lookup cannot supply votes or stop the primary search.
+        if auxiliary and name == auxiliary:
+            supplement = rows
+            continue
         if rows:
             grouped[name] = rows
             total_hits += len(rows)
@@ -313,7 +346,13 @@ def _collect(
     if bucket and stop == "timeout" and not os.environ.get("PYTEST_CURRENT_TEST"):
         for arm in pending_sources:
             _BANDIT.record(arm, bucket=bucket, rows=[], elapsed_sec=14.0)
-    return grouped, fused if fused is not None else fuse_and_deduplicate(grouped), pending_sources, stop
+    if fused is None:
+        fused = fuse_and_deduplicate(grouped)
+    if supplement:
+        grouped[auxiliary] = supplement
+        if not fused:
+            fused = fuse_and_deduplicate(grouped)
+    return grouped, fused, pending_sources, stop
 
 
 def _read_version(version: str, timeout: float, *, fresh: bool = False) -> dict[str, Any]:

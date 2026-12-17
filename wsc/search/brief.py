@@ -593,6 +593,10 @@ def _references(citations, by_url):
         for c in citations:
             lines.append(f"[{c['index']}] {_clean(c['url'])}")
             route = c.get("discovery") or {}
+            if route.get("selection_reason") == "project_name":
+                lines.append("    项目同名。是否为上游仓库仍需核对。")
+            if route.get("selection_reason") == "title_match":
+                lines.append("    标题相符。版本和首发关系仍需核对。")
             if route.get("reason") == "different_preview":
                 lines.append(f"    第 {route['repeated_rank']} 条的摘要已见于 [{by_url[route['repeated_in']]}]，"
                              f"先读第 {route['rank']} 条核对新线索。未读页仍可能有修订。")

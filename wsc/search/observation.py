@@ -211,6 +211,8 @@ class EvidenceGraph:
                 self.previews[url] = (title, " ".join(snippet.split()) if 48 <= len(snippet) <= 2048 else "")
             else:
                 self.previews.pop(url, None)
+        if hit.get("selection_reason") and not eligible:
+            self.discovery[url]["selection_reason"] = hit["selection_reason"]
         if hit.get("directory"):
             self.discovery[url].update(directory=hit["directory"], entry=hit["entry"])
         if self.platform == "github" and hit.get("repo_match"):

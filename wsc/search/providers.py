@@ -436,8 +436,7 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         # Keep the full use case and a separate identity lead if the user
         # supplies non-Latin context around one unambiguous project token.
         # No extra call, no dropped version/flag, no relaxed name matching.
-        identity = (primary and limit >= 2 and name and terms.count(name) == 1
-                    and all(t == name or (t.isalpha() and not any(c.isascii() for c in t)) for t in terms))
+        identity = primary and limit >= 2 and cross_script_context(name, terms)
         scope = "name" if identity else "name,description,readme"
         try:
             expanded = search("--match", scope, words=[name] if identity else terms)
@@ -474,17 +473,41 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
     return result
 
 
+def cross_script_context(name: str, terms: list[str]) -> bool:
+    """Only a single identifier with otherwise non-ASCII words. Never elide qualifiers."""
+    return bool(name and terms.count(name) == 1
+                and all(t == name or (t.isalpha() and not any(c.isascii() for c in t)) for t in terms))
+
+
 def repository_matches(url: str, name: str) -> bool:
     match = re.fullmatch(r"https://github\.com/(?!topics/)[\w.-]+/([\w.-]+)/?", url, re.I | re.ASCII)
     return bool(match and match[1].casefold() == name.casefold())
 
 
+def _project_token(term):
+    return re.fullmatch(r"[a-zA-Z][a-zA-Z0-9._-]{2,99}", term)
+
+
+def _distinctive(term):
+    return re.search(r"[a-z][A-Z]|[a-zA-Z]\d|[-_.][a-zA-Z]", term)
+
+
+def web_project_name(terms: list[str]) -> str:
+    """Avoid guessing between two products, names and versions or query operators."""
+    if len(terms) < 2:
+        return ""
+    names = [w for w in terms if _project_token(w) and _distinctive(w)]
+    if len(names) == 1 and all(w == names[0] or (w.isalpha() and w not in {"AND", "OR", "NOT"}) for w in terms):
+        return names[0]
+    return ""
+
+
 def repository_hint(terms: list[str], rows: list[dict[str, Any]]) -> str:
     slugs = [row["title"].rsplit("/", 1)[-1].casefold() for row in rows]
     for term in terms:
-        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9._-]{2,99}", term):
+        if not _project_token(term):
             continue
-        if len(terms) == 1 or re.search(r"[a-z][A-Z]|[a-zA-Z]\d|[-_.][a-zA-Z]", term):
+        if len(terms) == 1 or _distinctive(term):
             return term
         if term == terms[0] and term.istitle():
             family = re.compile(r"(?:^|[-_.])" + re.escape(term.casefold()) + r"(?:$|[-_.])")

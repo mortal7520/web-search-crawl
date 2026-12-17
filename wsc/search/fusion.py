@@ -10,6 +10,7 @@ from typing import Any
 
 from wsc.gpu import get_sidecar
 from wsc.kernel.config import FLASHRANK_CACHE_DIR
+from wsc.search.providers import repository_matches
 
 _FLASHRANK_LOCK = threading.Lock()
 _FLASHRANK_RANKER: Any = None
@@ -153,6 +154,43 @@ def preserve_title(query: str, candidates: list[dict[str, Any]], ranked: list[di
     if not exact:
         return ranked
     return [*ranked[:-1], {**exact, "selection_reason": "exact_title"}]
+
+
+def keep_identity(query, name, candidates, ranked, supplements, first_urls):
+    """One precise lead after the primary hit. A matching name never certifies an owner."""
+    if len(ranked) < 2:
+        return ranked
+
+    def key(text):
+        return " ".join(re.findall(r"\w+", text.casefold()))
+
+    title = key(query)
+
+    def on_topic(row):
+        headline = key(str(row.get("title") or ""))
+        return headline == title or headline.startswith(title + " ")
+
+    if not title or any(map(on_topic, ranked[:2])):
+        return ranked
+    # Require a provider's first result or repeated routes, not just
+    # a string in a snippet. These votes never count as citations.
+    hit = next((r for r in candidates if (len(r.get("sources", ())) >= 2 or r["url"] in first_urls)
+                and str(r.get("title") or "").partition(" - ")[0].strip() == query), None)
+    reason = "title_match"
+    if not hit and name:
+        # Keep project documentation ahead of a repository by the same name.
+        if any(name.casefold() in (urllib.parse.urlsplit(r["url"]).hostname or "").split(".") for r in ranked[:2]):
+            return ranked
+        choices = {r["url"]: r for r in [*supplements, *candidates] if repository_matches(r["url"], name)
+                   and not r.get("is_fork")}
+        if len(choices) == 1:
+            hit = next(iter(choices.values()))
+            reason = "project_name"
+    if not hit or any(row["url"] == hit["url"] for row in ranked[:2]):
+        return ranked
+    lead = next((r for r in ranked if r["url"] == hit["url"]), hit)
+    rest = [r for r in ranked[1:] if r["url"] != hit["url"]]
+    return [ranked[0], {**lead, "selection_reason": reason}, *rest[:len(ranked)-2]]
 
 
 def _get_flashrank() -> Any:

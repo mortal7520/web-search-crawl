@@ -278,3 +278,83 @@ def test_optional_lookup_failure_is_visible_alongside_usable_results(gh):
     report = result["source_reports"]["github"]
     assert result["results"][0]["title"] == WRAPPER and report["state"] == "usable"
     assert report["lookups"][-1] == {"scope": "name", "state": "timeout", "hits": 0}
+
+
+def _plain_web(monkeypatch, urls):
+    monkeypatch.setattr(dr, "search_ddgs", lambda q, limit: [
+        dict(title="use case", url=u, source="ddgs") for u in urls])
+    monkeypatch.setattr(dr, "rerank", lambda q, rows, top_k:
+                        (sorted(rows, key=lambda r: r["url"] not in urls)[:top_k], "controlled"))
+
+
+def test_public_research_keeps_use_case_and_cross_script_project(gh, monkeypatch):
+    calls, replies = gh
+    replies[:] = [["extra/InkMill-wrapper", ROOT, "fork/InkMill"]]
+    urls = ["https://writing.example/guide", "https://writing.example/mirror"]
+    _plain_web(monkeypatch, urls)
+    original = dr.federated_search
+    monkeypatch.setattr(dr, "federated_search", lambda q, **opts: original(
+        q, **{**opts, "engines": ("ddgs", "firstparty")}))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown="InkMill 作品转换"))
+    data = dr.deep_research("InkMill 作品转换", limit=2, rounds=1, max_reads=2)
+    assert [r["input_url"] for r in data["fetched"]] == [urls[0], BASE + ROOT]
+    assert len(calls) == 1 and calls[0][0][-2:] == ["--", "InkMill"]
+    assert data["rounds"][0]["source_reports"]["firstparty:github"]["lookups"][0]["scope"] == "name"
+    assert not data["evidence"]["direct"]
+    assert data["citations"][1]["discovery"]["selection_reason"] == "project_name"
+
+
+@pytest.mark.parametrize("query", ["InkMill 2024", "InkMill v3.0 说明", "InkMill Windows 说明",
+                                    "InkMill site:example.org", '"InkMill" 说明', "普通 项目", "InkMill OtherTool"])
+def test_web_never_issues_name_query_for_qualified_or_generic_request(gh, query):
+    calls, _ = gh
+    dr.federated_search(query, limit=3, engines=("ddgs", "firstparty"), _research_pool=True)
+    assert calls == []
+
+
+@pytest.mark.parametrize("extra,restore", [([], True), ([BASE+"else/InkMill"], False)])
+def test_existing_unique_project_can_survive_the_display_cut(gh, monkeypatch, extra, restore):
+    calls, _ = gh
+    urls = ["https://writing.example/a", "https://writing.example/b", BASE + ROOT, *extra]
+    _plain_web(monkeypatch, urls)
+    r = dr.federated_search(QUERY, limit=2, engines=("ddgs", "firstparty"), _research_pool=True)
+    assert calls == []
+    assert [x["url"] for x in r["results"]] == [urls[0], urls[2] if restore else urls[1]]
+    assert r["results"][1].get("selection_reason") == ("project_name" if restore else None)
+
+
+def test_supplement_cannot_trigger_early_cutoff_or_change_first_rank(monkeypatch):
+    import threading
+    done, cancel = threading.Event(), threading.Event()
+    lead = {"url": BASE + ROOT}
+    def full():
+        assert done.wait(2)
+        return [{"url": "https://full.example/main"}]
+    def early():
+        done.set()
+        return [{"url": f"https://index.example/{i}"} for i in range(4)]
+    funcs = {"extra": lambda: [lead], "early": early, "full": full}
+    groups, ranked, pending, _ = dr._collect(funcs, list(funcs), (), "", 2, cancel, auxiliary="extra")
+    assert not pending and "full" in groups and groups["extra"] == [lead]
+    assert all(x["url"] != lead["url"] for x in ranked)
+
+
+@pytest.mark.parametrize("protect", [True, False])
+def test_title_recovery_needs_provider_signal_and_preserves_first(monkeypatch, protect):
+    q = "Life By the Sea"
+    rows = [dict(url=f"https://reader.example/{n}", title="notes") for n in (1, 2)]
+    hit = dict(url="https://museum.example/report", title=q+" - Research Unit")
+    monkeypatch.setattr(dr, "search_ddgs", lambda *_: [hit, *rows] if protect else [*rows, hit])
+    monkeypatch.setattr(dr, "rerank", lambda q, candidates, top_k: (rows, "controlled"))
+    result = dr.federated_search(q, limit=2, engines=("ddgs",), _research_pool=True)
+    assert result["results"][0] == rows[0]
+    assert result["results"][1]["url"] == (hit if protect else rows[1])["url"]
+
+
+def test_name_cannot_displace_the_matching_manual_or_paper_title():
+    first = dict(url="https://inkmill.docs.example/guide", title="Tutorial")
+    other = dict(url="https://notes.example", title="FAQ")
+    project = dict(url=BASE + ROOT, title=ROOT)
+    for match in [first, dict(other, title="InkMill: Paper Conversion")]:
+        original = [match, other]
+        assert dr.keep_identity(QUERY, "InkMill", [project], original, [], set()) == original
