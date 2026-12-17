@@ -108,6 +108,7 @@ class ResearchRun:
                              title=scrub_credentials(str(source.get("title", "")))[:180],
                              snippet=scrub_credentials(str(source.get("snippet", "")))[:300]))
         return dict(leads=rows, reads=len(task.readings), failures=len(task.failures),
+                    **({"public_probe": step.query} if step.action == "perspective" else {}),
                     pending_checks=task.rounds[-1].get("pending_checks", []) if task.rounds else [],
                     observations=[scrub_credentials(p["excerpt"])[:320] for p in task.passages[-4:]],
                     allowance=step.read_limit)
@@ -296,7 +297,7 @@ def _record(run: ResearchRun, step: Decision, sres: dict, hits: list, hit_count:
     task.finish_round({
         "round": ridx,
         "action": step.action,
-        "read_limit": req.budget if ridx == 1 else step.read_limit,
+        "read_limit": req.budget if ridx == 1 and step.action != "discover" else step.read_limit,
         **({"selections": selections} if selections else {}),
         "query": step.query,
         "ok": s_ok,

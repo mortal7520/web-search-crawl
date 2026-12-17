@@ -470,7 +470,7 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         # repeating a search or counting the same hits a second time.
         return {"ok": True, "stop_reason": "reused"}
     elif step.action in {"discover", "paper_origin", "document", "alias", "focus", "target", "upstream",
-                         "original", "manual", "conditions", "title_context", "project_index"}:
+                         "original", "manual", "conditions", "title_context", "project_index", "perspective"}:
         # Only the initial general search can use the title directory.
         # A cited-document lookup above replaces a whole search round.
         opts = {}
@@ -514,6 +514,7 @@ def deep_research(
     max_reads: int | None = None,
     purpose: str | None = None,
     needs: list[str] | None = None,
+    angles: list[str] | None = None,
     cognition: Cognition | None = None,
 ):
     """Return a result or an immediate validation error. Only valid hosted tasks yield steps."""
@@ -527,8 +528,13 @@ def deep_research(
     if needs is not None and (not isinstance(needs, list) or len(needs) > 8 or not all(
             valid_text(n, 160) and n.isprintable() for n in needs)):
         return {"ok": False, "error": "invalid_criteria", "schema_version": schema_version}
+    if angles is not None and (not isinstance(angles, list) or len(angles) > 2 or not all(
+            valid_text(a, 96) and a.isprintable() and all(w.upper() not in {"AND", "OR", "NOT"}
+            and re.fullmatch(r"\w[\w-]*", w) for w in a.split()) for a in angles)):
+        return {"ok": False, "error": "invalid_public_angle", "schema_version": schema_version}
+    public = tuple(dict.fromkeys(" ".join(a.split()) for a in angles or ()))
     requested = tuple(dict.fromkeys(n.strip() for n in needs or ()))
-    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or needs is not None
+    if int(schema_version) != 2 and (max_reads is not None or purpose is not None or needs is not None or public
                                      or cognition and cognition.hosted):
         return {"ok": False, "error": "research_controls_require_v2", "schema_version": schema_version}
 
@@ -631,13 +637,19 @@ def deep_research(
     subject = re.sub(r"(?i)(?:^|\s)site:\S+", "", search_query).strip()
     symbol = subject if (required_text and not target and platform in {"web", "supplied"}
                          and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", subject)) else ""
+    if public:
+        if (platform != "web" or purpose == "locate" or target or version or find or terms or n_rounds < 2
+                or standards.requested_section(q) or standards.status_hint(q) or origin_topic(q)
+                or ManualEntry.parse(subject)):
+            return {"ok": False, "error": "invalid_angle_scope", "schema_version": schema_version}
+        purpose = purpose or "discover"
     req = ResearchRequest(question=query.strip(), platform=platform, target=target, sites=tuple(sites),
                           limit=limit, rounds=n_rounds, budget=fetch_budget, timeout=timeout,
                           version=version, sources=tuple(sources or ()), schema_version=int(schema_version),
                           track=track, recall=recall, find=find, column=column, paper_title=title, pdf_page=pdf_page,
                           title_query=title_query, document=document, terms=terms,
                           search_query=search_query, read_ceiling=ceiling, strict_host=bool(host),
-                          required_text=required_text, symbol=symbol, needs=requested, user_needs=requested,
+                          required_text=required_text, symbol=symbol, needs=requested, user_needs=requested, angles=public,
                           manual=ManualEntry.parse(subject) if (int(schema_version) > 1 and not terms and not target
                                   and platform in {"web", "supplied"} and not find and not version) else None)
     return _execute(req, paper_reader, cognition or Cognition(), purpose)
@@ -656,7 +668,7 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None, cognition: Cog
         try:
             sources = list(req.sources) if req.sources else None
             binding, previous = history.prepare(req.question, req.platform, req.target, sources, track, recall,
-                                                needs=req.user_needs)
+                                                needs=req.user_needs, angles=req.angles)
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc) if type(exc) is ValueError else "unavailable_receipt"}
         if recall:

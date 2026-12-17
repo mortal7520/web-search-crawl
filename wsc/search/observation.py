@@ -384,15 +384,15 @@ class EvidenceGraph:
                     and all(other not in text for text in bodies.values())):
                 return url, source
 
-    def batches(self, fresh: list[str], cap: int):
+    def batches(self, fresh: list[str], cap: int, *, perspective=False):
         """Keep the last choice open only when there is competition for it."""
         reserve = int(cap > 1 and (bool(self.reserve) or len(self.remaining()) > cap))
-        yield self.plan(fresh, cap - reserve)
+        yield self.plan(fresh, cap - reserve, perspective=perspective)
         if reserve:
             yield self.plan(fresh, 1, reserved=True)
 
     def plan(self, fresh: list[str], cap: int, *, reserved: bool = False,
-             missing: tuple[str, ...] = (), manual_hint: str = "") -> list[str]:
+             missing: tuple[str, ...] = (), manual_hint: str = "", perspective=False) -> list[str]:
         """Protect one exact lead, then a corroborating path, then breadth."""
         pending = dict.fromkeys(u for u in [*fresh, *self.discovery]
                                 if candidate_key(u) not in self.seen and u not in self.deferred)
@@ -410,6 +410,18 @@ class EvidenceGraph:
             if reason:
                 self.discovery[url]["reason"] = reason
 
+        if perspective and cap:
+            # An unrelated old host must not displace the only result of a new public query.
+            # If it offered no untried URL, use the original queue as usual.
+            leads = [u for u in fresh if u in pending]
+            if leads:
+                nominated = self.frontier.next_suggestion(leads)
+                lead = nominated or self.frontier.new_host(leads) or leads[0]
+                take(lead, "perspective")
+                if nominated:
+                    self.discovery[lead]["proposal"] = self.frontier.suggestions[lead]
+                if cap == 1:
+                    return chosen
         if manual_hint and manual_hint in pending and cap == 1:
             take(manual_hint, "manual_entry")
             return chosen

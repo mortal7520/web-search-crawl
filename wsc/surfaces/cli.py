@@ -85,6 +85,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     "Later rounds have separate allowances. Zero disables source reads.")
     pr.add_argument("--max-reads", type=int, help="Hard source read limit across all rounds, including failed reads (v2)")
     pr.add_argument("--need", action="append", dest="needs", help="Check up to 8 phrases against the text read (repeat). Does not assert meaning or change the search query.")
+    pr.add_argument("--angle", action="append", dest="angles", help="Append a public phrase to a later web search. Up to two. Shares the same read and round limits.")
     pr.add_argument("--purpose", choices=("locate", "compare", "investigate", "counterexample", "transfer", "discover"))
     pr.add_argument("--cognition", choices=("auto", "local", "off"), default="auto",
                     help="Use explicitly configured adapters, local only, or no model proposals")
@@ -279,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
                             limit=args.limit, rounds=args.rounds, max_fetch=args.max_fetch, schema_version=args.schema_version,
                             target=args.target, platform=args.platform, sources=args.sources,
                             track=args.track, recall=args.recall, purpose=args.purpose,
-                            needs=args.needs, max_reads=args.max_reads, cognition=cli_cognition(args.cognition))
+                            needs=args.needs, angles=args.angles, max_reads=args.max_reads, cognition=cli_cognition(args.cognition))
         if args.brief:
             print(render_brief(res))
         else:

@@ -63,6 +63,7 @@ class TaskSpec:
     purpose: str = "locate"
     needs: tuple[str, ...] = ()
     user_needs: tuple[str, ...] = ()
+    angles: tuple[str, ...] = ()
     pdf_page: int | None = None
 
     @property
@@ -131,6 +132,23 @@ class ResearchPlan:
                     or req.required_text or req.symbol or req.version or self.version
                     or self.origin_topic or self.standard_url or step.host or step.action == "project_index")
 
+    def _perspective(self) -> str:
+        """Only the original public topic, never an observed title or a private checklist."""
+        req, t = self.request, self.task
+        if (req.platform != "web" or req.purpose == "locate" or req.rounds < 2 or req.legacy
+                or req.manual or req.target or req.terms or self.version or self.standard_url
+                or self.work or self.origin_topic or t.catalogue or t.writer_comparison):
+            return ""
+        q = t.question
+        if req.angles:
+            return next((f"{q} {a}" for a in req.angles
+                         if not any(log["query"] == f"{q} {a}" for log in t.rounds)), "")
+        if len(t.rounds) > 1 or t.publishers or t.subjects or t.focus:
+            return ""
+        if req.purpose == "counterexample" or req.purpose in {"compare", "investigate"} and t.passages:
+            return limitation_query(q, t.statements, requested=True)
+        return ""
+
     def check_topic(self, step: Decision, fresh, result):
         """If all previews missed every cue, test one body before committing the rest."""
         t, req = self.task, self.request
@@ -183,7 +201,7 @@ class ResearchPlan:
             if task.originals and cap > 1:
                 yield from task.batches(fresh, cap - 1)
         elif not req.terms:
-            yield from task.batches(fresh, cap)
+            yield from task.batches(fresh, cap, perspective=step.action == "perspective")
         else:
             # Read one leading candidate before committing the rest of the budget.
             # Recheck between waves; failed pages consume slots just like successful ones.
@@ -439,7 +457,14 @@ class ResearchPlan:
                     and self.request.manual.routes(self.request.sites)):
                 action = "manual_routes"
             reserved = int(self.registry) + int(bool(self.request.paper_title)) + int(bool(self.request.find))
-            return Decision(action, query, self.request.budget - reserved, self.request.sites)
+            first = self.request.budget - reserved
+            ceiling = self.request.read_ceiling
+            if (action == "discover" and first > 1 and ceiling is not None
+                    and (self.request.angles or self.request.purpose == "counterexample") and self._perspective()):
+                # Keep a first read, then at most one for each explicitly requested remaining angle.
+                slots = min(self.request.rounds - 1, len(self.request.angles) or 1)
+                first = min(first, max(1, ceiling - slots))
+            return Decision(action, query, first, self.request.sites)
 
         if self.standard_url or self.version:
             return halt("identifier_checked")
@@ -565,6 +590,10 @@ class ResearchPlan:
         if (self.work or catalogue.get("criteria") or catalogue.get("phrase") or catalogue.get("more")
                 or len(catalogue.get("records", ())) > 1):
             return search("original", q)
+        if angle := self._perspective():
+            if remaining is not None and count == 1 and self.request.rounds > 2 and len(self.request.angles) == 2:
+                cap = min(cap, max(1, remaining - 1))
+            return search("perspective", angle)
         if count == 1 and task.aliases:
             return search("alias", f'"{task.aliases[0]["title"]}"')
         if count == 1 and not self.request.sites and task.publishers and self.allow_directory and logs[-1]["ok"] and (missing := task.missing_manuals()):

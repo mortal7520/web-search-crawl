@@ -381,7 +381,8 @@ def decision_note(page: dict, question: str) -> dict | None:
     return best[1] if best else None
 
 
-def limitation_query(query: str, observations: list[dict], subjects: tuple[str, ...] = ()) -> str:
+def limitation_query(query: str, observations: list[dict], subjects: tuple[str, ...] = (), *,
+                     requested: bool = False) -> str:
     """Ask once, within an existing round. No page-supplied search terms."""
     if any(t in {"AND", "OR", "NOT"} or not re.fullmatch(r"(?:site:)?\w[\w.-]*", t, re.I)
            for t in query.rstrip("?？").split()):
@@ -399,7 +400,7 @@ def limitation_query(query: str, observations: list[dict], subjects: tuple[str, 
             parts[parts.index(name)] = f'"{name}"'
             return " ".join(parts) + (" 官方文档" if re.search(r"[\u3400-\u9fff]", query) else " documentation")
         return ""
-    if not any("capability" in p for p in observations):
+    if not requested and not any("capability" in p for p in observations):
         return ""
     suffix = "限制" if re.search(r"[\u3400-\u9fff]", query) else "limitations"
     if suffix in query.lower():

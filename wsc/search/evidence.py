@@ -59,6 +59,7 @@ def iter_points(evidence):
 
 def task_view(spec: TaskSpec) -> dict:
     return dict(question=scrub_credentials(spec.question), purpose=spec.purpose, needs=list(spec.needs),
+                **({"public_angles": list(spec.angles)} if spec.angles else {}),
                 sites=list(spec.sites), platform=spec.platform, version=spec.version, target=spec.target,
                 closed_pool=bool(spec.sources), required_text=list(spec.required_text), rounds=spec.rounds,
                 first_read_limit=spec.budget, total_read_limit=spec.read_ceiling,
