@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import hashlib
 import os
 import queue
 import re
 import threading
 import time
-import urllib.parse
-from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from wsc.fetch.router import fetch
@@ -24,17 +21,18 @@ from wsc.search.bandit import BanditRouter
 from wsc.search.catalog import resolve_platform
 from wsc.search.fusion import candidate_key, fuse_and_deduplicate, preserve_title, rerank
 from wsc.search.observation import Observation, _usable, arxiv_version, verify_version
-from wsc.search.papers import first_versions, lookup_title, origin_topic, paper_title, same_title
+from wsc.search.papers import lookup_title, origin_topic, paper_title
 from wsc.search.provenance import declarations
 from wsc.search.planning import Decision, ResearchPlan, ResearchRequest, _document_query
+from wsc.search.delivery import deliver as _deliver
 from wsc.search.editions import ManualEntry
+from wsc.search.runtime import ResearchRun, _in_scope, _linked_projects as _linked_projects
 from wsc.search.planning import _derive_followup_query as _derive_followup_query  # compatibility
 from wsc.search.providers import (
     ProviderRows,
     available_tier0_providers,
     is_cjk_query,
     matches_site,
-    repository_matches,
     search_arxiv,
     search_ddgs,
     search_github,
@@ -64,16 +62,6 @@ def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
         version = "v10"
     raw = f"{version}|reports1|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-
-
-def _in_scope(url: str, sites: tuple[str, ...]) -> bool:
-    if not sites:
-        return True
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        return parsed.scheme in {"http", "https"} and matches_site(parsed.hostname or "", sites)
-    except ValueError:
-        return False
 
 
 def _source_report(rows, accepted):
@@ -383,30 +371,6 @@ def _read_candidate(url: str, timeout: float, sites: tuple[str, ...], version: s
     return page
 
 
-def _linked_projects(hits: list[dict], name: str, references: tuple[str, ...]) -> list[dict]:
-    """Only promote search results. Keep changed-owner hypotheses out of confirmed links."""
-    candidates = [h for h in hits if h.get("source") == "gh_cli" and repository_matches(h["url"], name)]
-    linked = [{**h, "repo_match": "linked_name", "repository_hint": name}
-              for h in candidates if candidate_key(h["url"]) in references]
-    if linked:
-        return linked
-    # A project may have moved. Look for a single candidate whose owner also
-    # publishes a related project in this same search. Never infer a redirect.
-    family = []
-    for hit in candidates:
-        if hit.get("is_fork"):
-            continue
-        prefix = hit["url"].rstrip("/").casefold()
-        if any(other.get("source") == "gh_cli" and not other.get("is_fork")
-               and other["url"].casefold().startswith(tuple(prefix + sep for sep in "-_."))
-               for other in hits):
-            family.append(hit)
-    if len(family) != 1:
-        return []
-    return [{**family[0], "repo_match": "same_owner_family", "repository_hint": name,
-             "unresolved_links": list(references[:3])}]
-
-
 def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
     """Execute exactly one authorised discovery route. Unknown actions fail closed."""
     scope, host = step.sites, step.host
@@ -601,44 +565,6 @@ def deep_research(
     return _execute(req, paper_reader)
 
 
-def _read_passage(plan: ResearchPlan, proof, reader, fetched: list[dict]) -> dict:
-    """Only a verified abstract can authorize the reserved document read."""
-    req, task, version = plan.request, plan.task, plan.version
-    if proof:
-        abstract = next(iter(task.originals.values()))
-        if not same_title((abstract.get("title") or "").removeprefix(f"[{version}]"), req.paper_title[0]):
-            task.matches.clear()
-            return {"ok": False, "error": "paper_title_mismatch"}
-    pdf = reader(version, req.find, req.column)
-    if not pdf.get("url") or pdf.get("error") == "paper_module_disabled":
-        return pdf
-    url = pdf["url"]
-    read = dict(url=url, input_url=url, status=pdf["status"], engine="http",
-                title=version, markdown=pdf.get("excerpt", ""))
-    fetched.append(read)
-    if pdf["ok"]:
-        key = candidate_key(url)
-        task.originals[key] = read
-        task.seen.add(key)
-        task.discovery[url] = {"sources": ["arxiv_pdf"]}
-    else:
-        read["error"] = pdf["error"]
-    return pdf
-
-
-@dataclass
-class _Run:
-    """Execution receipts for one plan. The observation owns all reads and rounds."""
-    plan: ResearchPlan
-    standard: standards.Standard | None = None
-    registry: dict | None = None
-    index: dict | None = None
-    proof: dict | None = None
-    pdf: dict | None = None
-    hits: list[dict] = field(default_factory=list)
-    error: str = ""
-
-
 def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
     binding = previous = None
     track, recall = req.track, req.recall
@@ -658,15 +584,11 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None) -> dict:
             return {"ok": True, "query": req.question, "schema_version": 2, "tracking": history.recalled(recall, previous)}
 
     run = _prepare(req)
-    while True:
-        step = run.plan.decide()
-        if step.stop:
-            return _deliver(run, step.stop, binding, previous)
-        _run_round(run, step, paper_reader)
-        run.plan.checkpoint()
+    halt = run.execute(_discover, _read_candidate, paper_reader)
+    return _deliver(run, halt, binding, previous)
 
 
-def _prepare(req: ResearchRequest) -> _Run:
+def _prepare(req: ResearchRequest) -> ResearchRun:
     """Resolve identifiers once, preserving first-round reservations and receipts."""
     q, target, platform, sites = req.search_query or req.question, req.target, req.platform, req.sites
     limit, fetch_budget, timeout = req.limit, req.budget, req.timeout
@@ -705,305 +627,4 @@ def _prepare(req: ResearchRequest) -> _Run:
                         standard_url=standard.url if standard else "",
                         locator=locator, work=work, registry=bool(registry),
                         allow_directory=is_module_enabled("search_oss"))
-    return _Run(plan, standard=standard, registry=registry, index=index, proof=proof)
-
-
-def _run_round(run: _Run, step: Decision, paper_reader: Callable | None) -> None:
-    """Execute one decision and record the entire batch before reconsidering."""
-    plan = run.plan
-    req, task = plan.request, plan.task
-    track, limit, sites, platform = req.track, req.limit, req.sites, req.platform
-    schema_version, title_query = req.schema_version, req.title_query
-    standard, proof = run.standard, run.proof
-    version, work, locator = plan.version, plan.work, plan.locator
-    ridx, cur_query, cap = len(task.rounds) + 1, step.query, step.read_limit
-    scope, host = step.sites, step.host
-    reuse = step.action == "remaining"
-    if host or step.action == "conditions":
-        task.probe = cur_query
-    if step.action == "paper_directory":
-        sres = {"ok": False, "error": proof["error"], "sources": ["datacite"],
-                "stop_reason": "unresolved_title"}
-    else:
-        sres = _discover(plan, step, fresh=bool(track))
-    s_ok = bool(sres.get("ok"))
-    s_err = str(sres.get("error") or "")
-    if not s_ok and s_err:
-        run.error = s_err
-    hits = list(sres.get("results") or []) if s_ok else []
-    if step.linked_name:
-        hits = _linked_projects(hits, step.linked_name, step.references)
-    if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
-        # A provider can ignore phrase matching. Keep the original pool
-        # available rather than spending a read on an unrelated page.
-        alias = task.aliases[0]["title"].casefold()
-        hits = [h for h in hits if alias in
-                f"{h.get('title', '')} {h.get('snippet', '')} {urllib.parse.unquote(h.get('url') or '')}".casefold()]
-    if req.sites:
-        hits = [hit for hit in hits if _in_scope(hit.get("url", ""), req.sites)]
-    run.hits.extend(hits)
-    ranks = {}
-    if plan.origin_topic:
-        hits = first_versions(hits)
-        ranks = {h["url"]: h["result_rank"] for h in hits}
-    if (step.action == "discover" and req.platform == "web" and not req.legacy and not req.target
-            and not req.sources and not req.terms and not req.sites and cap > 0):
-        reordered = standards.text_edition(task.question, hits)
-        if reordered is not hits:
-            ranks = {str(hit.get("url")): i for i, hit in enumerate(hits, 1)}
-            ranks[reordered[0]["url"]] = ranks[reordered[0]["edition_of"]]
-            hits = reordered
-    fresh = []
-    for rank, hit in enumerate(hits, 1):
-        url = str(hit.get("url") or "")
-        if url and _in_scope(url, scope) and (not host or any(directory.manual(url, h) for h in scope)):
-            if hit.get("also_seen_at"):
-                hit = {**hit, "also_seen_at": [u for u in hit["also_seen_at"]
-                                               if isinstance(u, str) and _in_scope(u, scope)
-                                               and (not host or directory.manual(u, host))]}
-            task.offer(hit, cur_query, ranks.get(url, rank), ridx)
-            if ranks and (plan.origin_topic or rank == 1):
-                task.discovery[url]["edition_of"] = hit["edition_of"]
-            if req.terms and not req.sources:
-                sample = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"[:2048]
-                hints = [term for term in req.terms if term in sample]
-                if hints:
-                    task.discovery[url]["term_hints"] = hints
-            if req.document and not req.sources and plan.document_path(url):
-                task.discovery[url]["document_hint"] = True
-            if host and sres.get("stop_reason") == "reference_index":
-                task.discovery[url].update({k: hit[k] for k in ("reference", "shared_heading") if k in hit})
-            fresh.append(url)
-    if s_ok and sres.get("_pool") and not plan.origin_topic:
-        for entry in sres["_pool"]:
-            if _in_scope(entry["url"], scope):
-                task.retain(entry, cur_query, ridx, document=plan.document_path(entry["url"]))
-    task.reconsider()
-    hit_count = len(task.remaining()) if reuse else len(hits)
-    fetched = []
-    if sres.get("_pool"):
-        cap = min(cap, limit)
-    deadline = time.monotonic() + req.timeout
-    selections = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        for to_fetch in plan.batches(step, fresh, cap):
-            if not to_fetch:
-                break
-            if (req.terms or req.manual) and not req.sources:
-                selections.append([{"rank": task.discovery[u]["rank"],
-                                    "discovered": task.discovery[u]["round"],
-                                    "reason": task.discovery[u].get("reason", "ranking"),
-                                    "sought": task.discovery[u].get("sought", [])} for u in to_fetch])
-            allowance = req.timeout if not fetched else max(0.0, deadline - time.monotonic())
-            def read_scope(url):
-                return next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
-
-            pages = ex.map(lambda url: _read_candidate(url, allowance, read_scope(url),
-                                                       url.rsplit("/", 1)[-1] if plan.origin_topic else version,
-                                                       platform, title_query,
-                                                       provenance=int(schema_version) > 1,
-                                                       work=work if url == locator else "",
-                                                       fresh=bool(track), exact=bool(req.strict_host or standard or host and url in fresh)), to_fetch)
-            for requested, page in zip(to_fetch, pages, strict=True):
-                if int(schema_version) > 1:
-                    page["input_url"] = requested
-                    if standard and _usable(page):
-                        point = standard.locate(page["markdown"])
-                        if "error" in point:
-                            page["error"] = point["error"]
-                        else:
-                            task.observe(page, section=point)
-                    elif _usable(page):
-                        task.observe(page, version, manual=req.manual)
-                fetched.append(page)
-            task.reconsider()
-            # Do not start another wave after exhausting the original
-            # timeout. The unchosen sources remain visible as unread.
-            if deadline - time.monotonic() < 1:
-                break
-    if sres.get("stop_reason") == "work_locator" and not task.aliases:
-        s_ok = False
-        run.error = s_err = next((p.get("error") or "unreadable_work" for p in fetched
-                                        if p["input_url"] == locator),
-                                       "work_locator_unread")
-    if version and not task.originals:
-        s_ok = False
-        run.error = s_err = (fetched[0].get("error") or "unreadable_version") if fetched else "no_fetch_budget"
-    if req.find:
-        run.pdf = pdf = _read_passage(plan, proof, paper_reader, fetched) if s_ok and task.matches else None
-        if proof:
-            fetched.insert(0, dict(url=proof["registry"], input_url=proof["registry"], engine="http",
-                                   status=proof["status"], markdown="", verified_metadata="error" not in proof,
-                                   error=proof.get("error", "")))
-        if s_ok and not (pdf and pdf["ok"]):
-            s_ok = False
-            run.error = s_err = pdf["error"] if pdf else "unverified_version"
-    task.finish_round({
-        "round": ridx,
-        "action": step.action,
-        "read_limit": req.budget if ridx == 1 else step.read_limit,
-        **({"selections": selections} if selections else {}),
-        "query": cur_query,
-        "ok": s_ok,
-        "error": s_err,
-        "sources": sres.get("sources") or [],
-        **({"directory_status": sres["directory_status"]} if "directory_status" in sres else {}),
-        "hits": hit_count,
-        **({"candidates": sres["candidates"]} if "candidates" in sres else {}),
-        "reused": reuse,
-        "pending_sources": sres.get("pending_sources", []),
-        **({"source_reports": sres["source_reports"], "cached": bool(sres.get("cached"))}
-           if "source_reports" in sres else {}),
-        "stop_reason": sres.get("stop_reason", ""),
-    }, hits, [run.index, *fetched] if ridx == 1 and run.index is not None else fetched)
-
-
-def _deliver(run: _Run, halt: str, binding, previous) -> dict:
-    """Assemble both output schemas from the stopped plan without fetching more pages."""
-    plan = run.plan
-    task, req = plan.task, plan.request
-    q, catalogue = task.question, task.catalogue
-    version, locator = plan.version, plan.locator
-    standard, registry, proof, pdf = run.standard, run.registry, run.proof, run.pdf
-    limit, fetch_budget, schema_version = req.limit, req.budget, req.schema_version
-    target, track, sources = req.target, req.track, req.sources or None
-    any_round_ok = any(r["ok"] for r in task.rounds)
-    evidence = task.summary(version, fetch_budget) if int(schema_version) > 1 else {}
-    if evidence:
-        evidence["halt"] = halt
-    if registry:
-        evidence["registry"] = registry
-        if "error" in registry:
-            evidence["gaps"].append("unverified_reference")
-    if standard:
-        if not task.originals:
-            evidence["gaps"].append("section_unverified")
-        else:
-            evidence["direct"] = [{"url": standard.url, "basis": "rfc_section"}]
-            if task.passages[0]["partial"]:
-                evidence["gaps"].append("section_partial")
-    if sources is not None and len(sources) > 1 and len(task.originals) < 2:
-        evidence["gaps"].append("insufficient_comparable_sources")
-    if locator and task.aliases:
-        evidence["gaps"].append("identity_unverified")
-        if catalogue.get("error") == "title_not_resolved":
-            from wsc.search.catalogue import lookup
-
-            catalogue = lookup(q, limit, title_leads=task.aliases)
-    if catalogue:
-        evidence["catalogue"] = catalogue
-        if catalogue.get("error"):
-            code = catalogue["error"]
-            evidence["gaps"].append(code if code in {"title_not_resolved", "no_catalogue_record"}
-                                    else "catalogue_unavailable")
-        elif catalogue.get("counts"):
-            if not catalogue["counts"]["match"]:
-                evidence["gaps"].append("no_verified_catalogue_match")
-            elif catalogue["counts"]["match"] > 1:
-                evidence["gaps"].append("ambiguous_catalogue_records")
-            if catalogue["counts"]["unknown"]:
-                evidence["gaps"].append("unverified_catalogue_records")
-        elif catalogue.get("more") or len(catalogue["records"]) > 1:
-            evidence["gaps"].append("ambiguous_catalogue_records")
-    if proof:
-        evidence["paper_lookup"] = proof
-        if "error" in proof or run.error == "paper_title_mismatch":
-            evidence["gaps"].append(run.error)
-            evidence["stop"] = run.error
-    if pdf and pdf.get("error") != "paper_title_mismatch":
-        evidence["pdf"] = pdf
-        if pdf["ok"]:
-            evidence["stop"] = "pdf_passage_found"
-        else:
-            evidence["gaps"].append("pdf_passage_unverified")
-            evidence["stop"] = "pdf_passage_unverified"
-        if pdf.get("truncated") or pdf.get("empty_pages"):
-            evidence["gaps"].append("pdf_partial")
-    if evidence:
-        evidence["assessment"] = plan.assess(evidence)
-        if req.manual:
-            support = evidence["assessment"]["supported_by"]
-            evidence["direct"] = [{"url": u, "basis": "manual_entry"} for u in support]
-            task.rounds[-1]["progress"] = evidence["assessment"]["status"]
-        if req.required_text and (req.symbol or target):
-            support = evidence["assessment"]["supported_by"]
-            evidence["direct"] = [d for d in evidence["direct"] if d["url"] in support]
-            if target and not support and evidence["stop"] == "name_matched":
-                evidence["stop"] = "target_terms_missing"
-        if req.find or req.terms or plan.origin_topic or "writer_limits" in evidence:
-            task.rounds[-1]["progress"] = evidence["assessment"]["status"]
-    tracking = {}
-    if track:
-        from wsc.search import history
-
-        try:
-            tracking = history.record(binding, previous, task.originals, evidence)
-        except (ValueError, OSError):
-            tracking = {"error": "receipt_write_failed"}
-    for page in task.readings:
-        body = page.get("markdown") or ""
-        page["markdown"] = body[:6000] if body[:6000].strip() else body.lstrip()[:6000]
-
-    if int(schema_version) <= 1:
-        out_v1: dict[str, Any] = {
-            "ok": any_round_ok,
-            "schema_version": 1,
-            "query": q,
-            "search": {"count": len(run.hits), "results": run.hits[:limit]},
-            "fetched": task.readings,
-        }
-        if not any_round_ok:
-            out_v1["error"] = run.error or "all search rounds failed"
-        return out_v1
-
-    citations = [
-        {
-            "index": i,
-            "url": p.get("url"),
-            "input_url": p["input_url"],
-            "discovery": task.discovery[p["input_url"]],
-            "title": p.get("title"),
-            "engine": p.get("engine"),
-            "status": p.get("status"),
-            "chars": len(p.get("markdown") or ""),
-            "archive_ref": p.get("body_sha") or (p.get("meta") or {}).get("archive_ref", ""),
-        }
-        for i, p in enumerate(task.originals.values(), 1)
-    ]
-    out_v2: dict[str, Any] = {
-        "ok": any_round_ok or bool(catalogue.get("counts", {}).get("match", catalogue.get("records"))),
-        "schema_version": 2,
-        "query": req.question,
-        "rounds": task.rounds,
-        "evidence": evidence,
-        "citations": citations,
-        "failed_fetches": task.failures,
-        "fetched": task.readings,
-        "search_hits": run.hits[: limit * 2],
-    }
-    if proof and "error" in proof:
-        out_v2["paper_lookup"] = proof  # v2 callers predating round accounting
-    if standard and not citations:
-        out_v2.update(ok=False, error="section_unverified")
-    elif sources is not None and not citations:
-        out_v2.update(ok=False, error="no_readable_sources")
-    elif task.unmatched and not citations:
-        out_v2.update(ok=False, error="topic_unverified")
-    elif not out_v2["ok"]:
-        out_v2["error"] = run.error or "all search rounds failed"
-    elif locator and not citations:
-        out_v2.update(ok=False, error="no_readable_sources")
-    elif target and not task.matches:
-        out_v2.update(ok=False, error="target_not_found")
-    elif req.manual and not evidence["assessment"]["supported_by"]:
-        out_v2.update(ok=False, error="manual_entry_missing")
-    elif plan.origin_topic and not evidence.get("proposals"):
-        out_v2.update(ok=False, error="proposal_unverified")
-    elif req.required_text and (req.symbol or target) and not evidence["assessment"]["supported_by"]:
-        out_v2.update(ok=False, error="signature_missing" if req.symbol else "target_terms_missing")
-    if track:
-        out_v2["tracking"] = tracking
-        if tracking.get("error"):
-            out_v2["ok"] = False
-            out_v2.setdefault("error", tracking["error"])
-    return out_v2
+    return ResearchRun(plan, standard=standard, registry=registry, index=index, proof=proof)
