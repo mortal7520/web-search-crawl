@@ -23,6 +23,8 @@ def test_bounded_text_positions_discretionary_breaks_and_literal_query():
     hit, = result["matches"]
     assert raw[hit["start"]:hit["end"]] == "Temp\x02late  [v.1]"
     assert result["markdown"].endswith(raw)
+    assert result["markdown"][hit["rendered_start"]:hit["rendered_end"]] == raw
+    assert hit["excerpt_sha256"] == hit["text_sha256"]
     assert not locate([_sheet(raw)], "Template [vX1]", None, "full")["ok"]
     assert not locate([_sheet(raw)], "template [v.1]", None, "full")["ok"]
     assert locate([_sheet(raw)], "乙。", None, "full")["ok"]
@@ -40,6 +42,8 @@ def test_partial_coverage_and_empty_text_never_claim_absence():
         assert locate(pages, "needle", number, "full")["error"] == "page_out_of_range"
     repeated = locate([_sheet("paper " * 10)], "paper", 1, "full")
     assert len(repeated["matches"]) == 8 and repeated["truncated"]
+    for hit in repeated["matches"]:
+        assert repeated["markdown"][hit["rendered_start"]:hit["rendered_end"]] == "paper " * 10
     with pytest.raises(ValueError):
         locate(pages, " ", 1, "full")
 

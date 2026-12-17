@@ -1,4 +1,4 @@
-"""Read one pinned arXiv PDF via the ordinary public HTTP and WARC policy."""
+"""Read a pinned arXiv version or an explicit public PDF under the same HTTP and WARC policy."""
 from __future__ import annotations
 
 import hashlib
@@ -19,14 +19,22 @@ _MAX_SIZE = 8 * 1024 * 1024
 def read_paper(version, phrase, column):
     if not re.fullmatch(r"[0-9]{4}\.[0-9]{4,5}v[1-9][0-9]{0,5}", version):
         return {"ok": False, "error": "invalid_paper_version"}
-    url = f"https://arxiv.org/pdf/{version}"
+    return _read_pdf(f"https://arxiv.org/pdf/{version}", phrase, column, version=version)
+
+
+def read_pdf(url, phrase, column, *, page=None, timeout=20):
+    return _read_pdf(url, phrase, column, page=page, timeout=timeout)
+
+
+def _read_pdf(url, phrase, column, *, version="", page=None, timeout=20):
+    """The caller supplies a validated public URL, never a local path or a search result."""
     info = {"ok": False, "url": url, "version": version, "status": 0}
     if not all(is_module_enabled(m) for m in ("doc_rust", "warc_io", "http_wreq")):
         return {**info, "error": "paper_module_disabled"}
     try:
         with TemporaryDirectory(prefix="wsc-paper-") as tmp:
             archive = Path(tmp) / "source.warc"
-            response = fetch(url, engine="http", respect_robots=True, exact_url=True, timeout=20,
+            response = fetch(url, engine="http", respect_robots=True, exact_url=True, timeout=min(timeout, 20),
                              headers={"Accept": "application/pdf"}, archive=False, use_cache=False,
                              record_warc=archive)
             info["status"] = response.status
@@ -50,18 +58,23 @@ def read_paper(version, phrase, column):
                 return {**info, "error": "invalid_or_oversize_pdf"}
             path = Path(tmp) / "paper.pdf"
             path.write_bytes(raw)
-            stamp = convert_document(path, find="arXiv:" + version, page=1)
-            if not stamp.get("ok") or not re.search(
-                    r"(?m)^arXiv:" + re.escape(version) + r"(?=\s)", stamp["markdown"]):
-                return {**info, "error": "unverified_pdf_version"}
-            info.update(sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw), verified=True)
-            result = convert_document(path, find=phrase, column=column)
+            if version:
+                stamp = convert_document(path, find="arXiv:" + version, page=1)
+                if not stamp.get("ok") or not re.search(
+                        r"(?m)^arXiv:" + re.escape(version) + r"(?=\s)", stamp["markdown"]):
+                    return {**info, "error": "unverified_pdf_version"}
+            info.update(sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw), verified=bool(version),
+                        file_verified=True, requested_page=page)
+            result = convert_document(path, find=phrase, column=column, page=page)
             if not result["ok"]:
                 return {**info, "error": result["error"], "empty_pages": result.get("empty_pages", []),
                         "truncated": result.get("truncated", False)}
+            # Changing even one earlier character destroys the offset mapping.
+            if scrub_credentials(result["markdown"]) != result["markdown"]:
+                return {**info, "error": "pdf_excerpt_redacted"}
             return {**info, "ok": True, "matches": result["matches"], "total_pages": result["total_pages"],
                     "reading": result.get("reading", {}),
                     "empty_pages": result["empty_pages"], "truncated": result["truncated"],
-                    "excerpt": scrub_credentials(result["markdown"])}
+                    "excerpt": result["markdown"]}
     except (OSError, ValueError, StopIteration, TimeoutError):
         return {**info, "error": "pdf_processing_failed"}

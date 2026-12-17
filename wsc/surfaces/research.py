@@ -11,9 +11,11 @@ from wsc.search.cognition import Cognition, SHAPES
 from wsc.search.deep_research import deep_research
 
 
-def _read_paper(version, phrase, column):
-    from wsc.store.paper import read_paper
+def _read_paper(version, phrase, column, *, source=None, page=None, timeout=20):
+    from wsc.store.paper import read_paper, read_pdf
 
+    if source:
+        return read_pdf(source, phrase, column, page=page, timeout=timeout)
     return read_paper(version, phrase, column)
 
 

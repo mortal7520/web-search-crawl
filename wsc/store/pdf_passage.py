@@ -95,9 +95,16 @@ def locate(doc: Any, query: str, page: int | None, column: str) -> dict[str, Any
             lo, hi = max(0, start - 96), min(len(raw), end + 384)
             if end - start > 1024:
                 return {"ok": False, "error": "excessive_match_span", "page": number}
+            header = f"<!-- Page {number} ({column}) -->\n"
+            excerpt = raw[lo:hi]
+            # Keep the projection and the original coordinate system distinct.
+            # No downstream parser has to guess where page markers end.
+            rendered = sum(len(s) + 2 for s in snippets) + len(header)
             hits.append({"page": number, "column": column, "start": start, "end": end,
+                         "rendered_start": rendered, "rendered_end": rendered + len(excerpt),
+                         "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
                          "excerpt_start": lo, "excerpt_end": hi, "text_sha256": digest})
-            snippets.append(f"<!-- Page {number} ({column}) -->\n{raw[lo:hi]}")
+            snippets.append(header + excerpt)
             for role, a, b, marker in _reading_cues(raw, start, end, lo, hi):
                 paths.setdefault(role, []).append(dict(match=len(hits)-1, start=a, end=b, marker=marker))
         if capped:
