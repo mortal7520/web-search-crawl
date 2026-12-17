@@ -6,7 +6,7 @@ import re
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from wsc.kernel.net_guard import scrub_credentials
+from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.search.aliases import compare_titles, identifiers
 from wsc.search.brief import _terms, passage
 from wsc.search.comparison import compare_sources
@@ -14,6 +14,7 @@ from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
 from wsc.search.qualifications import compare_statements, comparison_subjects, side_by_side, statements
+from wsc.search.sections import topic_terms
 
 
 def arxiv_version(query: str) -> str:
@@ -72,6 +73,12 @@ class Observation:
         self.landings: dict[str, dict] = {}
         self.matches: list[str] = []
         self.attempted: set[str] = set()
+        self.topic = (topic_terms(query) if platform == "web" and not target and not self.catalogue.get('records')
+                      and not self.catalogue.get("criteria")
+                      and not re.search(r"(?:^|\s)(?:-|NOT\s|OR\s)", query) else set())
+        self.hints: dict[str, set[str]] = {}
+        self.excerpts: dict[str, set[str]] = {}
+        self.probes: dict[str, list[str]] = {}
         self.context: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _matches(self, url: str, title: str) -> bool:
@@ -87,6 +94,9 @@ class Observation:
         sources = hit.get("sources") or ([hit["source"]] if hit.get("source") else [])
         eligible = url in self.discovery and url not in self.deferred
         self.discovery.setdefault(url, {"query": query, "rank": rank, "round": turn, "sources": sources})
+        if len(self.topic) > 1:
+            sample = f"{hit.get('title') or ''} {hit.get('snippet') or ''}"
+            self.hints[url] = self.topic.intersection(_terms(sample[:2048]))
         if hit.get("directory"):
             self.discovery[url].update(directory=hit["directory"], entry=hit["entry"])
         if self.platform == "github" and hit.get("repo_match"):
@@ -128,6 +138,28 @@ class Observation:
 
     def remaining(self) -> list[str]:
         return [u for u in self.discovery if candidate_key(u) not in self.seen and u not in self.deferred]
+
+    def _lead(self, pending) -> tuple[str, list[str]] | None:
+        """Prefer additional query coverage, anchored in what we already read."""
+        covered = set().union(*self.excerpts.values())
+        if not covered or self.topic <= covered:
+            return None
+        best = None
+        score = (0, 0, False)
+        for url in pending:
+            hint = self.hints.get(url)
+            if not hint or not hint & covered or candidate_key(url) in self.seen:
+                continue
+            gain = hint - covered
+            rank = len(gain), len(hint & covered), bool(set(self.discovery[url]["sources"]) - self.attempted)
+            if gain and rank > score:
+                try:
+                    if scrub_credentials(url) != url or validate_public_url(url, resolve_dns=False)[0] != url:
+                        continue
+                except ValueError:
+                    continue
+                best, score = (url, sorted(gain)), rank
+        return best
 
     def batches(self, fresh: list[str], cap: int):
         """Keep the last choice open only when there is competition for it."""
@@ -198,6 +230,10 @@ class Observation:
             record = next((u for u in pending if u in self.records), None)
             if record:
                 take(record, "numbered_record_candidate")
+        if reserved and not chosen and cap and (lead := self._lead(pending)):
+            url, terms_to_check = lead
+            take(url, "uncovered_terms")
+            self.probes[url] = terms_to_check
         # Keep ranking order except for the last slot when earlier reads
         # all come from the same providers. This is a lead, not proof.
         for url in pending:
@@ -236,6 +272,10 @@ class Observation:
             self.passage_errors.append({"url": url, "reason": selected["error"]})
         elif selected:
             self.passages.append({"url": url, **selected})
+            if self.topic:
+                # Match displayed Markdown excerpts only, not search snippets or headings.
+                extra = selected.get("additional", {}).get("excerpt", "")
+                self.excerpts[requested] = self.topic.intersection(_terms(selected["excerpt"] + "\n" + extra))
         if (not version and self.platform in {"web", "supplied"} and not self.target
                 and not self.catalogue.get("records") and not (selected or {}).get("error")):
             # A named object's chapter includes its sibling subsections.
@@ -351,6 +391,14 @@ class Observation:
                                 "basis": "page_link", **proof})
         evidence["discoveries"] = discoveries
         evidence["passages"] = self.passages
+        lead = self._lead(unread)
+        if self.probes or lead:
+            checks = [{"input_url": u, "sought": words,
+                       "found": sorted(self.excerpts.get(u, set()).intersection(words))}
+                      for u, words in self.probes.items()]
+            evidence["coverage"] = {"checks": checks, "basis": "excerpt_terms"}
+            if lead:
+                evidence["coverage"]["next"] = {"url": lead[0], "terms": lead[1]}
         if self.subjects:
             rows = side_by_side(self.statements, self.subjects)
             if self.statements:

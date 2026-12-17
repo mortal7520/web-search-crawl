@@ -24,6 +24,12 @@ def terms(text: str) -> list[str]:
     return tokens
 
 
+def topic_terms(query: str) -> set[str]:
+    """Literal cues for reading priority, not a parser for hard constraints."""
+    text = re.sub(r"(?:^|\s)site:\S+", " ", query, flags=re.I)
+    return set(list(dict.fromkeys(terms(text[:512])))[:32]) - _STOP
+
+
 def _visible(parser, raw, heading=False):
     if not any(c in raw for c in "[<!"):
         return raw

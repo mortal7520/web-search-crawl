@@ -201,6 +201,19 @@ def render_brief(result: dict[str, Any]) -> str:
              f"读到 {len(citations)} 个不同落点，{len(failed)} 次读取失败，{len(evidence['unread'])} 条未读。"]
     if tracking:
         lines += ["", *_history_lines(tracking)]
+    if coverage := evidence.get("coverage"):
+        lines += ["", "补查线索（仅匹配节选字词，可能含标记，含义待核）"]
+        refs = {c["input_url"]: c["index"] for c in citations}
+        for check in coverage["checks"]:
+            url = check["input_url"]
+            ref = f"[{refs[url]}]" if url in refs else _clean(url)
+            if check["found"]:
+                lines.append(f"{ref} 补到  " + "、".join(check["found"]))
+            if absent := [w for w in check["sought"] if w not in check["found"]]:
+                lines.append(f"{ref} 未能从节选核实  " + "、".join(absent))
+        if lead := coverage.get("next"):
+            lines.append("下一条可查  " + "、".join(lead["terms"]) + "（搜索结果提示，尚未读取）")
+            lines.append(_clean(lead["url"]))
     check = evidence.get("applicability")
     if evidence.get("options"):
         lines += ["", "分项核对（按原文提到的名称归组，适用场景待核）"]
