@@ -99,7 +99,7 @@ def deliver(run: ResearchRun, halt: str, binding=None, previous=None) -> dict:
         from wsc.search import history
 
         try:
-            tracking = history.record(binding, previous, task.originals, evidence)
+            tracking = history.record(binding, previous, task.originals, evidence, run.result)
         except (ValueError, OSError):
             tracking = {"error": "receipt_write_failed"}
     previews = []

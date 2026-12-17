@@ -92,9 +92,10 @@ def valid(method, value) -> bool:
             and type(v["inferred"]) is bool for v in value))
     if method != "synthesize_delta" or type(value) is not dict or value.keys() != SHAPES[method].keys():
         return False
-    return (_rows(value["reviews"], 24, SHAPES[method]["reviews"][0].keys(), ("mismatch",))
+    return (_rows(value["reviews"], 24, SHAPES[method]["reviews"][0].keys(), ("mismatch", "effective_period"))
             and _rows(value["findings"], 6, SHAPES[method]["findings"][0].keys(), ("connection",))
             and all(text(r["claim_id"], 12) and type(r["applies"]) is bool
+                    and ("effective_period" not in r or text(r["effective_period"], 160))
                     and ("mismatch" not in r or (not r["applies"]
                          and r["mismatch"] in ("different_version", "different_context", "unresolved")))
                     and r["entailment"] in ("supported", "contradicted", "unknown")

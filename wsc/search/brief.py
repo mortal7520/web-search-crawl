@@ -188,6 +188,20 @@ def _history_lines(record: dict) -> list[str]:
                 lines.append("本次支持判断的出处有变化，请对照两次原文。")
                 lines.append("上次  " + "、".join(map(_clean, old)))
                 lines.append("本次  " + "、".join(map(_clean, sources)))
+    recheck = {"not_observed": "这次未读到，不能据此推翻旧判断",
+               "passage_missing": "本次提取中未找到原句", "context_changed": "正文有变化，旧原句仍在"}
+    if rows := record.get("recheck"):
+        changed = [p for p in rows if p["needs_review"]]
+        if not changed:
+            lines.append("所跟踪的原文未变，未重新判断其含义。")
+        for p in changed:
+            role = {"main": "主证据", "additional": "补充证据", "requires": "前提",
+                    "boundary": "限制", "criterion": "条件原文"}[p["role"]]
+            lines += [f"待复核  {p['item']} {role}  {recheck[p['state']]}",
+                      f"  旧证据  {p['observed_at']}  {_clean(p['url'])}  字符 {p['start']}–{p['end']}",
+                      "  " + _clean(p["excerpt"])]
+            if period := p.get("effective_period"):
+                lines.append("  原句中的适用期（待核）  " + _clean(period["excerpt"]))
     labels = {"baseline": "首次记录", "added": "新增来源", "saved": "当时的来源",
               "same": "正文与节选相同", "selection_changed": "正文相同，选取的证据有变化",
               "not_observed": "这次未读到，不能据此推翻旧证据",
@@ -709,11 +723,11 @@ def _research_lines(report):
     if report.get("criteria"):
         lines.append("逐项回查（只核对文字，不据此判定条件成立）")
         anchors = {a["anchor_id"]: a for a in report["anchors"]}
-        for check in report["criteria"]:
+        for n, check in enumerate(report["criteria"], 1):
             label = {"located": "找到字句", "related": "仅有相关片段", "link_only": "仅链接文字",
                      "missing": "已读范围未找到"}[check["state"]]
             where = "限定片段" if check["scope"] == "selected_passages" else "已读材料"
-            who = "建议核对" if check["origin"] == "proposal" else "指定"
+            who = "建议核对" if check["origin"] == "proposal" else f"N{n}  指定"
             lines.append(f"{who}  {_clean(check['term'])}  {label}（{where}）")
             keys = [*check["anchors"], *check.get("nearby", ())]
             for key in keys if report.get("matrix") else keys[:2]:
@@ -742,15 +756,17 @@ def _research_lines(report):
         who = labels.get(c.get("judged_by"), "未审")
         lines += [f"{c['claim_id']}  {who} · {label}  {_clean(c['statement'])}",
                   f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['quote'])}"]
+        if period := c.get("effective_period"):
+            lines.append("原句中的适用期（待核）  " + _clean(period["excerpt"]))
         if c.get("judgment"):
             lines.append(_clean(c["judgment"]))
     for contrast in report.get("contrasts", ()):
         reason = {"conflicted": "同一判断有相反证据", "different_version": "对象版本不同",
                   "different_context": "适用场景不同", "scope_unresolved": "可比性待核"}
         lines.append(f"{contrast['support']} ↔ {contrast['challenge']}  {reason[contrast['state']]}")
-    for change in report["findings"]:
+    for i, change in enumerate(report["findings"], 1):
         name = "原文深挖" if change["kind"] == "original_detail" else "独立增量"
-        lines += [f"{name}（推断）  {change['main']} + {change['additional']}",
+        lines += [f"D{i}  {name}（推断）  {change['main']} + {change['additional']}",
                   _clean(change["before"]) + " → " + _clean(change["changes_decision"])]
         if link := change.get("connection"):
             kind = {"transfer": "可借用的机制", "bridge": "共同线索", "combination": "组合方式"}

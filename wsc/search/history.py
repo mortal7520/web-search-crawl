@@ -82,10 +82,62 @@ def _changes(previous, pages, originals):
                "new_conditions": sorted(added - {""}), "new_general_condition": "" in added}
 
 
-def record(binding, previous, originals, evidence):
+def _basis(result, pages, now):
+    """Only source spans and local handles. No question, model prose or user checklist text."""
+    if result is None:
+        return
+
+    def span(point):
+        key = _digest(result.graph.artifacts[point["citation"]]["url"])
+        item = pages[key]
+        return dict(source=key, url=item["url"], sha256=item["sha256"], observed_at=now,
+                    start=point["start"], end=point["end"], excerpt=point.get("quote") or point["excerpt"],
+                    effective_period=point.get("effective_period"))
+
+    for i, finding in enumerate(result.findings, 1):
+        roles = {k: finding[k] for k in ("main", "additional")}
+        link = finding.get("connection", {})
+        roles.update((k, link[k]) for k in ("requires", "boundary") if link.get(k))
+        for role, claim in roles.items():
+            yield dict(item=f"D{i}", role=role, claim=claim, **span(result.graph.claims[claim]))
+    for i, term in enumerate(result.spec.user_needs, 1):
+        point = next((c for c in result.criteria if c["term"] == term and c["state"] == "located"), None)
+        if point:
+            for ref in point["anchors"]:
+                yield dict(item=f"N{i}", role="criterion", **span(result.graph.anchors[ref]))
+
+
+def _recheck(basis, pages, originals):
+    """A changed extraction is a reason to inspect, not a new semantic judgment."""
+    bodies = {_digest(p["url"]): p["markdown"] for p in originals.values()}
+    for row in basis:
+        key = row["source"]
+        page = pages.get(key)
+        if not page:
+            state = "not_observed"
+        elif row["sha256"] == page["sha256"]:
+            state = "unchanged"
+        elif row["excerpt"] in bodies[key]:
+            state = "context_changed"
+        else:
+            state = "passage_missing"
+        yield dict(**row, state=state, needs_review=state != "unchanged")
+
+
+def record(binding, previous, originals, evidence, result=None):
     pages = _pages(originals, evidence)
     snapshot = {**binding, "time": datetime.now(timezone.utc).isoformat(),
                 "pages": pages, "gaps": evidence["gaps"][:]}
+    basis = previous.get("basis", [])
+    fresh = list(_basis(result, pages, snapshot["time"]))
+    # A later deterministic or blocked run cannot silently erase the last
+    # reviewed decision. Replace decisions only as a set (receipt-local IDs).
+    # Keep the first located span(s) per explicit criterion for later comparison.
+    known = {p["item"] for p in basis}
+    if any(p["item"].startswith("D") for p in fresh):
+        known = {k for k in known if k.startswith("N")}
+    snapshot["basis"] = [p for p in basis if p["item"] in known] + [p for p in fresh if p["item"] not in known]
+    snapshot["recheck"] = list(_recheck(basis, pages, originals))
     # Store only the evidence boundary, never the search text or an unredacted URL.
     if state := evidence.get("assessment"):
         snapshot["outcome"] = {
@@ -99,11 +151,13 @@ def record(binding, previous, originals, evidence):
     return {"ref": ref, "previous": binding["previous"], "time": snapshot["time"],
             "outcome": snapshot.get("outcome"), "previous_outcome": previous.get("outcome"),
             "previous_time": previous.get("time"), "changes": list(_changes(previous, pages, originals)),
-            "previous_gaps": previous.get("gaps", []), "gaps": snapshot["gaps"]}
+            "previous_gaps": previous.get("gaps", []), "gaps": snapshot["gaps"],
+            "basis": snapshot["basis"], "recheck": snapshot["recheck"]}
 
 
 def recalled(ref, snapshot):
     return {"ref": ref, "previous": snapshot["previous"], "time": snapshot["time"],
             "outcome": snapshot.get("outcome"),
             "gaps": snapshot["gaps"], "recalled": True,
+            "basis": snapshot.get("basis", []), "recheck": snapshot.get("recheck", []),
             "changes": [{"state": "saved", "after": row} for row in snapshot["pages"].values()]}

@@ -233,6 +233,15 @@ class ResearchResult:
                          version_condition="applies" if review["applies"] else review.get("mismatch", "unresolved"))
             if not review["applies"] or claim["inferred"] or claim["relation"] == "unknown":
                 continue
+            period = review.get("effective_period")
+            if period and claim["entailment"] == "supported":
+                i = claim["quote"].find(period)
+                if i >= 0 and claim["quote"].find(period, i + 1) < 0:
+                    start = claim["start"] + i
+                    claim["effective_period"] = dict(excerpt=period, start=start, end=start + len(period),
+                                                       basis="proposed_from_quote")
+                else:
+                    self.rejected += 1
             if (claim["origin"] == "secondary" and claim["entailment"] == "supported"
                     and claim["relation"] == "supports"):
                 claim["state"] = "observed_secondary"
@@ -326,6 +335,8 @@ class ResearchResult:
                 "gaps": self.evidence["gaps"], "criteria": self.criteria, "basis": "anchors_only",
                 "relations": self.graph.relations, "independence": "unverified",
                 "optional_review_field": "When applies=false, mismatch=different_version|different_context|unresolved",
+                "optional_effective_period": ("A review may add effective_period only as a literal, unique "
+                                              "validity phrase inside that claim's quote. Omit if unknown."),
                 "optional_finding_field": {"connection": {
                     "kind": "transfer|combination|bridge", "shared": "mechanism or exact shared bridge phrase",
                     "requires": "C3", "boundary": "C4", "risk": "what could fail, or integration cost"}},
