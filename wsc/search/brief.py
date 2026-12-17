@@ -237,6 +237,12 @@ def render_brief(result: dict[str, Any]) -> str:
                                  f"{_clean(part['excerpt'])}")
             if not row.get("qualification"):
                 lines.append("  未定位到该项的限制或前提。")
+    if evidence.get("aligned_items"):
+        lines += ["", "两处原文怎样描述同一条目（仅按名称和主题词对照）"]
+        for pair in evidence["aligned_items"]:
+            lines.append(_clean(pair["label"]))
+            for p in pair["passages"]:
+                lines.append(f"  [{by_url[p['url']]}] 字符 {p['start']}–{p['end']}  {_clean(p['excerpt'])}")
     if evidence.get("other_scenarios"):
         lines += ["", "同一来源的另一种场景（是否适用仍需核对）"]
         for row in evidence["other_scenarios"]:

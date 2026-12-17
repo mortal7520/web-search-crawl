@@ -86,6 +86,36 @@ def _blocks(text, wanted, names):
 _VERSION = re.compile(r"(?<![\w.-])v(\d+(?:\.\d+)*)(?!\w|[.-]\w)", re.I)
 
 
+def list_definitions(text: str) -> dict:
+    """Unique labelled list entries, with spans in the original Markdown."""
+    if len(text) > 250_000 or "**" not in text:
+        return {}
+    lines = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", text)), len(text)]
+    parser = MarkdownIt("commonmark")
+    blocks = MarkdownIt("commonmark").disable("inline").parse(text)
+    items = {}
+    for i, block in enumerate(blocks):
+        if (i < 2 or block.type != "inline" or not block.map or blocks[i-2].type != "list_item_open"
+                or blocks[i-1].type != "paragraph_open" or blocks[i-2].level != 1):
+            continue
+        label = re.match(r"^\*\*([\w][\w .-]{1,59})\*\*[.:：。]\s+", block.content)
+        if not label:
+            continue
+        name = label[1]
+        if name in items:
+            items[name] = None
+            continue
+        items[name] = None
+        a, b = (lines[n] for n in block.map)
+        raw = text[a:b].rstrip()
+        if len(raw) > 700 or scrub_credentials(raw) != raw:
+            continue
+        visible = _visible(parser, block.content[label.end():])
+        if visible:
+            items[name] = (a, a + len(raw), visible)
+    return {name: row for name, row in items.items() if row}
+
+
 def siblings(text: str, offset: int):
     """Prose under a different heading with the same level and parent."""
     if len(text) > 800_000 or not re.search(r"(?m)^ {0,3}(?:#|---|===)", text):

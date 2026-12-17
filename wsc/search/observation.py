@@ -14,7 +14,9 @@ from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
 from wsc.search.provenance import preferred, relative_references, trace
-from wsc.search.qualifications import compare_statements, comparison_subjects, other_scenario, side_by_side, statements
+from wsc.search.qualifications import (
+    aligned_items, compare_statements, comparison_subjects, other_scenario, side_by_side, statements,
+)
 from wsc.search.sections import topic_terms
 
 
@@ -424,6 +426,13 @@ class Observation:
                 evidence["manuals"] = list(manuals.values())
                 if any("qualification" not in item for item in manuals.values()):
                     gaps.append("missing_manual_conditions")
+            pages = list(self.originals.values())
+            if self.publishers:
+                by_host = [[p for p in pages if (p.get("meta") or {}).get("final_url") == p["url"]
+                            and directory.manual(p["url"], h)] for h in self.publishers.values()]
+                pages = [group[0] for group in by_host if len(group) == 1]
+            if paired := aligned_items(pages, self.question, self.subjects):
+                evidence["aligned_items"] = paired
             for item in evidence.get("manuals", rows):
                 if point := item.get("qualification"):
                     body = self.originals[candidate_key(point["url"])]["markdown"]

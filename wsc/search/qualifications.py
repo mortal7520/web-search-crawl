@@ -10,7 +10,7 @@ from markdown_it import MarkdownIt
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.brief import _terms
-from wsc.search.sections import siblings, topic_terms
+from wsc.search.sections import list_definitions, siblings, topic_terms
 
 # Only explicit language qualifies. In particular "does not block" can be an
 # advantage. Negation alone does not tell us whether a claim is challenged.
@@ -225,6 +225,29 @@ def side_by_side(observations: list[dict], subjects: tuple[str, ...]) -> list[di
         for best in _best_per_subject(candidates):
             rows[best["subject"]][role] = best
     return list(rows.values())
+
+
+def aligned_items(pages: list[dict], query: str, subjects: tuple[str, ...]) -> list[dict]:
+    """Parallel descriptions, never a claim of agreement or independence."""
+    focus = topic_terms(query) - {"vs", "versus"} - _STOP - {t for n in subjects for t in _terms(n)}
+    if len(pages) != 2 or not focus or pages[0]["markdown"] == pages[1]["markdown"]:
+        return []
+    items = [list_definitions(p["markdown"]) for p in pages]
+    shared = [name for name in items[0] if name in items[1]]
+    if len(shared) < 2:
+        return []
+    matches = _matches(focus, [side[name] for name in shared for side in items])
+    result = []
+    for i, name in enumerate(shared):
+        common = matches[2*i] & matches[2*i+1]
+        if not common:
+            continue
+        passages = []
+        for side, page in zip(items, pages, strict=True):
+            a, b, _ = side[name]
+            passages.append({"url": page["url"], "start": a, "end": b, "excerpt": page["markdown"][a:b]})
+        result.append({"label": name, "matches": sorted(common), "passages": passages})
+    return sorted(result, key=lambda r: -len(r["matches"]))[:3]
 
 
 def other_scenario(text: str, point: dict, subjects: tuple[str, ...]) -> dict | None:
