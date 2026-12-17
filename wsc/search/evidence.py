@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from hashlib import sha256
+from ipaddress import ip_address
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.brief import passage
-from wsc.search.cognition import Cognition, UNVERIFIED
+from wsc.search.cognition import Cognition, ProposedClaim, UNVERIFIED
 from wsc.search.criteria import literal_spans
+from wsc.search.providers import _domain
 
 if TYPE_CHECKING:
     from wsc.search.observation import EvidenceGraph
@@ -133,7 +135,8 @@ class ResearchResult:
                         and t.get("to") != source and t.get("kind") in ("isBasedOn", "dc.source")
                         for t in self.evidence.get("source_traces", ()))
         key = f"C{len(self.graph.claims) + 1}"
-        self.graph.claims[key] = dict(**proposal, claim_id=key, start=start, end=start + len(quote),
+        self.graph.claims[key] = dict(**{name: proposal[name] for name in ProposedClaim.__annotations__},
+                                      claim_id=key, start=start, end=start + len(quote),
                                       citation=citation, anchor_verified=True, entailment=UNVERIFIED,
                                       proposed_by=self.cognition.log[-1]["tier"],
                                       origin="primary" if primary else "secondary" if secondary else "unknown",
@@ -154,7 +157,8 @@ class ResearchResult:
                          version_condition="applies" if review["applies"] else "unresolved")
             if not review["applies"] or claim["inferred"] or claim["relation"] == "unknown":
                 continue
-            if claim["origin"] == "secondary":
+            if (claim["origin"] == "secondary" and claim["entailment"] == "supported"
+                    and claim["relation"] == "supports"):
                 claim["state"] = "observed_secondary"
             # A proposer cannot independently confirm its own paraphrase.
             if (claim["origin"] == "primary" and claim["entailment"] == "supported"
@@ -188,15 +192,26 @@ class ResearchResult:
         i, j = a["citation"], b["citation"]
         if finding["kind"] == "original_detail":
             return i == j and (a["end"] <= b["start"] or b["end"] <= a["start"])
-        if not finding["independence"] or self.spec.purpose == "locate" or i == j:
+        if (finding["kind"] != "independent_delta" or not finding["independence"].strip()
+                or self.spec.purpose == "locate" or i == j):
             return False
         left, right = self.graph.artifacts[i], self.graph.artifacts[j]
         if left["text_sha256"] == right["text_sha256"]:
             return False
         # Distinct sites alone never establish independence. Require a reason
         # and exclude known shared origins or text, even across mirrors.
-        hosts = [urlsplit(x["url"]).hostname or "" for x in (left, right)]
-        if any(("." + h).endswith("." + k) for h, k in [hosts, hosts[::-1]]):
+        # Shared parent domains (including sibling subdomains) are too weak
+        # to count here. Abstain for ambiguous suffixes and numeric hosts.
+        hosts = [_domain(urlsplit(x["url"]).hostname or "") for x in (left, right)]
+        for host in hosts:
+            if not host or "." not in host:
+                return False
+            try:
+                ip_address(host)
+            except ValueError:
+                continue
+            return False
+        if hosts[0].split(".")[-2:] == hosts[1].split(".")[-2:]:
             return False
         urls = {left["url"], right["url"]}
         if any(t.get("from") in urls for t in self.evidence.get("source_traces", ())):

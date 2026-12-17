@@ -99,11 +99,11 @@ class ResearchRun:
         for key, url in menu.items():
             source = hits.get(url, {})
             rows.append(dict(lead_id=key, url=scrub_credentials(url),
-                             title=scrub_credentials(str(source.get("title", ""))[:180]),
-                             snippet=scrub_credentials(str(source.get("snippet", ""))[:300])))
+                             title=scrub_credentials(str(source.get("title", "")))[:180],
+                             snippet=scrub_credentials(str(source.get("snippet", "")))[:300]))
         return dict(leads=rows, reads=len(task.readings), failures=len(task.failures),
                     pending_checks=task.rounds[-1].get("pending_checks", []) if task.rounds else [],
-                    observations=[p["excerpt"][:320] for p in task.passages[-4:]],
+                    observations=[scrub_credentials(p["excerpt"])[:320] for p in task.passages[-4:]],
                     allowance=step.read_limit)
 
 

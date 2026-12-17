@@ -686,12 +686,13 @@ def _research_lines(report):
     claims = {c["claim_id"]: c for c in report["claims"]}
     for c in claims.values():
         label = {"supported": "支持", "contradicted": "反驳"}.get(c["entailment"], "未核实")
-        if c["state"] == "conflicted":
-            label = "存在冲突"
-        elif c["inferred"]:
-            label = "推断"
-        elif c["version_condition"] != "applies":
-            label = "适用条件待核"
+        labels_for_claim = [label, {"candidate": "候选", "verified_primary": "一手原文",
+                                    "observed_secondary": "二手记录", "conflicted": "存在冲突"}[c["state"]]]
+        if c["inferred"]:
+            labels_for_claim.append("推断")
+        if c["version_condition"] != "applies":
+            labels_for_claim.append("适用条件待核")
+        label = " · ".join(labels_for_claim)
         who = labels.get(c.get("judged_by"), "未审")
         lines += [f"{c['claim_id']}  {who} · {label}  {_clean(c['statement'])}",
                   f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['quote'])}"]

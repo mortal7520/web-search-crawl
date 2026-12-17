@@ -122,10 +122,12 @@ def test_failure_spends_a_slot_and_then_recovers(monkeypatch, reads, body):
         assert len(r["failed_fetches"]) == min(cap, 1)
 
 
-@pytest.mark.parametrize("case,accepted", [("distinct", True), ("shared", False), ("same_host", False),
+@pytest.mark.parametrize("case,accepted", [("distinct", True), ("siblings", False), ("shared", False), ("same_host", False),
                                             ("no_basis", False), ("unknown", False), ("locate", False)])
 def test_claims_must_be_anchored_before_decisions(reads, monkeypatch, case, accepted):
     urls = [URLS[0], URLS[2 if case != "same_host" else 1]]
+    if case == "siblings":
+        urls = ["https://lab.example.org/notice", "https://station.example.org/notice"]
     texts = [TEXT[0], TEXT[-1]]
     if case == "shared":
         texts = [" ".join(texts)] * 2

@@ -158,3 +158,41 @@ def test_no_paid_calls_on_empty_or_bad_scope(calls):
                {"purpose": "browse_anything"}, {"schema_version": 1, "max_reads": 6}):
         assert research_result(QUERY, cognition=cog, **kw)["ok"] is False
     assert not calls and not cog.calls and not cog.log
+
+def test_render_does_not_hide_contradiction_or_uncertainty(calls):
+    result = run([proposal(SUPPORTED, inferred=True)], [review(1, "contradicted", False)])
+    brief = render_brief(result)
+    assert all(s in brief for s in ("反驳", "推断", "适用条件待核", "候选"))
+
+
+def test_host_cannot_supply_its_own_validation_state(calls):
+    runner = research_result(QUERY, cognition=Cognition(hosted=True))
+    next(runner)
+    runner.send(None)
+    with pytest.raises(StopIteration) as finished:
+        runner.send([proposal(SUPPORTED, state="verified_primary", judged_by="host")])
+    r = finished.value.value["research"]
+    assert not r["claims"] and r["state"] == "candidate"
+    assert r["entailment"] == UNVERIFIED
+
+
+@pytest.mark.parametrize("judgment,expected", [("supported", "observed_secondary"),
+                                                ("unknown", "candidate"), ("contradicted", "candidate")])
+def test_secondary_reports_need_positive_support(monkeypatch, judgment, expected):
+    urls = ["https://report.example/notice", "https://upstream.example/statement"]
+
+    def read(url, **kwargs):
+        return Page(url=url, title="Docker", status=200, markdown=SUPPORTED,
+                    html=f'<html><head><meta name="dc.source" content="{urls[1]}"></head></html>' if url == urls[0] else "",
+                    meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", read)
+    runner = research_result("Docker", sources=urls, cognition=Cognition(hosted=True))
+    next(runner)
+    runner.send(None)
+    runner.send([proposal(SUPPORTED)])
+    runner.send([])
+    with pytest.raises(StopIteration) as finished:
+        runner.send({"reviews": [review(1, judgment)], "findings": []})
+    r = finished.value.value["research"]
+    assert r["claims"][0]["origin"] == "secondary" and r["state"] == expected

@@ -468,16 +468,16 @@ def deep_research(
     purpose: str | None = None,
     cognition: Cognition | None = None,
 ):
-    """Validate one request before any directory, search or document I/O."""
+    """Return a result or an immediate validation error. Only valid hosted tasks yield steps."""
     q = (query or "").strip()
     if not q:
         return {"ok": False, "error": "empty query", "schema_version": schema_version}
     if max_reads is not None and (type(max_reads) is not int or max_reads < 0):
-        return {"ok": False, "error": "invalid_read_limit"}
+        return {"ok": False, "error": "invalid_read_limit", "schema_version": schema_version}
     if purpose is not None and purpose not in PURPOSES:
-        return {"ok": False, "error": "invalid_purpose"}
+        return {"ok": False, "error": "invalid_purpose", "schema_version": schema_version}
     if int(schema_version) != 2 and (max_reads is not None or purpose is not None or cognition and cognition.hosted):
-        return {"ok": False, "error": "research_controls_require_v2"}
+        return {"ok": False, "error": "research_controls_require_v2", "schema_version": schema_version}
 
     n_rounds = 1 if int(schema_version) <= 1 else max(1, min(int(rounds), 3))
     default_budget = len(sources) if isinstance(sources, list) else 4
