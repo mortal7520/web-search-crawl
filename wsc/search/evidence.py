@@ -268,25 +268,30 @@ class ResearchResult:
         # and exclude known shared origins or text, even across mirrors.
         # Shared parent domains (including sibling subdomains) are too weak
         # to count here. Abstain for ambiguous suffixes and numeric hosts.
-        hosts = [_domain(urlsplit(x["url"]).hostname or "") for x in (left, right)]
-        for host in hosts:
+        # Apply every origin check to the complete identical-text groups.
+        # A mirror can use a different host from the original publisher.
+        families = {left["text_sha256"]: set(), right["text_sha256"]: set()}
+        urls = set()
+        for item in self.graph.artifacts.values():
+            if item["text_sha256"] not in families:
+                continue
+            urls.add(item["url"])
+            host = _domain(urlsplit(item["url"]).hostname or "")
             if not host or "." not in host:
                 return False
             try:
                 ip_address(host)
             except ValueError:
-                continue
+                families[item["text_sha256"]].add(tuple(host.split(".")[-2:]))
+            else:
+                return False
+        first, second = families.values()
+        if first.intersection(second):
             return False
-        if hosts[0].split(".")[-2:] == hosts[1].split(".")[-2:]:
-            return False
-        # Alignments index the first member of each identical text group.
-        # A mirror must not evade a shared reference by using a later citation.
-        digests = {left["text_sha256"], right["text_sha256"]}
-        urls = {item["url"] for item in self.graph.artifacts.values() if item["text_sha256"] in digests}
         if any(t.get("from") in urls for t in self.evidence.get("source_traces", ())):
             return False
         comparison = self.evidence.get("source_comparison", {})
-        pair = {g["citations"][0] for g in comparison.get("groups", ()) if g["sha256"] in digests}
+        pair = {g["citations"][0] for g in comparison.get("groups", ()) if g["sha256"] in families}
         if len(pair) != 2 or pair.intersection([*comparison.get("partial", ()), *comparison.get("not_aligned", ())]):
             return False
         if any(pair <= {m["citation"] for m in ref["mentions"]}

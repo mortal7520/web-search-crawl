@@ -227,12 +227,18 @@ def test_exact_read_does_not_open_other_locations(monkeypatch, mode):
     assert not router.fetch(BASE, exact_url=True).ok()
 
 
-def test_mirror_cannot_be_a_second_independent_observer_of_the_same_publication(monkeypatch):
+@pytest.mark.parametrize("case", ["identifier", "siblings", "distinct"])
+def test_mirror_cannot_be_a_second_independent_observer_of_the_same_publication(monkeypatch, case):
     from wsc.surfaces.mcp_search import research_start, research_step
 
     urls = ["https://journal.example/field", "https://mirror.invalid/field", "https://daily.example/story"]
     body = ["Quartz calibration A was accepted. doi:10.1234/alpha"] * 2
     body += ["Version B for cold weather needs testing. doi:10.1234/alpha"]
+    if case != "identifier":
+        body = [t.split(" doi:")[0] for t in body]
+    if case == "siblings":
+        urls[0] = "https://east.journal.example/field"
+        urls[2] = "https://west.journal.example/story"
     monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, markdown=body[urls.index(u)], status=200,
                                                            meta={"final_url": u}))
     msg = json.loads(research_start("Quartz calibration testing", sources=urls, purpose="compare"))
@@ -247,10 +253,14 @@ def test_mirror_cannot_be_a_second_independent_observer_of_the_same_publication(
         msg = step(msg, [claim] if i else [])
     snapshot = msg["request"]["arguments"]["verified_graph"]
     assert snapshot["independence"] == "unverified"
-    assert [row["kind"] for row in snapshot["relations"]] == ["same_text", "shared_reference"]
+    expected = ["same_text", "shared_reference"] if case == "identifier" else ["same_text"]
+    assert [row["kind"] for row in snapshot["relations"]] == expected
+    if case == "identifier":
+        assert snapshot["relations"][1]["citations"] == [1, 3]
     reviews = [dict(claim_id=f"C{i}", entailment="supported", applies=True, reason="Mentions procedure.")
                for i in (1, 2)]
     finding = dict(kind="independent_delta", main="C1", additional="C2", before="Choose A",
                    changes_decision="Run a second study before choosing B", independence="Separate titles")
     r = step(msg, dict(reviews=reviews, findings=[finding]))["result"]["research"]
-    assert not r["findings"] and r["rejected_proposals"] == 1
+    assert bool(r["findings"]) == (case == "distinct")
+    assert r["rejected_proposals"] == int(case != "distinct")
