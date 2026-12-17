@@ -35,6 +35,48 @@ wsc research "marimo" --platform github --max-fetch 1 --rounds 2 --max-reads 2
 
 以下示例来自 `6dba185`，用于兼容检查。目标与推进顺序见[正式架构](architecture.zh-CN.md)。
 
+### 同一个问题，如何选入口
+
+假设要判断一个选项在自己的环境里能不能用。先从两页找原文，用 `--angle` 公开补查限制，用 `--need` 在已读材料中核对具体字句。
+
+```shell
+wsc research "site:sqlite.org WAL" --purpose investigate --angle "network filesystem" --need "same host" --need "network filesystem" --max-reads 2 --brief
+```
+
+- 公开补查最多两个方向，使用普通词语，每个最长 96 个字符。附加词会与原问题一起交给检索器。只填用空格分隔的词，允许词内使用短横线。不要填网址、搜索运算符或站点限定。省略用途时按探索处理。若想尝试两个方向，可设 `--rounds 3` 并留出三次读取。原件、范围、剩余轮次或额度均可能限制补查。新检索没有未读候选时可继续读原队列。
+- 明确要找反证时可只给 `--purpose counterexample`。普通网页问题可在原问题后加“限制”或“limitations”跟查。选型和调研在已取得相关片段后才尝试。检索词在 `rounds[].query` 中可见。专门的版本、论文和封闭来源沿用各自核验路径。
+- 最多八个 `--need`，每项最长 160 字符。它们不自动拼进公开搜索词。启用认知服务时，任务条件也会进入提议上下文。不要将机密信息传给未获授权的服务。两种 MCP 入口都用 `angles` 传公开补查方向，用 `needs` 传回查条件。
+- `N1` 等编号对应用户给出的条件。字面定位、仅相关、仅链接文字、未找到分别记录。指定版本时只检查合格片段。用 `--purpose compare` 可在 `research.matrix` 对照同一条件在不同文本中的位置。同文网址合并显示。多篇文章援引同一文献、正文有重叠或两版说明之间有差异时，查看 `research.relations`。
+
+指定材料时，来源清单限定读取范围，关闭在线补搜。下面两条分别用于对照不同手册和定位双栏论文。
+
+```shell
+wsc research "并发写入有哪些前提" --purpose compare --source "https://sqlite.org/wal.html" --source "https://duckdb.org/docs/2.0/connect/concurrency" --need "writer" --need "process" --brief
+wsc research "过早优化名言的下一句" --source "https://www.cs.sjsu.edu/~mak/archive/CS185C/KnuthStructuredProgrammingGoTo.pdf#page=8" --find "root of all evil" --column right --max-reads 1 --brief
+```
+
+公开 PDF 定位限一个符合规则的 `.pdf` 地址，按需附加 `#page=N`。启用 PDFium 文字层读取，拒绝越界地址、转址和受限页面。可选 `full`、`left`、`right`，左右按页宽中点切分。未知排版可先看整页。无页码时最多看前 50 页，最多保存 8 次命中。未提取出文字或达到上限时保留不确定性。使用 `locator` 的文件摘要、页号、栏位、文字层摘要和原始偏移回查。若字母中夹有 PDF 断词标记，`reading_text` 便于阅读，`quote` 仍为原始连续文本。多次命中窗口重叠时按原页位置判重。
+
+### 哪些材料会改变判断
+
+宿主可在 `synthesize_delta` 的 `reviews` 中分别给出语义判断、适用性和理由。适用性不确定时传 `applies=false`，可用 `mismatch` 说明版本不同、场景不同或尚未查清。只有针对同一主张、适用范围相符且相反的支持和质疑，才按冲突处理。只看到“支持 Docker”时，“是否必须用 Docker”和“能否不用 Docker”都应保留为待核。
+
+`findings` 里每项给出两条可回查主张、原计划和改变选择的具体理由。原文深挖要求同一材料的两处不重叠原句。独立增量要求不同材料和独立性理由，并排查已知同源、文字重合和共享出处。未发现重合不能证明相互独立。原文有缺、依据不够时可为空。
+
+跨界借法和组合可用 `connection` 记录共同机制、前提、失效条件和成本。借法任务需要两端依据。例如，本地队列中任务被领取时就能腾出位置，消息确认可能晚得多。两者若要组合，需要分别限制排队数和处理中数量。跨圈关联则要求桥接词在两端可定位。涉及的主张编号和出处一起交付，连接本身保留为推断。
+
+### 以后回到同一判断
+
+```shell
+wsc research "WAL" --source "https://sqlite.org/wal.html" --need "same host" --track new
+wsc research "WAL" --source "https://sqlite.org/wal.html" --need "same host" --track RECEIPT_ID --brief
+wsc research "WAL" --source "https://sqlite.org/wal.html" --need "same host" --recall RECEIPT_ID --brief
+```
+
+将 `RECEIPT_ID` 换成上一次 JSON 里的 `tracking.ref`。第一次存证，第二次显式重新读取，最后一条只读本地存证。问题、平台、目标、条件和公开方向须相符。指定的来源可增加，不能删去原来源。MCP 一键入口支持 `track` 和 `recall`，步进可用 `track` 保存宿主核验过的判断依据。PDF 定位不支持追踪。
+
+`tracking.basis` 保存条件和判断引用的原句、位置、来源、提取摘要及获知时间。它不保存自由撰写的决策理由。将 `D1` 等判断编号与当次输出一同保留。可在有依据的主张上给出 `effective_period`，仅接受在引文中唯一出现的适用期原句，含义仍需核对。观察时间不能替代生效时间。后续的新发现按组替代旧判断，原收据仍可回看。遇到读取失败或本轮没有新判断时，沿用旧依据。`tracking.recheck` 将正文未变、原句仍在但上下文变更、原句未找到和未能重新读取分开。后面三种均提醒复核，不能自动推翻旧判断。存证仅限显式开启的任务，默认不安排后台追踪。
+
 ## 如何读结果
 
 ### 从外文题名追查同名记录
