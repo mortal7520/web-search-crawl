@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Protocol, TypedDict
 
 from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.sections import pdf_reading
 
 PURPOSES = ("locate", "compare", "investigate", "counterexample", "transfer", "discover")
 UNVERIFIED = "unverified_without_model"
@@ -77,7 +78,7 @@ def _connection(row):
             and all(row[key] == "" or text(row[key], 12) for key in ("requires", "boundary")))
 
 
-def valid(method, value) -> bool:
+def valid(method, value, *, pdf_ids=()) -> bool:
     if method == "compile_intent":
         return (type(value) is dict and value.keys() == SHAPES[method].keys()
                 and value["purpose"] in PURPOSES and type(value["needs"]) is list
@@ -87,7 +88,9 @@ def valid(method, value) -> bool:
             text(v["lead_id"], 12) and text(v["reason"], 240) for v in value))
     if method == "extract_claims":
         return (_rows(value, 6, SHAPES[method][0].keys()) and all(
-            text(v["anchor_id"], 12) and text(v["quote"], 1200) and text(v["statement"])
+            text(v["anchor_id"], 12) and type(v["quote"]) is str and len(v["quote"]) <= 1200
+            and text(pdf_reading(v["quote"])[0] if v["anchor_id"] in pdf_ids else v["quote"], 1200)
+            and text(v["statement"])
             and v["relation"] in ("supports", "limits", "contradicts", "unknown")
             and type(v["inferred"]) is bool for v in value))
     if method != "synthesize_delta" or type(value) is not dict or value.keys() != SHAPES[method].keys():
@@ -130,10 +133,12 @@ class Cognition:
         def record(tier, state):
             self.log.append(dict(method=method, tier=tier, state=state))
 
+        pdf_ids = tuple(a["anchor_id"] for a in args.get("artifact_chunk", {}).get("anchors", ())
+                        if a.get("locator", {}).get("kind") == "pdf_text")
         if self.hosted and self.calls < self.call_limit:
             self.calls += 1
             incoming = yield deepcopy({"method": method, "arguments": args, "expected": SHAPES[method]})
-            if valid(method, incoming):
+            if valid(method, incoming, pdf_ids=pdf_ids):
                 record("host", "accepted")
                 return deepcopy(incoming)
             record("host", "skipped" if incoming is None else "invalid")
@@ -144,7 +149,7 @@ class Cognition:
             try:
                 # No provider gets references into the mutable ledger.
                 answer = getattr(provider, method)(**json.loads(json.dumps(args)))
-                if valid(method, answer):
+                if valid(method, answer, pdf_ids=pdf_ids):
                     record(tier, "accepted")
                     return deepcopy(answer)
                 record(tier, "invalid")

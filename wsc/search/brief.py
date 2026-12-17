@@ -8,7 +8,7 @@ from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.criteria import literal_spans
-from wsc.search.sections import label_span, locate, terms as _terms
+from wsc.search.sections import label_span, locate, pdf_reading, terms as _terms
 
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
@@ -456,7 +456,7 @@ def _direct_lines(evidence, citations, by_url):
                 for hit in pdf["matches"]:
                     lines.append(f"[{by_url[pdf['url']]}] 第 {hit['page']} 页 {hit['column']}  "
                                  f"{hit['start']}–{hit['end']}  {pdf['url']}#page={hit['page']}")
-                lines.append(_clean(pdf["excerpt"]))
+                lines.append(_clean(pdf_reading(pdf["excerpt"])[0]))
             else:
                 lines.append("PDF 原句未核实  " + _clean(pdf["error"]))
         if not evidence["direct"]:
@@ -756,7 +756,7 @@ def _research_lines(report):
         label = " · ".join(labels_for_claim)
         who = labels.get(c.get("judged_by"), "未审")
         lines += [f"{c['claim_id']}  {who} · {label}  {_clean(c['statement'])}",
-                  f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['quote'])}"]
+                  f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c.get('reading_text', c['quote']))}"]
         if period := c.get("effective_period"):
             lines.append("原句中的适用期（待核）  " + _clean(period["excerpt"]))
         if c.get("judgment"):

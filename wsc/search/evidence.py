@@ -15,7 +15,7 @@ from wsc.search.comparison import compare_full_pair, source_relations
 from wsc.search.criteria import literal_spans
 from wsc.search.decisions import check_contrasts, grounded_connection, matrix
 from wsc.search.providers import _domain
-from wsc.search.sections import label_span
+from wsc.search.sections import label_span, pdf_reading
 
 if TYPE_CHECKING:
     from wsc.search.observation import EvidenceGraph
@@ -197,9 +197,23 @@ class ResearchResult:
             return False
         quote = proposal["quote"]
         excerpt = point["excerpt"]
-        offset = excerpt.find(quote)
-        if offset < 0 or excerpt.find(quote, offset + 1) >= 0 or label_span(excerpt, offset, offset + len(quote)):
-            return False
+        loc = point.get("locator", {})
+        if loc.get("kind") == "pdf_text":
+            view, coordinates = pdf_reading(excerpt)
+            visible, _ = pdf_reading(quote)
+            i = view.find(visible)
+            if not visible or i < 0 or view.find(visible, i + 1) >= 0:
+                return False
+            offset = coordinates[i]
+            raw = excerpt[offset:coordinates[i + len(visible) - 1] + 1]
+            # Explicitly reject inserting a break where the source did not have one.
+            if quote not in (raw, visible):
+                return False
+            quote = raw
+        else:
+            offset = excerpt.find(quote)
+            if offset < 0 or excerpt.find(quote, offset + 1) >= 0 or label_span(excerpt, offset, offset + len(quote)):
+                return False
         start = point["start"] + offset
         citation = point["citation"]
         item = self.graph.artifacts[citation]
@@ -216,7 +230,8 @@ class ResearchResult:
                                       proposed_by=self.cognition.log[-1]["tier"],
                                       origin="primary" if primary else "secondary" if secondary else "unknown",
                                       version_condition="unknown", conflicts=[], state="candidate")
-        if loc := point.get("locator"):
+        if loc.get("kind") == "pdf_text":
+            self.graph.claims[key].update(quote=quote, reading_text=visible)
             page_start = loc["start"] + offset
             self.graph.claims[key]["locator"] = {**loc, "start": page_start, "end": page_start + len(quote)}
         return True
@@ -268,7 +283,10 @@ class ResearchResult:
             return False
         i, j = a["citation"], b["citation"]
         if finding["kind"] == "original_detail":
-            return i == j and (a["end"] <= b["start"] or b["end"] <= a["start"])
+            # Two hit windows can contain the same physical text. Use page coordinates.
+            x, y = a.get("locator", a), b.get("locator", b)
+            return (i == j and (x.get("page") != y.get("page")
+                                or x["end"] <= y["start"] or y["end"] <= x["start"]))
         if (finding["kind"] != "independent_delta" or not finding["independence"].strip()
                 or self.spec.purpose == "locate" or i == j):
             return False
@@ -326,6 +344,8 @@ class ResearchResult:
             shown = {k: {**v, "excerpt": v["excerpt"][:1200]} for k, v in list(batch.items())[:6]}
             for v in shown.values():
                 v["end"] = v["start"] + len(v["excerpt"])
+                if v.get("locator", {}).get("kind") == "pdf_text":
+                    v["reading_text"] = scrub_credentials(pdf_reading(v["excerpt"])[0])
             draft = yield from self.cognition.ask("extract_claims", spec=spec,
                                                  artifact_chunk={"artifact": item, "anchors": list(shown.values())})
             for proposal in draft or ():

@@ -47,6 +47,14 @@ def _visible(parser, raw, heading=False):
     return " ".join(words)
 
 
+def pdf_reading(raw: str) -> tuple[str, list[int]]:
+    """Visible letters and their exact source positions, matching the PDFium lookup convention."""
+    keep = [i for i, c in enumerate(raw)
+            if not (c in "\x02\u00ad" and i and i + 1 < len(raw)
+                    and raw[i - 1].isalpha() and raw[i + 1].isalpha())]
+    return "".join(raw[i] for i in keep), keep
+
+
 def link_label_only(raw: str) -> bool:
     """A list of links may locate another article, not support what it says."""
     if "](" not in raw:
