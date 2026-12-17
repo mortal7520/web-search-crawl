@@ -31,6 +31,14 @@ def test_empty_content_cannot_become_success(html):
     assert not page.ok() and page.error == "empty_content"
 
 
+@pytest.mark.parametrize("text", ["\u200b\u3000\u200b", "\u200c\xa0\ufeff", "\u2060\n\u200f"])
+def test_invisible_formatting_and_unicode_spaces(text):
+    for body in (text, text + "字", text + "👩‍💻"):
+        page = distill.assess_text_quality(Page(url="", status=200, markdown=body))
+        assert page.ok() == (body != text)
+        assert page.markdown == body
+
+
 def test_short_article_still_readable():
     title, md, _ = distill.html_to_md("<title>标题</title><article>正文</article>")
     assert title == "标题" and "正文" in md

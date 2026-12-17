@@ -45,8 +45,18 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    raw = f"v2|{q}|{plat}|{int(limit)}|{','.join(engines)}"
+    raw = f"v3|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _in_scope(url: str, sites: tuple[str, ...]) -> bool:
+    if not sites:
+        return True
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return parsed.scheme in {"http", "https"} and matches_site(parsed.hostname or "", sites)
+    except ValueError:
+        return False
 
 
 def federated_search(
@@ -70,12 +80,17 @@ def federated_search(
     if use_disk_cache and (cached := get_search_cache(ckey, max_age=cache_ttl)):
         return {**cached, "cached": True}
 
+    sites = target_sites(q)
     if canon != "web":
         raw = search_platform_cli(canon, q, limit)
+        dom = str(meta.get("domain") or "")
+        # Native social providers can have alternate domains. A generic
+        # fallback, however, must honor the domain it was asked to search.
+        platform_sites = (dom,) if dom and (not raw or canon == "github") else ()
         if not raw:
-            dom = str(meta.get("domain") or "")
             site_q = f"site:{dom} {q}" if dom else q
             raw = search_ddgs(site_q, limit)
+        raw = [r for r in raw if _in_scope(r.get("url", ""), platform_sites) and _in_scope(r.get("url", ""), sites)]
         deduped = fuse_and_deduplicate({canon: raw})
         ranked, rr = rerank(q, deduped, top_k=limit)
         res = {"ok": True, "query": q, "platform": canon, "reranker": rr, "count": len(ranked), "results": ranked}
@@ -83,7 +98,6 @@ def federated_search(
             set_search_cache(ckey, res, ttl=cache_ttl)
         return res
 
-    sites = target_sites(q)
     cancel_ev = threading.Event()
     task_map: dict[str, Any] = {}
     if "tier0" in engines:
@@ -119,7 +133,7 @@ def federated_search(
             if sites:
                 # Apply before early completion: off-site hits must not crowd
                 # out the requested source, including on first-party routes.
-                rows = [r for r in rows if matches_site(urllib.parse.urlsplit(r["url"]).hostname or "", sites)]
+                rows = [r for r in rows if _in_scope(r.get("url", ""), sites)]
         except Exception:
             rows = []
         done_q.put((name, rows, time.perf_counter() - t0))
@@ -179,7 +193,7 @@ def federated_search(
 
 
 def _usable(page: dict[str, Any]) -> bool:
-    return (not page.get("error") and 200 <= int(page.get("status") or 0) < 400
+    return (not page.get("error") and 200 <= int(page.get("status") or 0) < 300
             and bool((page.get("markdown") or "").strip())
             and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
 
@@ -232,21 +246,32 @@ def deep_research(
     all_search_hits: list[dict[str, Any]] = []
     cur_query = q
     last_search_err = ""
+    sites = target_sites(q)
 
     for ridx in range(1, n_rounds + 1):
-        sres = federated_search(cur_query, platform="web", limit=limit)
-        s_ok = bool(sres.get("ok"))
-        s_err = str(sres.get("error") or "")
-        if not s_ok and s_err:
-            last_search_err = s_err
-        hits = list(sres.get("results") or []) if s_ok else []
-        all_search_hits.extend(hits)
+        reuse = any(r["query"] == cur_query for r in round_logs)
+        if reuse:
+            # Exhaust untried sources within this round's budget, without
+            # repeating a search or counting the same hits a second time.
+            hits = [h for h in all_search_hits if h.get("url") and h["url"] not in seen_urls]
+            if not hits or not fetch_budget:
+                break
+            s_ok, s_err, sources = True, "", []
+        else:
+            sres = federated_search(cur_query, platform="web", limit=limit)
+            s_ok = bool(sres.get("ok"))
+            s_err = str(sres.get("error") or "")
+            sources = sres.get("sources") or []
+            if not s_ok and s_err:
+                last_search_err = s_err
+            hits = list(sres.get("results") or []) if s_ok else []
+            all_search_hits.extend(hits)
         to_fetch: list[str] = []
         per_round_cap = 0 if fetch_budget == 0 else (fetch_budget if ridx == 1 else max(1, fetch_budget // 2))
         if per_round_cap > 0:
             for h in hits:
                 u = str(h.get("url") or "")
-                if u and u not in seen_urls:
+                if u and u not in seen_urls and _in_scope(u, sites):
                     seen_urls.add(u)
                     to_fetch.append(u)
                     if len(to_fetch) >= per_round_cap:
@@ -254,8 +279,19 @@ def deep_research(
         fetched: list[dict[str, Any]] = []
         if to_fetch:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(to_fetch))) as ex:
-                for pg in ex.map(lambda u: fetch(u, timeout=timeout), to_fetch):
+                for pg in ex.map(lambda u: fetch(u, timeout=timeout, respect_robots=True), to_fetch):
                     d = pg.to_dict()
+                    if not d.get("error") and 300 <= int(d.get("status") or 0) < 400:
+                        d["error"] = "unresolved_redirect"
+                    if sites and _usable(d):
+                        final_url = (d.get("meta") or {}).get("final_url")
+                        if not _in_scope(d["url"], sites) or (final_url and not _in_scope(final_url, sites)):
+                            d["error"] = "off_site"
+                        elif not final_url and pg.engine in {"obscura", "cf-browser-run", "pinchtab", "tailnet:remote_worker"}:
+                            # These transports can echo the requested URL after a redirect.
+                            d["error"] = "unverified_final_url"
+                        elif final_url:
+                            d["url"] = final_url
                     d["markdown"] = (d.get("markdown") or "")[:6000]
                     fetched.append(d)
         all_pages.extend(fetched)
@@ -264,14 +300,13 @@ def deep_research(
             "query": cur_query,
             "ok": s_ok,
             "error": s_err,
-            "sources": sres.get("sources") or [],
+            "sources": sources,
             "hits": len(hits),
+            "reused": reuse,
             "fetched": len(fetched),
         })
         if ridx < n_rounds:
             cur_query = _derive_followup_query(q, fetched)
-            if any(r["query"] == cur_query for r in round_logs):
-                break
 
     any_round_ok = any(r["ok"] for r in round_logs)
     if int(schema_version) <= 1:

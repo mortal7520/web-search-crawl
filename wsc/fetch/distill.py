@@ -6,6 +6,7 @@ import contextlib
 import html as _html
 import json
 import re
+import unicodedata
 import urllib.parse
 from typing import Any
 
@@ -73,7 +74,7 @@ def assess_text_quality(page: Page) -> Page:
     if page.error or not 200 <= page.status < 300:
         return page
     text = page.markdown or page.text
-    if not text.strip().strip("\u200b\ufeff\u200c\u200d \t\r\n"):
+    if not any(not ch.isspace() and unicodedata.category(ch) not in {"Cc", "Cf"} for ch in text):
         page.error = "empty_content"
         return page
     # A few decorative icons or a quoted replacement character are normal.

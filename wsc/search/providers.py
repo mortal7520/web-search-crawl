@@ -10,8 +10,11 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+import idna
 
 from wsc.fetch.http import fetch_http
 from wsc.kernel.config import APP_ROOT, SRC_ROOT, find_bin, find_node, read_runtime_secret, run_cmd, safe_is_file
@@ -62,8 +65,18 @@ def target_sites(query: str) -> tuple[str, ...]:
     return tuple(re.findall(r"(?:^|\s)site:([\w.-]+)(?=/|\s|$)", (query or "").lower()))
 
 
+@lru_cache(maxsize=512)
+def _domain(host: str) -> str:
+    try:
+        return idna.encode(host, uts46=True).decode("ascii").removesuffix(".")
+    except (UnicodeError, ValueError):
+        return ""
+
+
 def matches_site(host: str, sites: tuple[str, ...]) -> bool:
-    return any(host == site or host.endswith("." + site) for site in sites)
+    if not sites or not (name := _domain(host)):
+        return False
+    return any(site and (name == site or name.endswith("." + site)) for site in map(_domain, sites))
 
 
 def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform: str = "web") -> list[dict[str, Any]]:

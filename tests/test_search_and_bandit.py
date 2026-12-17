@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 
 def test_59_platform_catalog_and_route_url():
     from wsc.search.catalog import PLATFORM_CATALOG, list_all_platforms, route_url
@@ -209,3 +211,99 @@ def test_followup_keeps_title_context_and_limits_long_unsegmented_text():
     title = "口述史从老作坊的清晨谈起一名老师傅讲述铸纸工艺如何从传统手艺变成现代展览艺术"
     assert refine("口述史", title, "我跟父亲学的是铸纸工艺。") == "口述史 铸纸工艺"
     assert refine("字形", "字形") == "字形"
+
+
+@pytest.mark.parametrize("winner", [5, 6])
+def test_research_reads_remaining_hits_without_another_search(monkeypatch, winner):
+    import importlib
+    from wsc.kernel.models import Page
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    urls = [f"https://example.org/{n}" for n in range(1, winner + 1)]
+    searches = []
+
+    def search(q, **kwargs):
+        searches.append(q)
+        return {"ok": True, "results": [{"url": u} for u in urls]}
+
+    def fetch(u, **kwargs):
+        assert kwargs["respect_robots"] is True
+        if u == urls[-1]:
+            return Page(url=u, status=200, markdown="source")
+        return Page(url=u, status=404, error="404")
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", fetch)
+    result = dr.deep_research("Release", rounds=2)
+    assert [c["url"] for c in result["citations"]] == urls[-1:]
+    assert [r["fetched"] for r in result["rounds"]] == [4, winner - 4]
+    assert [p["url"] for p in result["fetched"]] == urls
+    assert searches == ["Release"] and len(result["search_hits"]) == winner
+    for options in ({"schema_version": 1}, {"rounds": 1}, {"max_fetch": 0}):
+        assert len(dr.deep_research("Release", **options)["fetched"]) == (0 if "max_fetch" in options else 4)
+
+
+def test_platform_fallback_keeps_only_requested_hosts(monkeypatch):
+    import importlib
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    hosts = ["github.com.other.org", "notgithub.com", "notes.example.org", "github.com", "docs.github.com"]
+    rows = [{"url": f"https://{h}/a", "title": h} for h in hosts]
+    monkeypatch.setattr(dr, "search_platform_cli", lambda *a: [])
+    monkeypatch.setattr(dr, "search_ddgs", lambda *a: rows)
+    monkeypatch.setattr(dr, "rerank", lambda q, items, top_k: (items[:top_k], "test"))
+    for query, expected in [("Release", hosts[-2:]), ("site:docs.github.com Release", hosts[-1:])]:
+        result = dr.federated_search(query, platform="github", limit=2, cache_ttl=0)
+        assert [r["title"] for r in result["results"]] == expected
+
+
+def test_site_idna_and_final_host_control_citations_and_followups(monkeypatch):
+    import importlib
+    from wsc.kernel.models import Page
+    from wsc.search.providers import matches_site, target_sites
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    ascii_host = "xn--fsqu00a.xn--fiqs8s"
+    assert matches_site("例子.中国", target_sites("site:" + ascii_host))
+    assert not matches_site("fass.de", target_sites("site:faß.de"))
+    query = "site:例子.中国 Release"
+    urls = [f"https://{ascii_host}/{i}" for i in range(3)]
+    monkeypatch.setattr(dr, "search_ddgs", lambda *a: [{"title": u, "url": u} for u in urls])
+    monkeypatch.setattr(dr, "rerank", lambda q, items, top_k: (items, "test"))
+    search = dr.federated_search(query, engines=("ddgs",), cache_ttl=0)
+    assert len(search["results"]) == 3
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: search)
+    outside = f"https://{ascii_host}.example.org/a"
+    inside = f"https://docs.{ascii_host}/a"
+    pages = {
+        urls[0]: Page(url=outside, status=200, title="Wrong", markdown="outside"),
+        urls[1]: Page(url=urls[1], status=200, title="Wrong", markdown="outside", meta={"final_url": outside}),
+        urls[2]: Page(url=inside, status=200, title="Archive", markdown="original"),
+    }
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: pages[u])
+    result = dr.deep_research(query)
+    assert [c["url"] for c in result["citations"]] == [inside]
+    assert [r["query"] for r in result["rounds"]] == [query, query + " Archive"]
+    assert [f["error"] for f in result["failed_fetches"]] == ["off_site"] * 2
+
+
+def test_research_does_not_invent_sources_or_repeat_exhausted_queries(monkeypatch):
+    import importlib
+    from wsc.kernel.models import Page
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    url = "https://example.org/doc"
+    rows = []
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: {"ok": True, "results": rows})
+    page = Page(url=url, engine="obscura", status=200, markdown="lead")
+    monkeypatch.setattr(dr, "fetch", lambda *a, **kw: page)
+    empty = dr.deep_research("Release", rounds=3)
+    assert len(empty["rounds"]) == 1 and not empty["citations"] and not empty["fetched"]
+    rows.extend([{"url": url}] * 5)
+    result = dr.deep_research("site:example.org Release", rounds=3)
+    assert len(result["rounds"]) == 1 and not result["citations"]
+    assert result["failed_fetches"][0]["error"] == "unverified_final_url"
+    assert len(dr.deep_research("Release")["citations"]) == 1
+    page.status = 302
+    redirect = dr.deep_research("Release")
+    assert not redirect["citations"] and redirect["failed_fetches"][0]["error"] == "unresolved_redirect"
