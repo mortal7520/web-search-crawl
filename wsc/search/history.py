@@ -65,7 +65,7 @@ def _points(evidence):
     for p in evidence.get("other_scenarios", ()):
         yield p["url"], "additional", p["subject"], p
     for check in evidence.get("assessment", {}).get("checks", ()):
-        if check["kind"] == "literal":
+        if check["kind"] == "literal" and check["state"] == "observed":
             for point in check["points"]:
                 yield point["url"], "passage", check["term"], point
     for p in evidence["passages"]:

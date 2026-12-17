@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from wsc.search import directory
-from wsc.search.aliases import locate_title, shared_excerpt
+from wsc.search.aliases import locate_title, shared_excerpt, signature_excerpt
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.providers import is_cjk_query, repository_matches
@@ -56,6 +56,7 @@ class ResearchRequest:
     read_ceiling: int | None = None
     strict_host: bool = False
     required_text: tuple[str, ...] = ()
+    symbol: str = ""
 
     @property
     def legacy(self):
@@ -111,7 +112,7 @@ class ResearchPlan:
                 route = task.landings.get(candidate_key(source))
                 check("source", [route["url"]] if route and route["input_url"] == source else [],
                       input_url=source)
-        if req.target:
+        if req.target and not req.required_text:
             check("target", task.matches, candidate=req.platform != "github" or "/" not in req.target)
         if self.standard_url:
             check("section", [p["url"] for p in task.passages if not p.get("partial")])
@@ -129,6 +130,10 @@ class ResearchPlan:
     def _text_checks(self, check):
         req, task = self.request, self.task
         pages = task.originals.values()
+        if req.target:
+            pages = [p for p in pages if p["url"] in task.matches]
+            # Only the name or address is checked here. Authenticity is separate.
+            check("address" if req.platform == "github" else "title", task.matches, term=req.target)
         if req.document:
             # Require the landed address AND a title label. A mention, a provider
             # snippet, or a link to another document does not establish identity.
@@ -151,8 +156,16 @@ class ResearchPlan:
             check("document_label", [p["url"] for p in pages] or [c["url"] for c in conflicts],
                   label=label, candidate=not pages, conflicts=conflicts)
         # Never join half an answer from one landing to half from another.
-        best = []
+        best, provisional = [], []
         for page in pages:
+            if req.symbol:
+                if point := signature_excerpt(page["markdown"], req.symbol, req.terms):
+                    best = [dict(term=term, url=page["url"], **point) for term in req.terms]
+                    check("signature", [page["url"]], term=req.symbol)
+                    break
+                if not provisional and (point := shared_excerpt(page["markdown"], req.terms, task.question)):
+                    provisional = [dict(term=term, url=page["url"], **point) for term in req.terms]
+                continue
             if req.required_text and not req.document and len(req.terms) > 1:
                 if point := shared_excerpt(page["markdown"], req.terms, task.question):
                     best = [dict(term=term, url=page["url"], **point) for term in req.terms]
@@ -164,9 +177,11 @@ class ResearchPlan:
                 best = points
                 if not req.required_text and len(best) == len(req.terms):
                     break
+        if req.symbol and not best:
+            check("signature", [], term=req.symbol)
         for term in req.terms:
-            points = [point for point in best if point["term"] == term]
-            check("literal", [p["url"] for p in points], term=term, points=points)
+            points = [point for point in best or provisional if point["term"] == term]
+            check("literal", [p["url"] for p in points], candidate=not best, term=term, points=points)
 
     def assess(self, evidence: dict) -> dict:
         """What did the run establish? Neither transport success nor a halt proves a match."""
@@ -183,7 +198,7 @@ class ResearchPlan:
         observed = {c["kind"] for c in checks if c["state"] == "observed"}
         if self.request.find:
             status = "passage_located" if "pdf_passage" in observed else "unresolved"
-        elif self.standard_url or self.version or task.target:
+        elif self.standard_url or self.version or (task.target and not self.request.terms):
             if not evidence["direct"]:
                 status = "unresolved"
             elif "section" in observed:
@@ -201,7 +216,8 @@ class ResearchPlan:
                 status = "candidate" if disputed else "unresolved"
             elif {c["term"] for c in checks if c["kind"] == "literal" and c["state"] == "observed"} != set(self.request.terms):
                 status = "candidate" if task.originals else "unresolved"
-                gaps.append("document_terms_missing")
+                gaps.append("signature_missing" if self.request.symbol else "target_terms_missing" if task.target
+                            else "document_terms_missing")
             else:
                 status = "document_terms_located" if self.request.document else "text_located"
         elif evidence.get("catalogue", {}).get("records"):
@@ -210,7 +226,8 @@ class ResearchPlan:
             gaps.append("no_matching_passage")
         req = self.request
         required = ("pdf_passage" if req.find else "section" if self.standard_url else
-                    "version" if self.version else "target" if req.target else
+                    "version" if self.version else "signature" if req.symbol else
+                    "target_text" if req.target and req.terms else "target" if req.target else
                     "document_terms" if req.document else
                     "body_text" if req.required_text else
                     "supplied_sources" if req.sources else "relevant_passages")
@@ -223,7 +240,7 @@ class ResearchPlan:
                                 for u in c["urls"])
         return {"status": status, "checks": checks, "required": required, "supported_by": list(support),
                 **({"total_read_limit": req.read_ceiling} if req.read_ceiling is not None else {}),
-                "platform": req.platform, "target": req.target,
+                "platform": req.platform, "target": req.target or req.symbol,
                 "reads": len(task.readings), "failed_reads": len(task.failures),
                 "sites": list(self.request.sites), "source_count": len(self.request.sources),
                 "version": self.version, "round_limit": self.request.rounds,
@@ -257,7 +274,7 @@ class ResearchPlan:
             return halt("identifier_checked")
         if platform == "supplied":
             return halt("closed_pool")
-        if target and task.matches and not logs[-1].get("pending_checks"):
+        if target and not self.request.terms and task.matches and not logs[-1].get("pending_checks"):
             return halt("target_matched")
         if self.request.terms and not logs[-1]["pending_checks"]:
             return halt("document_terms_located" if self.request.document else "text_located")
@@ -306,7 +323,7 @@ class ResearchPlan:
             # Use the user's own words only. A web page cannot add a new condition.
             if task.remaining():
                 return Decision("remaining", q, cap, self.request.sites)
-            return search("original", q + " " + " ".join(f'"{t}"' for t in self.request.required_text))
+            return search("original", logs[0]["query"] + " " + " ".join(f'"{t}"' for t in self.request.required_text))
         if target:
             query = logs[-1]["query"]
             if count == 1 and re.fullmatch(r"[\w][\w. ]*", q):

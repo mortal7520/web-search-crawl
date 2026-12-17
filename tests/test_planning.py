@@ -448,3 +448,55 @@ def test_joint_context_takes_priority_over_first_occurrence(monkeypatch):
         point, = c["points"]
         assert body[point["start"]:point["end"]] == point["excerpt"] == "Record.walk(mode=False, flag=None)"
     assert "mode、flag  字符" in research(q, sources=URLS[:1], brief=True)
+
+
+@pytest.mark.parametrize("first", [
+    "tools.Record.walk(path)\nOther(mode,flag)",
+    "Record.walk(mode,flag)[¶](#other.Record.walk)",
+    "tools.Record.walk(path) and Other(mode,flag)",
+    "tools.Record.walk(mode,flag)[¶](#other.Record.walk)",
+    "tools.Record.walk(path)[¶](#tools.Record.walk)\nSee mode and flag.",
+])
+def test_wrong_object_does_not_end_research(monkeypatch, first):
+    q = "tools.Record.walk，正文必须包含“mode”和“flag”"
+    bodies = [first, "Other(mode,flag)", "Record.walk(mode,flag)[¶](#tools.Record.walk)"]
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=[dict(url=u) for u in URLS[:3]]))
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=bodies[URLS.index(u)],
+                                                          meta={"final_url": u}))
+    miss = dr.deep_research(q, max_fetch=1, rounds=1)
+    assert miss["evidence"]["assessment"]["status"] == "candidate"
+    assert not miss["evidence"]["assessment"]["supported_by"]
+    assert "signature_missing" in miss["evidence"]["gaps"]
+    assert not miss["ok"] and miss["error"] == "signature_missing"
+    found = dr.deep_research(q, max_fetch=1, rounds=3)
+    assert found["evidence"]["assessment"]["supported_by"] == [URLS[2]]
+    assert found["evidence"]["halt"] == "text_located"
+    assert len(found["rounds"]) == 3 and not found["rounds"][-1]["pending_checks"]
+
+
+@pytest.mark.parametrize("surface", ["library", "cli", "mcp"])
+def test_target_and_text_require_same_landing(monkeypatch, capsys, surface):
+    q = "calibration，正文必须包含“quartz”"
+    target = "Field Manual"
+    monkeypatch.setattr(dr, "federated_search", lambda *a, **kw: dict(ok=True, results=[dict(url=u) for u in URLS[:3]]))
+
+    def fetch(url, **kw):
+        return Page(url=url, status=200, title="Appendix" if url == URLS[1] else target,
+                    markdown="calibration without reference" if url == URLS[0] else "quartz calibration",
+                    meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "fetch", fetch)
+    split = dr.deep_research(q, target=target, rounds=2, max_fetch=1)
+    assert not split["evidence"]["assessment"]["supported_by"]
+    assert "target_terms_missing" in split["evidence"]["gaps"]
+    assert not split["ok"] and not split["evidence"]["direct"]
+    if surface == "cli":
+        assert main(["research", q, "--rounds", "3", "--max-fetch", "1", "--target", target]) == 0
+        result = json.loads(capsys.readouterr().out)
+    elif surface == "mcp":
+        result = json.loads(research(q, target=target, rounds=3, max_fetch=1))
+    else:
+        result = dr.deep_research(q, target=target, rounds=3, max_fetch=1)
+    assert result["evidence"]["assessment"]["supported_by"] == [URLS[2]]
+    assert "identity_unverified" in result["evidence"]["gaps"]
+    assert [item["url"] for item in result["evidence"]["direct"]] == [URLS[2]]

@@ -189,6 +189,8 @@ _GAPS = {"section_without_prose": "只找到相关章节线索，未定位到可
          "document_identity_uncertain": "网页标题与正文主标题或版本声明存在疑点，原件尚未核实。",
          "document_label_missing": "仅凭相关页面不能确认已找到指定文档。",
          "document_terms_missing": "尚未在同一份文档里核到所列文字。",
+         "signature_missing": "尚未在指定名称的同一个签名内核到全部文字。其他位置的文字只能当作线索。",
+         "target_terms_missing": "没有在名称或地址相符的同一份材料中核到全部文字。",
          "no_candidates": "本次未获得可读候选，不能断定原文不存在。",
          "no_matching_passage": "已读网页未能定位匹配片段。",
          "ambiguous_paper_title": "同名论文不止一条，无法判断要查哪一篇。",
@@ -251,6 +253,10 @@ def _outcome(result, by_url):
                   "section_located": "已定位指定章节。", "version_located": "已定位指定版本的摘要页。",
                   "address_located": "已定位指定仓库地址。", "passage_located": "已定位指定版本中的原文片段。"}
         refs = [by_url[u] for u in assessment.get("supported_by", ()) if u in by_url]
+        if assessment.get("required") == "signature":
+            labels["text_located"] = "已在指定名称的同一个签名中定位全部文字。"
+        elif assessment.get("required") == "target_text":
+            labels["text_located"] = "名称或地址与所列文字在同一份材料中匹配，来源身份仍需核实。"
         lines.append(labels[assessment["status"]] + "".join(f" [{i}]" for i in refs))
         if assessment.get("target"):
             lines.append("指定目标  " + _clean(assessment["target"]))
@@ -286,6 +292,8 @@ def _document_lines(evidence, by_url):
     lines = []
     if assessment := evidence.get("assessment"):
         spans = {}
+        if any(c["kind"] == "literal" and c["state"] == "candidate" for c in assessment.get("checks", ())):
+            lines.append("仅文字相符，未核到指定对象")
         for check in assessment.get("checks", ()):
             if check["kind"] == "document_label":
                 refs = " ".join(f"[{by_url[u]}]" for u in check["urls"])
@@ -613,7 +621,8 @@ def render_brief(result: dict[str, Any]) -> str:
             lines.append(f"另有 {len(evidence['weak_matches'])} 条候选与提问重合不足两个词，保留地址，未读取。")
     if passages:
         lines += _passage_lines(passages, by_url,
-                                supplemental=evidence.get("assessment", {}).get("required") == "body_text")
+                                supplemental=evidence.get("assessment", {}).get("required") in
+                                {"body_text", "signature", "target_text"})
     elif (not evidence["direct"] and not catalogue.get("records") and "paper_lookup" not in result
           and evidence.get("assessment", {}).get("status") not in {"text_located", "document_terms_located"}):
         lines.append("没有定位到与查询词匹配的原文段落。")

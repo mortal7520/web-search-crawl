@@ -517,7 +517,7 @@ def deep_research(
         match = re.fullmatch(r'([^“"]{1,240}?)\s*中?\s*(?:“([^”]+)”|"([^"]+)")\s*在哪一?页[?？]?', q)
         if match and (arxiv_version(match[1].strip()) or paper_title(match[1].strip())):
             q, find = match[1].strip(), match[2] or match[3]
-    if required_text and (find is not None or target or arxiv_version(q)):
+    if required_text and (find is not None or arxiv_version(q)):
         return {"ok": False, "error": "conflicting_body_requirement", "schema_version": schema_version}
     title = None
     if find is not None or column != "full":
@@ -580,12 +580,16 @@ def deep_research(
     if required_text:
         terms = tuple(dict.fromkeys((*terms, *required_text)))
         title_query = ""
+    subject = re.sub(r"(?i)(?:^|\s)site:\S+", "", search_query).strip()
+    symbol = subject if (required_text and not target and platform in {"web", "supplied"}
+                         and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", subject)) else ""
     req = ResearchRequest(question=query.strip(), platform=platform, target=target, sites=tuple(sites),
                           limit=limit, rounds=n_rounds, budget=fetch_budget, timeout=timeout,
                           version=version, sources=tuple(sources or ()), schema_version=int(schema_version),
                           track=track, recall=recall, find=find, column=column, paper_title=title,
                           title_query=title_query, document=document, terms=terms,
-                          search_query=search_query, read_ceiling=ceiling, strict_host=bool(host), required_text=required_text)
+                          search_query=search_query, read_ceiling=ceiling, strict_host=bool(host),
+                          required_text=required_text, symbol=symbol)
     return _execute(req, paper_reader)
 
 
@@ -887,6 +891,11 @@ def _deliver(run: _Run, halt: str, binding, previous) -> dict:
             evidence["gaps"].append("pdf_partial")
     if evidence:
         evidence["assessment"] = plan.assess(evidence)
+        if req.required_text and (req.symbol or target):
+            support = evidence["assessment"]["supported_by"]
+            evidence["direct"] = [d for d in evidence["direct"] if d["url"] in support]
+            if target and not support and evidence["stop"] == "name_matched":
+                evidence["stop"] = "target_terms_missing"
         if req.find or req.terms:
             task.rounds[-1]["progress"] = evidence["assessment"]["status"]
     tracking = {}
@@ -952,6 +961,8 @@ def _deliver(run: _Run, halt: str, binding, previous) -> dict:
         out_v2.update(ok=False, error="no_readable_sources")
     elif target and not task.matches:
         out_v2.update(ok=False, error="target_not_found")
+    elif req.required_text and (req.symbol or target) and not evidence["assessment"]["supported_by"]:
+        out_v2.update(ok=False, error="signature_missing" if req.symbol else "target_terms_missing")
     if track:
         out_v2["tracking"] = tracking
         if tracking.get("error"):

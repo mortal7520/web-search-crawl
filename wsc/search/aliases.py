@@ -122,6 +122,30 @@ def locate_title(text: str, title: str, *, exact: bool = False) -> dict[str, str
     return None
 
 
+def signature_excerpt(text: str, name: str, terms: tuple[str, ...]) -> dict | None:
+    """Bind requested text to one signature, never to a sibling on the same page."""
+    short = ".".join(name.split(".")[-2:])
+    for line in re.finditer(r"(?m)^[^\r\n]+", text):
+        if line.end() - line.start() > 2048:
+            continue
+        raw = line[0]
+        if not all(term in raw for term in terms):
+            continue
+        head, sep, tail = raw.strip().partition("(")
+        if not sep or head not in {name, short}:
+            continue
+        args, close, rest = tail.partition(")")
+        # An abbreviated name needs a matching local definition anchor.
+        if not close or "(" in args:
+            continue
+        if (head != name or rest) and not re.fullmatch(r"\[¶\]\(#" + re.escape(name) + r'(?:\s+"[^"]*")?\)', rest):
+            continue
+        if not all(any(_mentions(args, term, True)) for term in terms):
+            continue
+        return dict(start=line.start(), end=line.end(), excerpt=scrub_credentials(raw))
+    return None
+
+
 def shared_excerpt(text: str, terms: tuple[str, ...], query: str) -> dict | None:
     """Prefer one short line containing all terms, close to the subject if possible."""
     from heapq import merge
