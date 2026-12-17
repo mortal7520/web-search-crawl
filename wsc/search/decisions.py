@@ -20,9 +20,9 @@ def check_contrasts(claims):
             for claim, other in ((a, b), (b, a)):
                 claim["conflicts"].append(other["claim_id"])
                 claim["state"] = state
-        elif "different_version" in where:
+        elif where == {"applies", "different_version"}:
             state = "different_version"
-        elif "different_context" in where:
+        elif where == {"applies", "different_context"}:
             state = "different_context"
         else:
             state = "scope_unresolved"
@@ -36,15 +36,16 @@ def matrix(criteria, graph):
         groups.setdefault(item["text_sha256"], []).append(i)
     for term in criteria:
         by_text = {}
-        for key in term["anchors"]:
-            index = graph.anchors[key]["citation"]
-            by_text.setdefault(graph.artifacts[index]["text_sha256"], []).append(key)
+        for key in [*term["anchors"], *term.get("nearby", ())]:
+            index = graph.anchors.get(key, {}).get("citation")
+            if index in graph.artifacts:
+                by_text.setdefault(graph.artifacts[index]["text_sha256"], []).append(key)
         cells = []
         for digest, citations in groups.items():
             keys = by_text.get(digest, [])
             claims = [k for k, c in graph.claims.items() if c["anchor_id"] in keys]
-            cells.append(dict(citations=citations, anchors=keys, claims=claims,
-                              state=term["state"] if keys else "missing"))
+            state = term["state"] if any(k in term["anchors"] for k in keys) else "related" if keys else "missing"
+            cells.append(dict(citations=citations, anchors=keys, claims=claims, state=state))
         yield dict(term=term["term"], cells=cells)
 
 
@@ -67,10 +68,10 @@ def grounded_connection(change, claims, purpose):
         return False
     if link["kind"] == "bridge":
         shared = link["shared"].strip().casefold()
-        return (not link["requires"] and not link["boundary"] and len(shared) >= 2
+        return (not link["requires"] and not link["boundary"] and sum(c.isalnum() for c in shared) >= 2
                 and all(locate_title(c["quote"].casefold(), shared, exact=True, whole=True) for c in (left, right)))
     required, boundary = claims.get(link["requires"]), claims.get(link["boundary"])
     ends = {left["citation"], right["citation"]}
     return bool(supported(required) and supported(boundary)
                 and required["citation"] in ends and boundary["citation"] in ends
-                and required["quote"] != boundary["quote"] and boundary["relation"] == "limits")
+                and required["quote"].strip() != boundary["quote"].strip() and boundary["relation"] == "limits")

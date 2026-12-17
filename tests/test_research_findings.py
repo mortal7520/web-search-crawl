@@ -64,6 +64,9 @@ def test_challenge_is_not_automatically_a_contradiction(material, scope):
     assert r["contrasts"] == [dict(support="C1", challenge="C3", state=scope)]
     assert (r["state"] == "conflicted") == (scope == "conflicted")
     assert not r["findings"] and "C1 ↔ C3" in render_brief(result)
+    labels = dict(conflicted="同一判断有相反证据", different_version="对象版本不同",
+                  different_context="适用场景不同", scope_unresolved="可比性待核")
+    assert labels[scope] in render_brief(result)
 
 
 @pytest.mark.parametrize("kind,mode", [("transfer", "transfer"), ("combination", "compare"),
@@ -98,7 +101,10 @@ def test_two_ends_are_required_for_interpretation(material, kind, mode, case):
     assert len(material) == 2
     assert bool(result["research"]["findings"]) == (case == "accepted")
     if case == "accepted":
-        assert link["risk"] in render_brief(result)
+        brief = render_brief(result)
+        label = dict(transfer="可借用的机制", bridge="共同线索", combination="组合方式")[kind]
+        assert f"{label}  buffer" in brief and link["risk"] in brief and change["independence"] in brief
+        assert ("前提见 C2，限制见 C4" in brief) == (kind != "bridge")
         assert result["research"]["independence"] == "unverified"
 
 
@@ -153,3 +159,52 @@ def test_full_pair_does_not_miss_a_matching_run_between_windows(start):
     a = "h" * start + " ".join(shared)
     b = "g" * (3001 + 2 * start) + shared.swapcase()
     assert compare_full_pair(a, b) == compare_full_pair(b, a) == "text_overlap"
+
+
+def test_mixed_reasons_cannot_explain_a_disagreement(material):
+    m, reviews = session("counterexample", conflict=True)
+    reviews[0].update(applies=False, mismatch="different_version")
+    reviews[2].update(entailment="contradicted", applies=False, mismatch="different_context")
+    result = step(m, dict(reviews=reviews, findings=[]))["result"]["research"]
+    assert result["contrasts"][0]["state"] == "scope_unresolved"
+
+
+def test_one_exact_match_does_not_erase_related_evidence_elsewhere(material):
+    d = dr.deep_research(TOPIC, purpose="compare", sources=[A, B], needs=["packet buffer"])
+    row, = d["research"]["matrix"]
+    assert [cell["state"] for cell in row["cells"]] == ["related", "located"]
+    assert row["cells"][0]["anchors"] and row["cells"][1]["anchors"]
+
+
+@pytest.mark.parametrize("text,phrase", [
+    ("Compre café.", "caf"), ("drafts overdrawn", "draw"), ("водопровод", "провод"),
+    ("buffer_0", "buffer"), ("no Dockerfile", "Docker")])
+def test_whole_checks_reject_fragments_without_changing_fragment_lookups(text, phrase):
+    from wsc.search.aliases import locate_title
+    assert not locate_title(text, phrase, exact=True, whole=True)
+    assert locate_title(text, phrase, exact=True)
+    assert locate_title("不支持Docker运行", "Docker", exact=True, whole=True)
+
+
+def test_hosted_matrix_keeps_exact_related_missing_and_original_refs(material):
+    options = dict(query=TOPIC, purpose="compare", sources=[A, B, C], needs=["packet buffer", "obsolete"])
+    msg = step(json.loads(research_start(**options)))
+    for index in (1, 2, 3):
+        anchors = msg["request"]["arguments"]["artifact_chunk"]["anchors"]
+        if index == 2:
+            ref = next(a for a in anchors if "packet buffer" in a["excerpt"])
+            msg = step(msg, [dict(quote="A packet buffer absorbs sudden bursts.", anchor_id=ref["anchor_id"],
+                                   statement="A packet buffer absorbs sudden bursts.", relation="supports",
+                                   inferred=False)])
+        else:
+            msg = step(msg, [])
+    review = dict(claim_id="C1", applies=True, entailment="supported", reason="Direct quote.")
+    result = step(msg, dict(reviews=[review], findings=[]))["result"]
+    first, second = result["research"]["matrix"]
+    related, matched = first["cells"]
+    assert related["citations"] == [1, 3] and matched["citations"] == [2]
+    assert matched["claims"] == ["C1"] and not related["claims"]
+    assert all(not cell["claims"] for cell in second["cells"])
+    brief = render_brief(result)
+    assert f"[1,3] 相关 {related['anchors'][0]}" in brief
+    assert f"[2] 找到 {matched['anchors'][0]} C1" in brief and "[2] 未定位" in brief

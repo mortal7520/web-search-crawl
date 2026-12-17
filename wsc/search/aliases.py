@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 
 from markdown_it.helpers import parseLinkDestination
@@ -140,7 +141,8 @@ def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = Fal
 
 
 def _word(char):
-    return char.isascii() and (char.isalnum() or char == "_")
+    return char == "_" or ((char.isalnum() or unicodedata.combining(char))
+                           and unicodedata.east_asian_width(char) not in {"W", "F"})
 
 
 def signature_excerpt(text: str, name: str, terms: tuple[str, ...]) -> dict | None:

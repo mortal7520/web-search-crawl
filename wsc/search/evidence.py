@@ -118,10 +118,12 @@ class ResearchResult:
                 if "url" in point and "excerpt" in point:
                     points.append((point["url"], check["kind"], "", point))
         for term, matches in self.graph.conditions.items():
-            if matches:
-                points.extend((p["url"], "criterion", term, p) for p in matches)
-            else:
+            points.extend((p["url"], "criterion", term, p) for p in matches)
+            if not matches or self.spec.purpose == "compare":
+                found = {p["url"] for p in matches}
                 for url, (_, page) in pages.items():
+                    if url in found:
+                        continue
                     point = passage(page["markdown"], term)
                     if point and "error" not in point:
                         points.append((url, "related", term, point))
@@ -168,7 +170,8 @@ class ResearchResult:
             self.criteria.append(dict(term=term, origin="user" if term in self.spec.user_needs else "proposal",
                                       state="located" if exact else "related" if refs else "missing",
                                       scope="read_text" if term in self.graph.conditions else "selected_passages",
-                                      anchors=refs, entailment=UNVERIFIED))
+                                      anchors=refs, entailment=UNVERIFIED,
+                                      **({"nearby": related[term]} if exact and related.get(term) else {})))
         # Provenance is additional context, never evidence for a hard target.
         claim_anchors = set(self.graph.anchors)
         self.graph.relations = list(source_relations(self.evidence, {u: p[0] for u, p in pages.items()}, bind))
