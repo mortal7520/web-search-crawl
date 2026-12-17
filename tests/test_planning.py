@@ -699,3 +699,17 @@ def test_pinned_manual_and_contrasting_release(monkeypatch, mode):
         assert points[1]["changed_in"] == "1.8" and not points[1]["pinned"]
         from wsc.search.brief import render_brief
         assert "不能直接套用" in render_brief(d)
+
+
+def test_manual_empty_pool_researches_identifier_once(monkeypatch):
+    queries = []
+
+    def search(query, **opts):
+        queries.append(query)
+        return dict(ok=True, results=[])
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    d = dr.deep_research("只在 sample.example 查 Atlas 1.2 maps Tile.scale 如何选择", rounds=4)
+    assert len(queries) == 2
+    assert queries[-1] == 'site:sample.example Atlas "1.2" maps "Tile.scale"'
+    assert not d["ok"] and not d["evidence"]["assessment"]["supported_by"]

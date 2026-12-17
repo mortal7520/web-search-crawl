@@ -394,6 +394,12 @@ class ResearchPlan:
                 return Decision("remaining", query, cap, self.request.sites)
             return Decision(action, query, cap, self.request.sites, **kwargs)
 
+        if manual := self.request.manual:
+            if any(all(manual.priority(u)) for u in task.remaining()):
+                return Decision("remaining", q, cap, self.request.sites)
+            sites = " ".join(f"site:{site}" for site in self.request.sites)
+            probe = f'{sites} {manual.product} "{manual.series}" {manual.module} "{manual.name}"'
+            return search("original", probe.strip())
         if any((origin := task.discovery[u].get("recovered_by"))
                and (not self.request.required_text or origin != "citation") for u in task.remaining()):
             return Decision("remaining", q, cap, self.request.sites)
