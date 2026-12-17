@@ -91,6 +91,54 @@ def test_edition_specific_reference_beats_preferred_display_url(monkeypatch):
     assert calls == [MIRROR, MORE]
 
 
+@pytest.mark.parametrize("first, second, landed", [
+    (MORE, MORE, MORE), (PAPER, MORE, MORE),
+])
+def test_every_requested_route_survives_citation_deduplication(monkeypatch, first, second, landed):
+    urls = [MIRROR, RECORD, PAPER]
+    simulate(monkeypatch, urls, HINT)
+    read = dr.fetch
+
+    def redirected(url, **options):
+        page = read(url, **options)
+        page.meta["final_url"] = {RECORD: first, PAPER: second}.get(url, url)
+        return page
+
+    monkeypatch.setattr(dr, "fetch", redirected)
+    result = dr.deep_research("cycle", rounds=1)
+    row = next(r for r in result["evidence"]["source_traces"] if r["requested"] == PAPER)
+    assert row["state"] == "redirected" and row["to"] == landed
+    assert [r["url"] for r in result["citations"]].count(landed) == 1
+    from wsc.search.brief import render_brief
+    assert PAPER in render_brief(result)
+
+
+def test_relative_destinations_require_an_actual_link_and_matching_search_hit(monkeypatch):
+    urls = [MIRROR, RECORD, MORE]
+    calls = simulate(monkeypatch, urls, "")
+    read = dr.fetch
+    body = ('# News\r\n\r\nSee the [tidal survey](opinion#entry "station") for details.\r\n'
+            '[other](https://unknown.example/)')
+
+    def relative(url, **kw):
+        page = read(url, **kw)
+        if url == MIRROR:
+            page.links = [MORE+"#entry"]
+            page.markdown = body
+        return page
+
+    monkeypatch.setattr(dr, "fetch", relative)
+    result = dr.deep_research("tidal", rounds=1, max_fetch=2)
+    assert calls == [MIRROR, MORE]
+    proof, = result["evidence"]["discoveries"]
+    assert proof["to"] == MORE and proof["excerpt"] == body[proof["start"]:proof["end"]]
+    assert "tidal survey" in proof["excerpt"] and proof["start"] == len("# News\r\n\r\n")
+    from wsc.search.provenance import relative_references
+    page = dict(url=MIRROR, meta={"final_url": MIRROR}, links=[MORE+"#entry"])
+    for text in ['[only](opinion#entry)', 'See [X](opinion#other).', '```\nSee [x](opinion#entry).\n```']:
+        assert not list(relative_references(dict(page, markdown=text)))
+
+
 def test_invalid_metadata_is_inert():
     html = ('<base href="https://other.example/"><link rel="canonical" href="/next">'
             '<meta name="DC.Source" content="ordinary prose"><q cite="http://127.0.0.1/">no</q>'

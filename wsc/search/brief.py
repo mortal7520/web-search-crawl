@@ -174,7 +174,9 @@ def render_brief(result: dict[str, Any]) -> str:
         states = {"matched_url": "已读到该地址", "redirected": "发生跳转，原址未核",
                   "unknown_landing": "落点未核", "unconfirmed": "未取得可核正文", "unread": "候选未读"}
         for row in evidence["source_traces"][:8]:
-            dest = f"[{by_url[row['to']]}]" if "to" in row else _clean(row["requested"])
+            dest = _clean(row["requested"])
+            if "to" in row:
+                dest += f"  → [{by_url[row['to']]}]"
             lines.append(f"[{by_url[row['from']]}] {names[row['kind']]} → {dest}  "
                          f"{states[row['state']]}  ·  {row['field']}")
     if evidence.get("source_comparison"):

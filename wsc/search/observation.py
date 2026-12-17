@@ -12,7 +12,7 @@ from wsc.search.brief import _terms, passage
 from wsc.search.comparison import compare_sources
 from wsc.search.criteria import version_request
 from wsc.search.fusion import candidate_key, requested_title
-from wsc.search.provenance import preferred, trace
+from wsc.search.provenance import preferred, relative_references, trace
 
 
 def arxiv_version(query: str) -> str:
@@ -64,6 +64,7 @@ class Observation:
         self.links: dict[str, str] = {}
         self.originals: dict[str, dict[str, Any]] = {}
         self.origins: dict[tuple[str, str], dict] = {}
+        self.landings: dict[str, dict] = {}
         self.matches: list[str] = []
         self.attempted: set[str] = set()
         self.context: dict[tuple[str, str], dict[str, Any]] = {}
@@ -194,9 +195,12 @@ class Observation:
         key = candidate_key(url)
         self.seen.add(key)
         declarations = page.pop("_declarations", ())
-        if key in self.originals:
+        # One citation per landing, but keep every observed request route.
+        original = self.originals.setdefault(key, page)
+        requested = candidate_key(page.get("input_url") or url)
+        self.landings[requested] = {"url": original["url"], "final": (page.get("meta") or {}).get("final_url")}
+        if original is not page:
             return
-        self.originals[key] = page
         for claim in declarations:
             self.origins[url, claim["key"]] = {"from": url, **claim}
         self.aliases.extend(page.get("language_titles", ()))
@@ -207,6 +211,10 @@ class Observation:
             self.passages.append({"url": url, **selected})
         if version or self._matches(url, str(page.get("title") or "")):
             self.matches.append(url)
+        for dest, proof in relative_references(page):
+            if dest != key:
+                self.links[dest] = url
+                self.context.setdefault((url, dest), proof)
         for link in page.get("links") or []:
             if isinstance(link, str):
                 dest = candidate_key(link)
@@ -285,7 +293,7 @@ class Observation:
         # not a second independent confirmation or a claim of authorship.
         destinations = {candidate_key(p["input_url"]): p for p in self.originals.values()}
         destinations.update(self.originals)
-        if self.origins and (rows := trace(self.origins, self.discovery, self.seen, destinations)):
+        if self.origins and (rows := trace(self.origins, self.discovery, self.seen, self.landings)):
             evidence["source_traces"] = rows
         discoveries = []
         for (origin, link), proof in self.context.items():

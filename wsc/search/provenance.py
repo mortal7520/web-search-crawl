@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import re
 from urllib.parse import urljoin
 
+from markdown_it import MarkdownIt
 from selectolax.lexbor import LexborHTMLParser
 
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
@@ -80,6 +82,52 @@ def declarations(url: str, html: str) -> list[dict]:
     return list(by_key.values())[:16]
 
 
+def relative_references(page: dict):
+    """Join relative Markdown destinations to extracted links without inventing URLs."""
+    url = page["url"]
+    links = {s for s in page.get("links", ()) if isinstance(s, str) and 0 < len(s) <= 400}
+    text = page["markdown"]
+    if not links or (page.get("meta") or {}).get("final_url") != url or "](" not in text:
+        return
+    sample = text[:96000]
+    if len(sample) < len(text):
+        sample = sample.rpartition("\n")[0]
+    lines = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", sample)), len(sample)]
+    parser = MarkdownIt("commonmark")
+    for block in parser.parse(sample):
+        if block.type != "inline" or not block.map or "](" not in block.content:
+            continue
+        # Retain the original page offsets even with CRLF and repeated text.
+        start, end = (lines[i] for i in block.map)
+        if end - start > 720:
+            continue
+        inside = False
+        prose = []
+        mentioned = []
+        for token in block.children or ():
+            if token.type == "link_open":
+                inside = True
+                href = token.attrGet("href")
+                if not href or href.startswith(("#", "//")) or ":" in href.split("/", 1)[0]:
+                    continue
+                try:
+                    resolved = urljoin(url, href)
+                except ValueError:
+                    continue
+                if resolved in links:
+                    mentioned.append(resolved)
+            elif token.type == "link_close":
+                inside = False
+            elif not inside and token.type == "text":
+                prose.append(token.content)
+        if not mentioned or not any(ch.isalnum() for ch in "".join(prose)):
+            continue
+        excerpt = text[start:end].rstrip("\r\n")
+        for dest in mentioned:
+            yield candidate_key(dest), {"start": start, "end": start+len(excerpt),
+                                        "excerpt": scrub_credentials(excerpt)}
+
+
 def preferred(origins: dict, pending: dict, seen: set) -> tuple[str, dict] | None:
     """Choose by specificity of a declaration, then by original result order."""
     by_key = {}
@@ -91,7 +139,7 @@ def preferred(origins: dict, pending: dict, seen: set) -> tuple[str, dict] | Non
     return min(options, key=lambda pair: _ORDER.index(pair[1]["kind"]), default=None)
 
 
-def trace(origins: dict, discovery: dict, seen: set, destinations: dict) -> list[dict]:
+def trace(origins: dict, discovery: dict, seen: set, landings: dict) -> list[dict]:
     """Join on the requested address. Redirected and unverified landings stay distinct."""
     candidates = {candidate_key(u): u for u in reversed(discovery)}
     rows = []
@@ -99,11 +147,11 @@ def trace(origins: dict, discovery: dict, seen: set, destinations: dict) -> list
         if dest not in candidates:
             continue
         row = {"from": source, "requested": candidates[dest], "field": claim["field"], "kind": claim["kind"]}
-        page = destinations.get(dest)
+        page = landings.get(dest)
         if not page:
             row["state"] = "unconfirmed" if dest in seen else "unread"
         else:
-            final = (page.get("meta") or {}).get("final_url")
+            final = page["final"]
             row["to"] = page["url"]
             row["state"] = ("unknown_landing" if not final else
                             "matched_url" if candidate_key(final) == dest else "redirected")
