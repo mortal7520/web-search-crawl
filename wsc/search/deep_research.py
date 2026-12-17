@@ -9,6 +9,8 @@ import queue
 import re
 import threading
 import time
+import urllib.parse
+from difflib import SequenceMatcher
 from typing import Any
 
 from wsc.fetch.router import fetch
@@ -20,6 +22,7 @@ from wsc.search.fusion import fuse_and_deduplicate, rerank
 from wsc.search.providers import (
     available_tier0_providers,
     is_cjk_query,
+    matches_site,
     search_arxiv,
     search_ddgs,
     search_github,
@@ -27,6 +30,7 @@ from wsc.search.providers import (
     search_openserp,
     search_platform_cli,
     search_tailnet_searxng,
+    target_sites,
 )
 
 _BANDIT = BanditRouter()
@@ -41,7 +45,7 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    raw = f"{q.lower()}|{plat}|{int(limit)}|{','.join(engines)}"
+    raw = f"v2|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -79,6 +83,7 @@ def federated_search(
             set_search_cache(ckey, res, ttl=cache_ttl)
         return res
 
+    sites = target_sites(q)
     cancel_ev = threading.Event()
     task_map: dict[str, Any] = {}
     if "tier0" in engines:
@@ -111,6 +116,10 @@ def federated_search(
         rows: list[dict[str, Any]] = []
         try:
             rows = fn() or []
+            if sites:
+                # Apply before early completion: off-site hits must not crowd
+                # out the requested source, including on first-party routes.
+                rows = [r for r in rows if matches_site(urllib.parse.urlsplit(r["url"]).hostname or "", sites)]
         except Exception:
             rows = []
         done_q.put((name, rows, time.perf_counter() - t0))
@@ -169,22 +178,36 @@ def federated_search(
     return res
 
 
+def _usable(page: dict[str, Any]) -> bool:
+    return (not page.get("error") and 200 <= int(page.get("status") or 0) < 400
+            and bool((page.get("markdown") or "").strip())
+            and (page.get("meta") or {}).get("text_quality") not in {"low", "incomplete"})
+
+
 def _derive_followup_query(query: str, fetched_pages: list[dict[str, Any]]) -> str:
-    """Derive a concrete Round-2 verification/contrast query without requiring an external LLM."""
-    base_toks = set(re.findall(r"[a-zA-Z0-9_-]{3,}|[\u4e00-\u9fff]{2,}", query.lower()))
-    extra: list[str] = []
+    """Refine with a short title fragment from a readable source."""
     for pg in fetched_pages:
-        title = str(pg.get("title") or "")
-        for tok in re.findall(r"[A-Za-z0-9_-]{4,}|[\u4e00-\u9fff]{2,4}", title):
-            if tok.lower() not in base_toks and tok not in extra:
-                extra.append(tok)
-                if len(extra) >= 2:
-                    break
-        if len(extra) >= 2:
-            break
-    if extra:
-        return f"{query} {' '.join(extra)} architecture pitfalls"
-    return f"{query} official documentation pitfalls"
+        if not _usable(pg):
+            continue
+        title = re.sub(re.escape(query), " ", pg.get("title") or "", flags=re.I)
+        words = re.findall(r"[^\W_]{2,}", title[:256])
+        extra = []
+        for term in words:
+            if is_cjk_query(term) and len(term) > 8:
+                # Prefer a phrase that also occurs in the body to a title cut
+                # at an arbitrary character or an entire unsegmented headline.
+                match = SequenceMatcher(None, term, pg["markdown"][:6000], autojunk=False).find_longest_match()
+                if not 2 <= match.size <= 12:
+                    continue
+                term = term[match.a:match.a + match.size]
+            if len(term) > 32 or term.casefold() in query.casefold() or term.isnumeric() or term.upper() in {"AND", "OR", "NOT"}:
+                continue
+            extra.append(term)
+            if is_cjk_query(term) or len(extra) >= 5:
+                break
+        if extra:
+            return f"{query} {' '.join(extra)}"
+    return query
 
 
 def deep_research(
@@ -247,6 +270,8 @@ def deep_research(
         })
         if ridx < n_rounds:
             cur_query = _derive_followup_query(q, fetched)
+            if any(r["query"] == cur_query for r in round_logs):
+                break
 
     any_round_ok = any(r["ok"] for r in round_logs)
     if int(schema_version) <= 1:
@@ -261,12 +286,9 @@ def deep_research(
             out_v1["error"] = last_search_err or "all search rounds failed"
         return out_v1
 
-    good_pages = [
-        p for p in all_pages
-        if not p.get("error") and 200 <= int(p.get("status") or 0) < 400 and len((p.get("markdown") or "").strip()) > 0
-    ]
+    good_pages = [p for p in all_pages if _usable(p)]
     failed_fetches = [
-        {"url": p.get("url"), "engine": p.get("engine"), "status": p.get("status"), "error": p.get("error") or "empty_content"}
+        {"url": p.get("url"), "engine": p.get("engine"), "status": p.get("status"), "error": p.get("error") or (p.get("meta") or {}).get("text_quality") or "empty_content"}
         for p in all_pages
         if p not in good_pages
     ]

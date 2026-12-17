@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -55,9 +57,20 @@ _URL_SCHEME_STOP = frozenset({
 _SEARCH_OP_RE = re.compile(r"\b(?:site|inurl|intitle|filetype|ext|cache):[^\s]+", re.I)
 
 
+def target_sites(query: str) -> tuple[str, ...]:
+    """Positive host filters, including subdomains but never lookalike suffixes."""
+    return tuple(re.findall(r"(?:^|\s)site:([\w.-]+)(?=/|\s|$)", (query or "").lower()))
+
+
+def matches_site(host: str, sites: tuple[str, ...]) -> bool:
+    return any(host == site or host.endswith("." + site) for site in sites)
+
+
 def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform: str = "web") -> list[dict[str, Any]]:
     is_cjk = is_cjk_query(query)
     semantic_query = _SEARCH_OP_RE.sub(" ", query or "")
+    # An explicit site request takes precedence over the generic noise filter.
+    sites = target_sites(query)
     q_tokens = {t for t in _ASCII_TOK_RE.findall(semantic_query.lower()) if t not in _URL_SCHEME_STOP}
     out: list[dict[str, Any]] = []
     for r in rows:
@@ -72,12 +85,13 @@ def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform:
         host = (sp.hostname or "").lower()
         if host.endswith("bing.com") and "/ck/a" in url:
             continue
-        host_mentioned = any(tok in host.split(".") for tok in q_tokens)
+        targeted = matches_site(host, sites)
+        host_mentioned = targeted or any(tok in host.split(".") for tok in q_tokens)
         if not is_cjk and platform == "web" and not host_mentioned and (host in _CN_NOISE_DOMAINS or any(host.endswith("." + d) for d in _CN_NOISE_DOMAINS)):
             continue
         title = str(r.get("title") or r.get("name") or "").strip()
         snippet = str(r.get("snippet") or r.get("body") or r.get("content") or r.get("description") or r.get("summary") or "").strip()[:500]
-        if not is_cjk and platform == "web":
+        if not is_cjk and platform == "web" and (q_tokens or not targeted):
             sample = f"{title} {snippet}".strip()
             non_ws = re.sub(r"\s+", "", sample)
             if len(non_ws) >= 12:
@@ -321,18 +335,41 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
     if not exe or exe.lower().endswith((".cmd", ".bat")):
         return []
     try:
-        rc, out_b, _ = run_cmd(
-            [exe, "search", "repos", "--limit", str(limit), "--json", "fullName,url,description,stargazersCount", "--", query],
-            timeout=15.0,
-            cancel_event=cancel_event,
-        )
-        if rc != 0:
+        # gh quotes each argument separately. Keep user phrases together, but
+        # do not turn every multi-term search into an exact phrase.
+        lexer = shlex.shlex(query, posix=True)
+        lexer.whitespace_split = True
+        lexer.quotes, lexer.commenters, lexer.escape = '"', "", ""
+        try:
+            terms = [word for word in lexer if word]
+        except ValueError:
+            # Unpaired inch marks and unfinished quotes are still searchable.
+            terms = query.split()
+        if not terms:
             return []
+        cmd = [exe, "search", "repos", "--limit", str(limit), "--json", "fullName,url,description,stargazersCount"]
+        deadline = time.monotonic() + 15.0
+        for extra in ([], ["--match", "name,description,readme"]):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                return []
+            rc, out_b, _ = run_cmd([*cmd, *extra, "--", *terms], timeout=remaining, cancel_event=cancel_event)
+            if rc != 0:
+                return []
+            hits = json.loads(out_b.decode("utf-8", "replace"))
+            # Only widen an empty, plain GitHub search. Respect explicit
+            # qualifiers and keep the federated fan-out to a single call.
+            if hits or source != "gh_cli" or len(terms) < 2 or ":" in query or '"' in query:
+                break
         rows = [
             {"title": r.get("fullName", ""), "url": r.get("url", ""), "snippet": f"[stars:{r.get('stargazersCount', 0)}] {r.get('description') or ''}"}
-            for r in json.loads(out_b.decode("utf-8", "replace"))
+            for r in hits
         ]
-        return clean_rows(rows, query=query, source=source, platform="github")
+        cleaned = clean_rows(rows, query=query, source=source, platform="github")
+        if extra:
+            for row in cleaned:
+                row["match_scope"] = "name,description,readme"
+        return cleaned
     except Exception:
         return []
 

@@ -97,3 +97,115 @@ def test_deep_research_v2_multi_round(monkeypatch):
 
     res = dr.deep_research("LanceDB hybrid", rounds=2, schema_version=2)
     assert res["ok"] and res["schema_version"] == 2 and len(res["rounds"]) == 2 and len(res["citations"]) == 2
+
+
+def test_github_terms_and_bounded_readme_recall(monkeypatch):
+    from wsc.search import providers
+
+    calls = []
+    hit = b'[{"fullName":"demo/paper","url":"https://github.com/demo/paper"}]'
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs["timeout"]))
+        return 0, hit if "--match" in cmd else b"[]", b""
+
+    monkeypatch.setattr(providers, "find_bin", lambda *args: "gh.exe")
+    monkeypatch.setattr(providers, "run_cmd", run)
+    rows = providers.search_github("白墨 刀线", 4)
+    assert len(calls) == 2 and calls[0][0][-3:] == ["--", "白墨", "刀线"]
+    assert calls[1][0][-5:] == ["--match", "name,description,readme", "--", "白墨", "刀线"]
+    assert 0 < calls[1][1] <= calls[0][1] <= 15
+    assert rows[0]["match_scope"].endswith("readme")
+    calls.clear()
+    providers.search_github('C# "white ink" in:readme --help', 4)
+    assert len(calls) == 1 and calls[0][0][-5:] == ["--", "C#", "white ink", "in:readme", "--help"]
+    providers.search_github("hello world", 4, source="firstparty:github")
+    assert len(calls) == 2
+    providers.search_github('6" acrylic', 4)
+    assert calls[-1][0][-3:] == ["--", '6"', "acrylic"]
+
+
+def test_github_no_expansion_after_error_or_cancel(monkeypatch):
+    import threading
+    from wsc.search import providers
+
+    called = []
+    cancel = threading.Event()
+    monkeypatch.setattr(providers, "find_bin", lambda *args: "gh.exe")
+
+    def run(cmd, **kwargs):
+        called.append(cmd)
+        if len(called) == 1:
+            return 1, b"[]", b""
+        cancel.set()
+        return 0, b"[]", b""
+
+    monkeypatch.setattr(providers, "run_cmd", run)
+    for _ in range(3):
+        assert not providers.search_github("one two", 3, cancel_event=cancel)
+    assert len(called) == 2
+
+
+def test_explicit_site_and_case_sensitive_lookup():
+    from wsc.search.providers import clean_rows
+    from wsc.search.deep_research import _cache_key
+
+    target = {"title": "Async Python", "url": "https://blog.csdn.net/author/123"}
+    others = [dict(target, url="https://other.csdn.net/123"), dict(target, url="http://127.0.0.1/")]
+    rows = clean_rows([target, *others], query="site:blog.csdn.net Async Python", source="test")
+    assert [r["url"] for r in rows] == [target["url"]]
+    assert not clean_rows([target], query="-site:blog.csdn.net Async Python", source="test")
+    assert _cache_key("AbC123", "web", 5, ()) != _cache_key("abc123", "web", 5, ())
+
+
+def test_site_filter_before_ranking_with_mixed_hosts(monkeypatch):
+    import importlib
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    hosts = ("other.example.org", "blog.csdn.net.example.org", "blog.csdn.net", "en.blog.csdn.net")
+    rows = [{"url": f"https://{host}/item", "title": host} for host in hosts]
+    monkeypatch.setattr(dr, "search_ddgs", lambda q, n: rows)
+    monkeypatch.setattr(dr, "rerank", lambda q, items, top_k: (items[:top_k], "test"))
+    for term in ("oral history", "口述史"):
+        result = dr.federated_search("site:blog.csdn.net " + term, limit=2, engines=("ddgs",), cache_ttl=0)
+        assert [r["url"] for r in result["results"]] == [r["url"] for r in rows[2:]]
+
+
+def test_distinct_titles_under_shared_boilerplate():
+    from wsc.search.fusion import fuse_and_deduplicate
+
+    titles = ["機械学習", "カタカナ", "기계학습", "영상인식", "Dataset A", "Dataset B", "Dataset B"]
+    rows = [dict(title=t, url=f"https://example.org/{i}", snippet="Open source research dataset 2026 " * 6)
+            for i, t in enumerate(titles)]
+    assert [r["title"] for r in fuse_and_deduplicate(rows)] == titles[:-1]
+
+
+def test_research_uses_only_readable_sources_and_stops_on_repeat(monkeypatch):
+    import importlib
+    from wsc.kernel.models import Page
+
+    dr = importlib.import_module("wsc.search.deep_research")
+    pages = [
+        Page(url="https://example.org/1", status=403, title="Forbidden", error="blocked"),
+        Page(url="https://example.org/2", status=200, title="Other", markdown="bad", meta={"text_quality": "low"}),
+        Page(url="https://example.org/3", status=200, title="アクリルスタンド 入稿", markdown="sample"),
+    ]
+    by_url = {p.url: p for p in pages}
+    monkeypatch.setattr(dr, "federated_search", lambda q, **kw: {"ok": True, "results": [{"url": u} for u in by_url]})
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: by_url[u])
+    result = dr.deep_research("アクリルスタンド", rounds=3)
+    assert [r["query"] for r in result["rounds"]] == ["アクリルスタンド", "アクリルスタンド 入稿"]
+    assert [c["url"] for c in result["citations"]] == [pages[2].url]
+    assert [f["error"] for f in result["failed_fetches"]] == ["blocked", "low"]
+
+
+def test_followup_keeps_title_context_and_limits_long_unsegmented_text():
+    from wsc.search.deep_research import _derive_followup_query
+
+    def refine(q, title, body="body"):
+        return _derive_followup_query(q, [dict(title=title, status=200, markdown=body)])
+
+    assert refine("pattern", "The making of cast paper") == "pattern The making of cast paper"
+    title = "口述史从老作坊的清晨谈起一名老师傅讲述铸纸工艺如何从传统手艺变成现代展览艺术"
+    assert refine("口述史", title, "我跟父亲学的是铸纸工艺。") == "口述史 铸纸工艺"
+    assert refine("字形", "字形") == "字形"

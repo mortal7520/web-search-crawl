@@ -79,12 +79,15 @@ def fuse_and_deduplicate(rows_or_lists: list[dict[str, Any]] | dict[str, list[di
 
         lsh = RMinHashLSH(threshold=0.8, num_perm=64, num_bands=16)
         kept: list[dict[str, Any]] = []
+        # Shared boilerplate can dominate the fingerprint, especially when
+        # titles use scripts outside the tokenizer. Require title agreement.
+        titles = [" ".join(str(row.get("title") or "").split()) for row in uniq]
         for idx, r in enumerate(uniq):
             mh = RMinHash(num_perm=64, seed=42)
             toks = _tokenize_for_rensa(f"{r.get('title', '')} {r.get('snippet', '')}")
             if toks:
                 mh.update(toks)
-                if not lsh.query(mh):
+                if not titles[idx] or not any(titles[j] == titles[idx] for j in lsh.query(mh)):
                     lsh.insert(idx, mh)
                     kept.append(r)
             else:
