@@ -65,9 +65,16 @@ def text(value: object, cap=480) -> bool:
             and scrub_credentials(value) == value)
 
 
-def _rows(value, cap, keys):
+def _rows(value, cap, keys, optional=()):
     return (type(value) is list and len(value) <= cap
-            and all(type(row) is dict and row.keys() == keys for row in value))
+            and all(type(row) is dict and keys <= row.keys() <= keys | set(optional) for row in value))
+
+
+def _connection(row):
+    return (type(row) is dict and row.keys() == {"kind", "shared", "requires", "boundary", "risk"}
+            and row["kind"] in ("transfer", "bridge", "combination")
+            and text(row["shared"], 240) and text(row["risk"])
+            and all(row[key] == "" or text(row[key], 12) for key in ("requires", "boundary")))
 
 
 def valid(method, value) -> bool:
@@ -85,14 +92,17 @@ def valid(method, value) -> bool:
             and type(v["inferred"]) is bool for v in value))
     if method != "synthesize_delta" or type(value) is not dict or value.keys() != SHAPES[method].keys():
         return False
-    return (_rows(value["reviews"], 24, SHAPES[method]["reviews"][0].keys())
-            and _rows(value["findings"], 6, SHAPES[method]["findings"][0].keys())
+    return (_rows(value["reviews"], 24, SHAPES[method]["reviews"][0].keys(), ("mismatch",))
+            and _rows(value["findings"], 6, SHAPES[method]["findings"][0].keys(), ("connection",))
             and all(text(r["claim_id"], 12) and type(r["applies"]) is bool
+                    and ("mismatch" not in r or (not r["applies"]
+                         and r["mismatch"] in ("different_version", "different_context", "unresolved")))
                     and r["entailment"] in ("supported", "contradicted", "unknown")
                     and text(r["reason"]) for r in value["reviews"])
             and all(r["kind"] in ("original_detail", "independent_delta")
                     and text(r["main"], 12) and text(r["additional"], 12)
                     and text(r["before"]) and text(r["changes_decision"])
+                    and ("connection" not in r or _connection(r["connection"]))
                     and (r["independence"] == "" or text(r["independence"])) for r in value["findings"]))
 
 

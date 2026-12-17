@@ -571,7 +571,7 @@ class EvidenceGraph:
         if not self.register_landing(page):
             return
         for term, points in self.conditions.items():
-            match = locate_title(page["markdown"], term, exact=True)
+            match = locate_title(page["markdown"], term, exact=True, whole=True)
             if match and page["markdown"][match["start"]:match["end"]] == match["excerpt"]:
                 points.append({"url": url, **match})
         if section:

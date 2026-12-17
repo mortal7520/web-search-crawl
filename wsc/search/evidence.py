@@ -13,6 +13,7 @@ from wsc.search.brief import passage
 from wsc.search.cognition import Cognition, ProposedClaim, UNVERIFIED
 from wsc.search.comparison import source_relations
 from wsc.search.criteria import literal_spans
+from wsc.search.decisions import check_contrasts, grounded_connection, matrix
 from wsc.search.providers import _domain
 
 if TYPE_CHECKING:
@@ -102,6 +103,7 @@ class ResearchResult:
     cognition: Cognition
     findings: list[dict] = field(default_factory=list)
     criteria: list[dict] = field(default_factory=list)
+    contrasts: list[dict] = field(default_factory=list)
     rejected: int = 0
 
     def _locate(self):
@@ -128,7 +130,7 @@ class ResearchResult:
             for url in supported:
                 if url in pages:
                     for term in self.spec.needs:
-                        if point := locate_title(pages[url][1]["markdown"], term, exact=True):
+                        if point := locate_title(pages[url][1]["markdown"], term, exact=True, whole=True):
                             points.append((url, "criterion", term, point))
         positions, mentions, related = {}, {}, {}
         texts = {i: p for i, p in pages.values()}
@@ -160,7 +162,7 @@ class ResearchResult:
             exact = mentions.get(term, [])
             if term not in self.graph.conditions:
                 exact = [k for k, a in self.graph.anchors.items()
-                         if a["citation"] in allowed and locate_title(a["excerpt"], term, exact=True)]
+                         if a["citation"] in allowed and locate_title(a["excerpt"], term, exact=True, whole=True)]
             refs = exact or related.get(term, [])
             self.criteria.append(dict(term=term, origin="user" if term in self.spec.user_needs else "proposal",
                                       state="located" if exact else "related" if refs else "missing",
@@ -220,7 +222,7 @@ class ResearchResult:
             claim = claims[key]
             claim.update(entailment=review["entailment"], judgment=review["reason"],
                          judged_by=self.cognition.log[-1]["tier"],
-                         version_condition="applies" if review["applies"] else "unresolved")
+                         version_condition="applies" if review["applies"] else review.get("mismatch", "unresolved"))
             if not review["applies"] or claim["inferred"] or claim["relation"] == "unknown":
                 continue
             if (claim["origin"] == "secondary" and claim["entailment"] == "supported"
@@ -231,16 +233,7 @@ class ResearchResult:
                     and claim["statement"] == claim["quote"]
                     and claim["relation"] == "supports"):
                 claim["state"] = "verified_primary"
-        for key, claim in claims.items():
-            if claim["version_condition"] != "applies" or claim["inferred"]:
-                continue
-            for other, b in claims.items():
-                if (b["inferred"] or b["version_condition"] != "applies"
-                        or b["statement"] != claim["statement"] or b["quote"] == claim["quote"]):
-                    continue
-                if {claim["entailment"], b["entailment"]} == {"supported", "contradicted"}:
-                    claim["conflicts"].append(other)
-                    claim["state"] = "conflicted"
+        self.contrasts = list(check_contrasts(claims))
         for finding in draft["findings"]:
             a, b = claims.get(finding["main"]), claims.get(finding["additional"])
             if a and b and self._admits(finding, a, b) and finding not in self.findings:
@@ -249,8 +242,7 @@ class ResearchResult:
                 self.rejected += 1
 
     def _admits(self, finding, a, b):
-        if any(c["entailment"] != "supported" or c["version_condition"] != "applies"
-               or c["inferred"] or c["state"] == "conflicted" or c["relation"] == "unknown" for c in (a, b)):
+        if not grounded_connection(finding, self.graph.claims, self.spec.purpose):
             return False
         if (finding["before"].strip() == finding["changes_decision"].strip()
                 or a["quote"].strip() == b["quote"].strip()):
@@ -319,7 +311,15 @@ class ResearchResult:
             draft = yield from self.cognition.ask("synthesize_delta", spec=spec, verified_graph={
                 "artifacts": list(self.graph.artifacts.values()), "proposals": list(self.graph.claims.values()),
                 "gaps": self.evidence["gaps"], "criteria": self.criteria, "basis": "anchors_only",
-                "relations": self.graph.relations, "independence": "unverified"})
+                "relations": self.graph.relations, "independence": "unverified",
+                "optional_review_field": "When applies=false, mismatch=different_version|different_context|unresolved",
+                "optional_finding_field": {"connection": {
+                    "kind": "transfer|combination|bridge", "shared": "mechanism or exact shared bridge phrase",
+                    "requires": "C3", "boundary": "C4", "risk": "what could fail, or integration cost"}},
+                "connection_rules": ("For transfer and combination, cite applicable supported claims for both "
+                                     "a prerequisite and a distinct limitation from the two texts. "
+                                     "Transfer mode requires this for independent findings. For bridge, leave "
+                                     "requires and boundary empty and quote the bridge phrase on both sides.")})
             if draft:
                 self._review(draft)
 
@@ -333,7 +333,8 @@ class ResearchResult:
                  "candidate" if graph.anchors or graph.artifacts else "missing")
         return dict(task=task_view(self.spec), frontier=graph.frontier.snapshot(),
                     reads=graph.read_ledger(self.spec), criteria=self.criteria,
-                    relations=graph.relations, independence="unverified",
+                    relations=graph.relations, independence="unverified", contrasts=self.contrasts,
+                    matrix=list(matrix(self.criteria, graph)) if self.spec.purpose == "compare" else [],
                     distinct_texts=len({a["text_sha256"] for a in graph.artifacts.values()}),
                     cognition=self.cognition.report(), state=state,
                     entailment="per_claim" if assessed else UNVERIFIED,

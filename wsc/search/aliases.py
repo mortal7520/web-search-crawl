@@ -117,9 +117,16 @@ def _mentions(text: str, title: str, exact: bool, *, wrap=False):
         yield pos, end
 
 
-def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = False) -> dict[str, str | int] | None:
+def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = False,
+                 whole: bool = False) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
     for pos, end in _mentions(text, title, exact, wrap=wrap):
+        if whole:
+            # Whole identifier checks must not break exact fragment searches
+            # or require spaces between a Chinese sentence and a Latin name.
+            if ((pos and _word(text[pos-1]) and _word(text[pos])) or
+                    (end < len(text) and _word(text[end-1]) and _word(text[end]))):
+                continue
         start = max(pos - 90, text.rfind("\n", 0, pos) + 1)
         stop = text.find("\n", end)
         stop = min(stop if stop >= 0 else len(text), end + 150)
@@ -128,8 +135,12 @@ def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = Fal
             point["match"] = "soft_wrap"
         return point
     if exact and not wrap and re.fullmatch(r"\S+(?: \S+)+", title):
-        return locate_title(text, title, exact=True, wrap=True)
+        return locate_title(text, title, exact=True, wrap=True, whole=whole)
     return None
+
+
+def _word(char):
+    return char.isascii() and (char.isalnum() or char == "_")
 
 
 def signature_excerpt(text: str, name: str, terms: tuple[str, ...]) -> dict | None:
