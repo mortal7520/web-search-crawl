@@ -64,7 +64,7 @@ def _blocks(text, wanted, names):
                 # A named chapter with only code is still a boundary. Never
                 # fall through to prose about an unrelated sibling.
                 yield start, start, tuple(stack)
-        elif block.type == "paragraph_open" and stack and any(row[2] for row in stack):
+        elif block.type == "paragraph_open" and stack:
             while start < end:
                 stop = min(start + 480, end)
                 if stop < end:
@@ -78,7 +78,22 @@ def _blocks(text, wanted, names):
 
 
 def _names(text):
-    return set(re.findall(r"(?<!\w)\w+(?:[.-]\w+)+(?!\w)", text.casefold()))
+    return set(re.findall(r"(?<!\w)(?:\w+(?:[.-]\w+)+|v\d+)(?!\w)", text.casefold()))
+
+
+def _conflict(names, path):
+    """Do not silently reduce Tira-X to Tira, or Atlas 2.0 to Atlas."""
+    for _, heading, matches in path:
+        if not matches:
+            continue
+        labels = _names(re.sub(r"^\d+(?:\.\d+)*\.\s+", "", heading["title"]))
+        for name in names - labels:
+            if re.fullmatch(r"v?\d+(?:\.\d+)*", name):
+                if any(re.fullmatch(r"v?\d+(?:\.\d+)*", v) for v in labels):
+                    return True
+            elif any(v.split("-")[0] == name.split("-")[0] and "-" in v for v in labels):
+                return True
+    return False
 
 
 def locate(text: str, question: str, query: list[str]) -> dict | None:
@@ -88,15 +103,27 @@ def locate(text: str, question: str, query: list[str]) -> dict | None:
         return None
     names = _names(question[:512])
     candidates = list(_blocks(text, wanted, names))
-    if not candidates:
+    if not any(a == b for a, b, _ in candidates):
         return None
     # Keep a distinct subsection ahead of a document-wide name. Never count
     # URL destinations or hidden link titles as occurrences in the paragraph.
     parser = MarkdownIt("commonmark")
     rows = []
+    direct = []
     best = ()
     for a, b, path in candidates:
         named = set().union(*(h[2] for h in path))
+        if names and _conflict(names, path):
+            continue
+        # A generic title may match just one word. A full explicit answer
+        # under another heading can supply the missing subject.
+        if a != b and len(wanted) >= 2 and wanted <= set(terms(text[a:b])):
+            visible = _visible(parser, text[a:b])
+            tokens = terms(visible)
+            if wanted <= set(tokens) and names <= (_names(visible) | named):
+                direct.append((a, b, path, named, tokens))
+        if not named:
+            continue
         strength = (len(named & names), len(named))
         if strength < best:
             continue
@@ -108,10 +135,20 @@ def locate(text: str, question: str, query: list[str]) -> dict | None:
         visible = _visible(parser, text[a:b])
         if visible.strip():
             rows.append((a, b, path, named, terms(visible)))
-    if not rows:
-        return {"error": "section_without_prose"}
+    if not rows and not direct:
+        return {"error": "section_without_prose" if best else "section_identity_mismatch"}
     with closing(sqlite3.connect(":memory:")) as db:
-        return _select(db, rows, text, query, wanted)
+        selected = _select(db, rows or direct, text, query, wanted)
+        if rows and direct and selected.get("unmatched_terms"):
+            return _select_direct(direct[0], text, query)
+        return selected
+
+
+def _select_direct(row, text, query):
+    a, b, path, named, tokens = row
+    return {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
+            "matched": [w for w in query if w in tokens], "section": [h[1] for h in path],
+            "heading_matches": sorted(named)}
 
 
 def _select(db, rows, text, query, wanted):
@@ -131,13 +168,12 @@ def _select(db, rows, text, query, wanted):
 
     def score(i):
         novel = (matched[i] & wanted) - rows[i][3]
-        return len(novel), len(matched[i] & wanted)
+        return len(novel), len(matched[i] & wanted), len(wanted.intersection(rows[i][4]))
 
     idx = max(range(len(rows)), key=score)
-    a, b, path, named, tokens = rows[idx]
-    result = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
-              "matched": [w for w in query if w in tokens],
-              "section": [h[1] for h in path], "heading_matches": sorted(named)}
+    _, _, path, named, _ = rows[idx]
+    result = _select_direct(rows[idx], text, query)
+    result["matched"] = [w for w in query if w in matched[idx]]
     missing = wanted - (named | matched[idx])
     # Keep another relevant paragraph only inside the same section.
     others = [i for i, row in enumerate(rows) if i != idx and row[2][-1][1] is path[-1][1]]

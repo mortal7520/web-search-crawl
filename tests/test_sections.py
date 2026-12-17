@@ -24,6 +24,7 @@ def test_ordinary_question_matches_heading_and_inflected_prose(monkeypatch, caps
     result = json.loads(research(q))
     hit, = result["evidence"]["passages"]
     assert hit["start"] > 6000 and text[hit["start"]:hit["end"]] == hit["excerpt"] == answer
+    assert "interruption" in hit["matched"]
     parent, chapter = hit["section"]
     assert chapter["start"] == text.index("## [Caldera]") and chapter["end"] == text.index("## Meridian")
     assert parent["title"] == "Storage" and parent["end"] == len(text)
@@ -54,13 +55,38 @@ def test_comparison_and_extra_stay_inside_requested_section(monkeypatch):
     claim = "Atlas supports parallel export in all modes."
     limit = "Atlas parallel export requires a separate disk."
     wrong = "Boreal does not support parallel export."
-    text = "## Atlas\n\n" + claim + "\n\n" + limit + "\n\n## Boreal\n\n" + wrong
+    text = "## Atlas\n\n### Capability\n\n" + claim + "\n\n### Qualification\n\n" + limit + "\n\n## Boreal\n\n" + wrong
     monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=text, meta={"final_url": u}))
     r = dr.deep_research(q, sources=[URL])
     for role, expected in [("capability", claim), ("qualification", limit)]:
         p = r["evidence"]["applicability"][role]
         assert p["excerpt"] == text[p["start"]:p["end"]] == expected
     assert wrong not in render_brief(r)
+
+
+def test_generic_heading_cannot_hide_an_explicit_answer():
+    text = "# Storage\n\nAbout our company.\n\n# Notes\n\nA Caldera storage interruption can last a day."
+    p = passage(text, "Caldera storage interruption")
+    assert p["section"][-1]["title"] == "Notes" and "a day" in p["excerpt"]
+
+
+@pytest.mark.parametrize("wanted,other", [("Tira-X", "Tira-Y"), ("Atlas 2.0", "Atlas 1.0")])
+def test_wrong_identity_gap_identifies_only_affected_source(monkeypatch, wanted, other):
+    pages = {URL: f"## {other}\n\nA thermal cutoff is not supported.",
+             URL + "/two": f"## {wanted}\n\nA thermal cutoff is supported."}
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=pages[u], meta={"final_url": u}))
+    r = dr.deep_research(wanted + " thermal cutoff", sources=list(pages))
+    assert r["evidence"]["passage_errors"] == [{"url": URL, "reason": "section_identity_mismatch"}]
+    assert r["evidence"]["passages"][0]["url"] == URL + "/two"
+    assert "[1] 章节对象或版本" in render_brief(r) and "[2] 章节对象或版本" not in render_brief(r)
+
+
+def test_shared_topics_cannot_hide_conditions_elsewhere(monkeypatch):
+    body = ("# Tools\n\n## Unix threads\n\nUnix supports worker threads on all devices.\n\n"
+            "## Restrictions\n\nUnix worker threads require a dedicated processor.")
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=body, meta={"final_url": u}))
+    r = dr.deep_research("Unix worker threads", sources=[URL])
+    assert "processor" in r["evidence"]["applicability"]["qualification"]["excerpt"]
 
 
 def test_complementary_paragraphs_and_chinese_boundaries():

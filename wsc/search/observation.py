@@ -55,7 +55,7 @@ class Observation:
         self.deferred: set[str] = set()
         self.aliases: list[dict[str, str]] = []
         self.passages: list[dict[str, Any]] = []
-        self.passage_error = ""
+        self.passage_errors: list[dict] = []
         self.statements: list[dict] = []
         self.probe = ""
         self.target = target
@@ -231,18 +231,22 @@ class Observation:
         self.aliases.extend(page.get("language_titles", ()))
         selected = passage(page["markdown"], self.question)
         if selected and "error" in selected:
-            self.passage_error = selected["error"]
+            self.passage_errors.append({"url": url, "reason": selected["error"]})
         elif selected:
             self.passages.append({"url": url, **selected})
         if (not version and self.platform in {"web", "supplied"} and not self.target
                 and not self.catalogue.get("records") and not (selected or {}).get("error")):
-            # Scope both sides to the chapter the reader actually sees.
-            # Keep absolute offsets so evidence remains independently verifiable.
+            # A named object's chapter includes its sibling subsections.
+            # Loose topic overlap cannot restrict a whole-document comparison.
             body = page["markdown"]
             start = 0
-            if path := (selected or {}).get("section"):
-                start = path[-1]["start"]
-                body = body[start:path[-1]["end"]]
+            for chapter in (selected or {}).get("section", ()):
+                title = chapter["title"]
+                if re.fullmatch(r"\w[\w.-]+", title) and re.search(
+                        rf"(?<!\w){re.escape(title)}(?!\w)", self.question, re.I):
+                    start = chapter["start"]
+                    body = body[start:chapter["end"]]
+                    break
             if found := statements(body, self.question):
                 for points in found.values():
                     for point in points:
@@ -303,8 +307,7 @@ class Observation:
             if referring and referring != url:
                 related.append({"from": referring, "to": url, "basis": "page_link"})
         gaps = []
-        if self.passage_error:
-            gaps.append(self.passage_error)
+        gaps.extend(dict.fromkeys(row["reason"] for row in self.passage_errors))
         if version and not direct:
             gaps.append("version_unverified")
         elif self.target and not direct:
@@ -325,6 +328,8 @@ class Observation:
                 else "name_matched" if self.target and direct
                 else "budget_reached" if unread else "no_more_candidates")
         evidence = {"direct": direct, "related": related, "gaps": gaps, "unread": unread, "stop": stop}
+        if self.passage_errors:
+            evidence["passage_errors"] = self.passage_errors
         if self.deferred:
             evidence["weak_matches"] = [url for url in self.discovery if url in self.deferred]
         if self.target:

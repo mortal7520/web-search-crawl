@@ -265,6 +265,7 @@ def render_brief(result: dict[str, Any]) -> str:
             if route.get("directory"):
                 lines.append(f"    官方目录「{_clean(route['entry'])}」  {_clean(route['directory'])}")
     gaps = {"section_without_prose": "只找到相关章节线索，未定位到可引正文。",
+            "section_identity_mismatch": "章节对象或版本与问题不符，未用它代替目标。",
             "qualification_unverified": "已补查限制，未定位到与能力描述可对照的原文。不能据此认定没有限制。",
             "identity_unverified": "名称相符，身份尚未证实", "target_not_found": "没有读到指定目标",
             "version_unverified": "没有核实指定版本", "title_unconfirmed": "未核实标题",
@@ -280,6 +281,8 @@ def render_brief(result: dict[str, Any]) -> str:
             "fts5_unavailable": "此环境缺少段落检索组件 FTS5"}
     if evidence["gaps"] or failed:
         lines += ["", "缺口与失败"]
-        lines.extend(gaps.get(g, g) for g in evidence["gaps"])
+        errors = evidence.get("passage_errors", [])
+        lines.extend(f"[{by_url[p['url']]}] {gaps.get(p['reason'], p['reason'])}" for p in errors)
+        lines.extend(gaps.get(g, g) for g in evidence["gaps"] if not any(e["reason"] == g for e in errors))
         lines.extend(f"{_clean(p['input_url'])}  {p['status']} {_clean(p['error'])}" for p in failed)
     return "\n".join(lines)
