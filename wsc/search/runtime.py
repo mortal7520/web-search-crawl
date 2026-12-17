@@ -157,7 +157,8 @@ def _offer(run: ResearchRun, step: Decision, sres: dict) -> tuple[list[dict], li
     hits = list(sres.get("results") or []) if s_ok else []
     if step.action == "project_index":
         hits = [dict(r, selection_reason="project_name") for r in hits
-                if not r.get("is_fork") and repository_matches(r.get("url") or "", task.frontier.project_probe)]
+                if r.get("repo_match") == "name" and not r.get("is_fork")
+                and repository_matches(r.get("url") or "", task.frontier.project_probe)]
     if step.linked_name:
         hits = _linked_projects(hits, step.linked_name, step.references)
     if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':

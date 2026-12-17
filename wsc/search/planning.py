@@ -475,7 +475,7 @@ class ResearchPlan:
         if remaining is not None:
             cap = min(cap, remaining)
 
-        if count == 1 and task.frontier.project_probe and not task.originals and task.readings:
+        if count == 1 and cap and task.frontier.project_probe and not task.originals and task.readings:
             return Decision("project_index", q, 1, ("github.com",))
 
         def search(action, query, **kwargs):

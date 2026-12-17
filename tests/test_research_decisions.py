@@ -99,7 +99,7 @@ def noisy(monkeypatch):
         state["searches"].append((kw["platform"], q))
         if kw["platform"] == "github":
             return dict(ok=True, results=[dict(url=state["alt"], title="example/SalixFlow",
-                                               is_fork=state["fork"], source="gh_cli")])
+                                               is_fork=state["fork"], source="gh_cli", repo_match="name")])
         return dict(ok=True, source_reports=state["reports"], results=[
             dict(url=u, title=state["preview"], snippet="Apples in season.", source="fruit") for u in [A, B, C]])
 
@@ -152,16 +152,47 @@ def test_no_new_channel_if_relevant_constrained_attempted_or_out_of_budget(noisy
         assert d["citations"][0]["url"] == A and len(noisy["reads"]) == 2
 
 
-@pytest.mark.parametrize("why", ["offsite", "fork", "redirect", "near_name"])
+@pytest.mark.parametrize("why", ["offsite", "fork", "redirect", "other_project", "near_name"])
 def test_specialist_name_is_not_a_waiver_for_weak_or_external_destinations(noisy, why):
-    if why == "redirect":
-        noisy["final"] = "https://mirror.example.com/SalixFlow"
+    if why in {"redirect", "other_project"}:
+        noisy["final"] = "https://mirror.example.com/SalixFlow" if why == "redirect" else REPO + "-mirror"
     elif why == "fork":
         noisy["fork"] = True
     else:
         noisy["alt"] = (REPO.replace(".com", ".com.org") if why == "offsite" else REPO + "-guide")
     d = dr.deep_research(PRODUCT, max_reads=2)
     assert noisy["searches"] == [("web", PRODUCT), ("github", PRODUCT)]
-    assert len(noisy["reads"]) <= 2 and (why == "redirect") == (REPO in noisy["reads"])
+    assert len(noisy["reads"]) <= 2 and (why in {"redirect", "other_project"}) == (REPO in noisy["reads"])
     assert all(u in {A, B, C, REPO} for u in noisy["reads"])
     assert not any("SalixFlow" in c["url"] for c in d["citations"])
+
+
+@pytest.mark.parametrize("ceiling", [0, 1, 2])
+def test_specialist_has_no_extra_read_and_requires_a_native_name_check(monkeypatch, ceiling):
+    calls, repos = [], []
+    pool = [dict(url=u, title="Orchard fruit", snippet="Apples in season.", source="web") for u in [A, B, C]]
+    search = dr.federated_search
+
+    def web(q, **kw):
+        if kw["platform"] == "github":
+            return search(q, **kw)
+        return dict(ok=True, source_reports={"web": {"state": "usable"}}, results=pool)
+
+    def provider(platform, q, limit):
+        repos.append(q)
+        return []
+
+    def read(url, **kw):
+        calls.append(url)
+        return Page(url=url, status=429, meta={"final_url": url})
+
+    monkeypatch.setattr(dr, "federated_search", web)
+    monkeypatch.setattr(dr, "search_platform_cli", provider)
+    monkeypatch.setattr(dr, "search_ddgs", lambda *a, **kw: [
+        dict(url=REPO, title="SalixFlow", source="ddgs", snippet="unverified ownership")])
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research(PRODUCT, max_reads=ceiling, rounds=2)
+    assert len(calls) <= ceiling
+    assert len(repos) == int(ceiling == 2)
+    assert REPO not in calls
+    assert not d["citations"]

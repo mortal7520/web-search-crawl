@@ -482,6 +482,8 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         blocked = {name for log in plan.task.rounds if not log.get("cached")
                    for name, report in log.get("source_reports", {}).items()
                    if report["state"] in {"unavailable", "restricted"}}
+        if step.action == "project_index":
+            blocked.add("ddgs")  # Generic web results cannot identify forks in this specialist slot.
         if blocked:
             opts["skip_sources"] = tuple(sorted(blocked))
         if fresh:
