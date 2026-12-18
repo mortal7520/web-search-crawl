@@ -195,3 +195,23 @@ def test_empty_versioned_chapter_cannot_lend_identity_to_a_partial_neighbour(ide
 ])
 def test_empty_header_fallback_has_no_scope_outside_immediate_chapter_prose(text):
     assert passage(text, "PeakAtlas map layers browser") == {"error": "section_without_prose"}
+
+
+@pytest.mark.parametrize("text", [
+    "See https://other.example/PeakAtlas/contour/map/layers",
+    "See www.other.example/PeakAtlas/contour/map/layers",
+])
+def test_plain_chapter_never_uses_a_url_as_the_only_material(text):
+    p = passage("# PeakAtlas\n\n# Start\n\n" + text, "PeakAtlas contour map layers browser")
+    assert p == {"error": "section_without_prose"}
+
+
+@pytest.mark.parametrize("body, tail", [
+    ("PeakAtlas has contour map layers.", "\n\n# Contour"),
+    ("PeakAtlas has a contour map layer.", ""),
+    ("PeakAtlas has a contour map layer.", "\n\n# Contour"),
+])
+def test_later_empty_header_does_not_hijack_the_first_chapter(body, tail):
+    p = passage("# PeakAtlas\n\n# Start\n\n" + body + tail, "PeakAtlas contour map layers browser")
+    assert p["excerpt"] == body and p["unmatched_terms"] == ["browser"]
+    assert p["section"][-1]["title"] == "Start"

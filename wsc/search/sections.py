@@ -330,15 +330,12 @@ def locate(text: str, question: str) -> dict | None:
     parser = MarkdownIt("commonmark")
     rows = []
     best = ()
-    titles = set()
     for a, b, path in candidates:
         named = set().union(*(h[2] for h in path))
         if (names or numbered) and _conflict(names, numbered, path):
             continue
         strength = (len(named & names), len(named)) if named else ()
         if a == b:
-            if not names and not numbered:
-                titles.update(named)
             if names <= named:
                 best = max(best, strength)
             continue
@@ -350,10 +347,10 @@ def locate(text: str, question: str) -> dict | None:
     if not rows:
         return {"error": "section_identity_mismatch" if not best else "section_without_prose"}
     with closing(sqlite3.connect(":memory:")) as db:
-        return _select(db, rows, text, query, wanted, best, titles)
+        return _select(db, rows, text, query, wanted, best, not names and not numbered)
 
 
-def _select(db, rows, text, query, wanted, best, titles):
+def _select(db, rows, text, query, wanted, best, unversioned):
     # Index query words too, so the same Porter tokenizer maps both plural
     # forms and literal identifiers back to the user's original query terms.
     db.execute("CREATE VIRTUAL TABLE chunks USING fts5(body, tokenize='porter unicode61')")
@@ -378,20 +375,22 @@ def _select(db, rows, text, query, wanted, best, titles):
     main = [i for i, row in enumerate(rows) if best and row[5] == best]
     complete = [i for i, hits in enumerate(matched) if wanted <= hits]
     paragraphs = Paragraphs(text)
-    if not main and not complete and titles and (book := main_heading(text)):
+    if not main and not complete and best and unversioned and (book := main_heading(text)):
         # A title immediately followed by a chapter may be two H1s. Never
         # transfer the title to a neighbour. Require the paragraph itself
         # to repeat all available cues, and show the actual chapter path.
         present = wanted.intersection(w for hits in matched for w in hits)
-        if titles < present and titles.issubset(_scoped_terms(book["title"])):
+        title = wanted.intersection(_scoped_terms(book["title"]))
+        if title and title < present:
             after = re.compile(r"(?:[ \t]*\r?\n)*").match(text, book["end"]).end()
             # Only complete plain paragraphs qualify. Parsing an isolated
             # line would lose Markdown references and multi-line links.
             plain = {(a, a + len(text[a:b].rstrip())) for a, b, level in paragraphs.ranges
-                     if not level and b - a <= 482 and not any(c in text[a:b] for c in "[<>]")}
+                     if not level and not any(c in text[a:b].casefold() for c in ("[", "]", "<", ">", "://", "www."))}
             main = [i for i, (a, b, path, _, words, _) in enumerate(rows)
                     if len(path) == 1 and path[0][0] == 1 and path[0][1]["start"] == after
-                    and (a, b) in plain and present.issubset(words)]
+                    and (a, b) in plain and present <= matched[i]
+                    and title.issubset(words) and (present - title).intersection(words)]
     if not main and not complete:
         return {"error": "section_without_prose" if best else "section_identity_mismatch"}
     idx = max(main or complete, key=score)
