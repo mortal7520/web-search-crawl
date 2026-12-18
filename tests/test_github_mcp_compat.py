@@ -1,20 +1,19 @@
 """Exercise the proxy's discovery fallback without credentials or network."""
 import io
 import json
-import runpy
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-wrapper = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/github_mcp_wrapper.py"))
+from wsc.surfaces import github_stdio as wrapper
+
 discover = b'{"jsonrpc":"2.0","id":"probe","method":"server/discover"}\n'
 initialize = b'{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}\n'
 
 
 def relay(data):
     child, client = io.BytesIO(), io.BytesIO()
-    wrapper["_forward"](io.BytesIO(data), child, client)
+    wrapper._forward(io.BytesIO(data), child, client)
     return child.getvalue(), client.getvalue()
 
 
@@ -38,5 +37,5 @@ def test_other_traffic_is_opaque(first):
                                            ("my-mcp-proxy", False), ("python.exe", False)])
 def test_direct_clients_keep_native_protocol(monkeypatch, name, expected):
     parent = SimpleNamespace(name=lambda: name, exe=lambda: "other")
-    monkeypatch.setattr(wrapper["psutil"], "Process", lambda: SimpleNamespace(parent=lambda: parent))
-    assert wrapper["_shared_proxy"]() is expected
+    monkeypatch.setattr(wrapper.psutil, "Process", lambda: SimpleNamespace(parent=lambda: parent))
+    assert wrapper.shared_proxy() is expected
