@@ -290,13 +290,18 @@ class VulkanSidecar:
         out.sort(key=lambda x: x["score"], reverse=True)
         return out
 
-    def chat_text(self, prompt: str, *, max_tokens: int = 1024, temperature: float = 0.0) -> str:
+    def chat_text(self, prompt: str, *, max_tokens: int = 1024, temperature: float = 0.0,
+                  response_format: dict[str, Any] | None = None) -> str:
         res = self._post("/v1/chat/completions", {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": temperature,
             "max_tokens": max_tokens,
+            **({"response_format": response_format} if response_format is not None else {}),
         })
-        return str(((res.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        choice = (res.get("choices") or [{}])[0]
+        if response_format is not None and choice.get("finish_reason") not in (None, "stop"):
+            raise ValueError("incomplete_structured_output")
+        return str((choice.get("message") or {}).get("content") or "").strip()
 
     def chat_json(self, prompt: str, *, max_tokens: int = 512) -> dict[str, Any] | None:
         return _extract_first_json_object(self.chat_text(prompt, max_tokens=max_tokens, temperature=0.0))

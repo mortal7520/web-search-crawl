@@ -43,8 +43,8 @@ class CognitiveProvider(Protocol):
     def synthesize_delta(self, spec: dict, verified_graph: dict) -> DeliveryDraft: ...
 
 
-# The exact same instructions are returned by hosted stepping and sent to a
-# configured model. All model/host output remains an untrusted suggestion.
+# Hosted proposals and model adapters share these fields. Only the source
+# verifier can bind a suggestion to the actual text.
 SHAPES = {
     "compile_intent": {"purpose": "|".join(PURPOSES), "needs": ["criterion"]},
     "propose_leads": [{"lead_id": "L1", "reason": "gap this existing lead could resolve"}],
@@ -58,6 +58,47 @@ SHAPES = {
                                        "changes_decision": "different choice and concrete reason",
                                        "independence": "why distinct observations, required for independent_delta"}]},
 }
+
+
+# Both text adapters get the same shape as the host. This only constrains
+# decoding. A response still passes valid(), scope checks and anchor binding.
+_LIST_LIMITS = {"needs": 8, "propose_leads": 8, "extract_claims": 6, "reviews": 24, "findings": 6}
+_OPTIONAL = {
+    "reviews": {"mismatch": "different_version|different_context|unresolved", "effective_period": ""},
+    "findings": {"connection": {"kind": "transfer|bridge|combination", "shared": "",
+                                "requires": "", "boundary": "", "risk": ""}},
+}
+
+
+def response_format(method: str, *, span_ids=()) -> dict:
+    """Derive a decoding constraint from static protocol fields, never from page text."""
+    def shape(value, name):
+        if isinstance(value, list):
+            return dict(type="array", items=shape(value[0], name), maxItems=_LIST_LIMITS[name])
+        if isinstance(value, dict):
+            fields = {**value, **_OPTIONAL.get(name, {})}
+            return dict(type="object", additionalProperties=False, required=list(value),
+                        properties={k: shape(v, k) for k, v in fields.items()})
+        if isinstance(value, bool):
+            return {"type": "boolean"}
+        if "|" in value:
+            return {"type": "string", "enum": value.split("|")}
+        return {"type": "string"}
+
+    result = shape(SHAPES[method], method)
+    if method == "extract_claims":
+        # The text adapters select a bounded, locally enumerated passage.
+        # They cannot invent a quote or assign another page to its coordinates.
+        if not span_ids:
+            raise ValueError("passages_required")
+        fields = result["items"]["properties"]
+        fields.pop("quote")
+        fields.pop("anchor_id")
+        fields = {"span_id": {"type": "string", "enum": list(span_ids)}, **fields}
+        result["items"].update(properties=fields, required=list(fields))
+    output = dict(type="object", additionalProperties=False, required=["result"],
+                  properties={"result": result})
+    return {"type": "json_schema", "json_schema": {"name": method, "schema": output}}
 
 
 def text(value: object, cap=480) -> bool:
@@ -82,12 +123,12 @@ def valid(method, value, *, pdf_ids=()) -> bool:
     if method == "compile_intent":
         return (type(value) is dict and value.keys() == SHAPES[method].keys()
                 and value["purpose"] in PURPOSES and type(value["needs"]) is list
-                and len(value["needs"]) <= 8 and all(text(n, 160) for n in value["needs"]))
+                and len(value["needs"]) <= _LIST_LIMITS["needs"] and all(text(n, 160) for n in value["needs"]))
     if method == "propose_leads":
-        return (_rows(value, 8, SHAPES[method][0].keys()) and all(
+        return (_rows(value, _LIST_LIMITS[method], SHAPES[method][0].keys()) and all(
             text(v["lead_id"], 12) and text(v["reason"], 240) for v in value))
     if method == "extract_claims":
-        return (_rows(value, 6, SHAPES[method][0].keys()) and all(
+        return (_rows(value, _LIST_LIMITS[method], SHAPES[method][0].keys()) and all(
             text(v["anchor_id"], 12) and type(v["quote"]) is str and len(v["quote"]) <= 1200
             and text(pdf_reading(v["quote"])[0] if v["anchor_id"] in pdf_ids else v["quote"], 1200)
             and text(v["statement"])
@@ -95,8 +136,8 @@ def valid(method, value, *, pdf_ids=()) -> bool:
             and type(v["inferred"]) is bool for v in value))
     if method != "synthesize_delta" or type(value) is not dict or value.keys() != SHAPES[method].keys():
         return False
-    return (_rows(value["reviews"], 24, SHAPES[method]["reviews"][0].keys(), ("mismatch", "effective_period"))
-            and _rows(value["findings"], 6, SHAPES[method]["findings"][0].keys(), ("connection",))
+    return (_rows(value["reviews"], _LIST_LIMITS["reviews"], SHAPES[method]["reviews"][0].keys(), _OPTIONAL["reviews"])
+            and _rows(value["findings"], _LIST_LIMITS["findings"], SHAPES[method]["findings"][0].keys(), _OPTIONAL["findings"])
             and all(text(r["claim_id"], 12) and type(r["applies"]) is bool
                     and ("effective_period" not in r or text(r["effective_period"], 160))
                     and ("mismatch" not in r or (not r["applies"]

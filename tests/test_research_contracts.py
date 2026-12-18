@@ -185,6 +185,7 @@ def test_gateway_limit_uses_local_then_deterministic_without_resending(monkeypat
         def request(self, method, path, raw, headers):
             assert method == "POST" and path == "/v1/chat/completions"
             assert json.loads(raw)["model"] == "demo" and "Authorization" not in headers
+            assert json.loads(raw)["response_format"]["json_schema"]["name"] == "compile_intent"
             attempts.append("api")
 
         def getresponse(self):
@@ -197,7 +198,8 @@ def test_gateway_limit_uses_local_then_deterministic_without_resending(monkeypat
         def close(self):
             pass
 
-    def local(prompt):
+    def local(prompt, *, output):
+        assert output["json_schema"]["name"] in {"extract_claims", "synthesize_delta"}
         attempts.append("local")
         return {"result": [proposal(SUPPORTED)]} if "extract_claims" in prompt else None
 
