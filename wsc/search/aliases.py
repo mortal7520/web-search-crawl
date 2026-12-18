@@ -9,7 +9,7 @@ from markdown_it.helpers import parseLinkDestination
 from selectolax.lexbor import LexborHTMLParser
 
 from wsc.kernel.net_guard import scrub_credentials
-from wsc.search.sections import label_span, prose_span
+from wsc.search.sections import label_span, navigation_caption, prose_span
 
 
 def _article(url: str) -> tuple[str, str] | None:
@@ -144,6 +144,8 @@ def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = Fal
         if "\n" in text[pos:end]:
             point["match"] = "soft_wrap"
         if whole:
+            if navigation_caption(text, start, stop):
+                continue
             if label_span(text, start, stop):
                 label = label or {**point, "link_only": True}
                 continue

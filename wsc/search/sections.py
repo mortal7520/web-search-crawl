@@ -66,6 +66,37 @@ def link_label_only(raw: str) -> bool:
                 and not any(_visible(parser, row.content) for row in inline))
 
 
+def navigation_caption(text: str, start: int, end: int) -> bool:
+    """A plain category between linked siblings in the menu before the article.
+
+    Bound the block parse. Keep ordinary lists, prose, examples and ambiguous
+    boundaries. Exact fragment retrieval need not use this evidence filter.
+    """
+    if not 0 < start < end <= 16384 or end - start > 100:
+        return False
+    line = text[start:end].strip()
+    if (not line.startswith(("* ", "- ", "+ ")) or "\n" in line
+            or not all(c.isalnum() or c in " -_" for c in line[2:])):
+        return False
+    before = text[max(0, start - 1024):start].splitlines()
+    after = text[end:end + 1024].splitlines()
+    if len(before) < 2 or len(after) < 3:
+        return False
+    if not all(link_label_only(row) for row in (*before[-2:], *after[1:3])):
+        return False
+    sample = text[:16384]
+    if len(sample) < len(text):
+        sample = sample.rpartition("\n")[0]
+    row = text.count("\n", 0, start)
+    siblings = {}
+    for token in MarkdownIt("commonmark").disable("inline").parse(sample):
+        if token.type == "heading_open" and not token.level:
+            return len(siblings) == 5 and len(set(siblings.values())) == 1
+        if token.type == "list_item_open" and token.map and abs(token.map[0] - row) <= 2:
+            siblings[token.map[0]] = token.level
+    return False
+
+
 def label_span(text: str, start: int, end: int) -> bool:
     """A clipped excerpt or proposal can omit the link destination on its own line."""
     if link_label_only(text[start:end]):

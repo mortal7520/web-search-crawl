@@ -8,7 +8,7 @@ from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.criteria import literal_spans
-from wsc.search.sections import SENTENCE_BREAK, Paragraphs, label_span, locate, pdf_reading, prose_span, terms as _terms
+from wsc.search.sections import SENTENCE_BREAK, Paragraphs, label_span, locate, navigation_caption, pdf_reading, prose_span, terms as _terms
 
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
@@ -71,9 +71,15 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
             hits = ranked(words)
             if not hits:
                 return None
-            start, end = next((spans[i] for i in hits if not label_span(text, *spans[i])), spans[hits[0]])
-            if not label_span(text, start, end):
-                start, end = prose_span(text, start, end, paragraphs)
+            # Navigation still works as a lead or an exact lookup. Do not
+            # feed a menu back into topic coverage, summaries or new claims.
+            def navigation(a, b):
+                return label_span(text, a, b) or navigation_caption(text, a, b)
+
+            hit = next((spans[i] for i in hits if not navigation(*spans[i])), None)
+            if not hit:
+                return {"error": "section_without_prose"}
+            start, end = prose_span(text, *hit, paragraphs)
             tokens = dict.fromkeys(_terms(text[start:end]))
             result = {"start": start, "end": end, "excerpt": scrub_credentials(text[start:end]),
                       "matched": [w for w in words if w in tokens]}
@@ -88,12 +94,11 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
                 covered = other.intersection(missing)
                 if not covered and (len(common) < 2 or len(other.difference(tokens)) < 3):
                     continue
+                if (a < end and start < b) or navigation(a, b):
+                    continue
+                a, b = prose_span(text, a, b, paragraphs, following=a >= end)
                 if a < end and start < b:
                     continue
-                if not label_span(text, a, b):
-                    a, b = prose_span(text, a, b, paragraphs, following=a >= end)
-                    if a < end and start < b:
-                        continue
                 result["additional"] = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
                                         "shared_terms": sorted(common), "additional_matches": sorted(covered)}
                 break
