@@ -142,6 +142,7 @@ def test_mismatched_landing_stays_in_receipt_but_out_of_citations(index):
 
 @pytest.mark.parametrize("site,prefer", [
     ("https://docs.shorebookui.example/", True), ("https://shorebookui.example/", True),
+    ("http://shorebookui.example/", False),
     ("https://docs.shorebookui.example.other/", False), ("https://other-shorebookui.example/", False),
     ("https://shorebookui.example/users/sign_in", False), ("https://mirror.example/?shorebookui", False),
 ])
@@ -203,7 +204,9 @@ def test_domain_in_the_wrong_place_does_not_create_evidence(index, field):
     assert (DOC in index["reads"]) == (field == "landing")
 
 
-@pytest.mark.parametrize("scores", [(None, .4), (.2, float("inf")), (.5, .4, .1), (.3, float("nan"))])
+@pytest.mark.parametrize("scores", [
+    (None, .4), (.2, float("inf")), (float("inf"), .2), (.5, .4, .1), (.3, float("nan")), (.4, .4),
+])
 def test_subject_root_cannot_override_an_ambiguous_native_score(index, monkeypatch, scores):
     # A malformed adapter response after normal fusion, never native RRF output.
     index.update(site="https://docs.shorebookui.example/")
@@ -213,6 +216,8 @@ def test_subject_root_cannot_override_an_ambiguous_native_score(index, monkeypat
         res = dispatch(q, **opts)
         if q == ASK:
             rows = res["results"]
+            # The test ranker has already moved DOC before the homepage.
+            assert [r["url"] for r in rows] == [DOC, index["site"]]
             if len(scores) == 3:
                 rows.append(rows[0].copy())
             for r, score in zip(rows, scores, strict=True):
