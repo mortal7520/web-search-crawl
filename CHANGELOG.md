@@ -2,6 +2,20 @@
 
 All notable changes to WebSearchCrawl are documented in this file.
 
+## [4.3.0] - 2026-12-18
+
+### Follow a question back to the source
+
+- Use `wsc-py research` to locate passages, inspect missing evidence and revisit saved text. With cognition off, a verified text location leaves semantic entailment unverified.
+- Look up a phrase by PDF page and column. Check the cited destination separately from the page that linked to it.
+- Batch reads preserve input order, duplicates and rejections. Repeated Crawl4AI reads make a fresh request to confirm HTTP status and the final destination.
+
+### GitHub MCP compatibility
+
+The GitHub stdio wrapper asks mcp-proxy to use GitHub's handshake-compatible catalog. This keeps older clients from receiving the nullable and array schemas of the newer protocol. Through that shared connection, clients receive GitHub's legacy text results. Direct modern stdio clients retain native structured results.
+
+Install updated dependencies, including psutil, then refresh the GitHub connector in your host. Run `python scripts/check_github_runtime.py` for direct stdio or add `--shared` for the local gateway on port 5295. Both checks list tools without reading repository data.
+
 ## [4.2.0] - 2026-12-07
 
 ### Changed

@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	wscVersion            = "4.2.0"
+	wscVersion            = "4.3.0"
 	daemonProtocolVersion = 2
-	versionJSON           = `{"version":"4.2.0","cli":"wsc-go"}`
+	versionJSON           = `{"version":"` + wscVersion + `","cli":"wsc-go"}`
 )
 
 var daemonSafeCmds = map[string]bool{
@@ -280,10 +280,10 @@ func tryWarmDaemon(args []string) (int, bool) {
 
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" || os.Args[1] == "help" {
-		fmt.Print(`wsc — WebSearchCrawl v4.2 Native Go Thin CLI (6-layer OSS-first orchestrator)
+		fmt.Print(`wsc — WebSearchCrawl v4.3 Native Go Thin CLI (6-layer OSS-first orchestrator)
 
 Usage:
-  wsc --version                      Instant native version JSON (4.2.0)
+  wsc --version                      Instant native version JSON
   wsc fetch|read <url> [--engine E] [--shadow]  auto|http|wreq|shadow|obscura|cf|scrapling|crawl4ai|ego|pinchtab|cloakbrowser|camoufox
   wsc map <domain> [--source S]      Crawl4AI AsyncUrlSeeder + /llms.txt (sitemap|cc|sitemap+cc|llms|sitemap+cc+llms)
   wsc llms <domain> [--max-shards N] Discover /llms.txt, /llms-full.txt, and same-origin doc shards (0 browser)

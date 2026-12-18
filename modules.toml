@@ -1,4 +1,4 @@
-# WebSearchCrawl v4.2 — Single Declarative OSS Module Registry (Spec Only)
+# WebSearchCrawl v4.3 — Single Declarative OSS Module Registry (Spec Only)
 # Live runtime status and hash-chained changelogs go strictly out-of-tree under APP_ROOT/status/.
 # Detach any module via `enabled = false`, `local/overlay.toml`, or `WSC_DISABLE_MODULES=<id>`.
 schema_version = "4.2"
@@ -19,7 +19,7 @@ forbidden_paths = [
 slot = "kernel"
 upstream = "Python 3.11+ stdlib + hishel 2.1 + protego 0.7"
 upstream_url = "https://github.com/karpetrosyan/hishel"
-version = "4.2.0"
+version = "4.3.0"
 license = "MIT / BSD-3-Clause"
 enabled = true
 depends_on = []
@@ -188,7 +188,7 @@ kill_switch = "WSC_DISABLE_MODULES=search_oss"
 slot = "search"
 upstream = "Optional local artwork index rules"
 upstream_url = "https://github.com/mortal7520/web-search-crawl"
-version = "4.2.0"
+version = "4.3.0"
 license = "MIT"
 enabled = true
 depends_on = ["search_oss"]
@@ -201,7 +201,7 @@ kill_switch = "WSC_DISABLE_MODULES=research_catalogue"
 slot = "search"
 upstream = "Publisher indexes and comparison rules"
 upstream_url = "https://github.com/mortal7520/web-search-crawl"
-version = "4.2.0"
+version = "4.3.0"
 license = "MIT"
 enabled = true
 depends_on = ["search_oss"]
