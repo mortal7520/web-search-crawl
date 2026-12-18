@@ -67,7 +67,7 @@ def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
     version = "v11" if plat == "github" else "v10" if "directory" in engines else "v6"
     if "research_pool" in engines:
         version = "v13"
-    raw = f"{version}|reports1|{q}|{plat}|{int(limit)}|{','.join(engines)}"
+    raw = f"{version}|reports2|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 

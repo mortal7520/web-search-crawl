@@ -112,7 +112,12 @@ def clean_rows(rows: list[dict[str, Any]], *, query: str, source: str, platform:
             continue
         sp = urllib.parse.urlsplit(url)
         host = (sp.hostname or "").lower()
-        if host.endswith("bing.com") and "/ck/a" in url:
+        # Keep the resolved destination supplied by the engine. An ad or
+        # opaque relay is neither an original nor a URL to decode and visit.
+        path = urllib.parse.unquote(sp.path).rstrip("/").casefold()
+        if (r.get("ad") is True or r.get("type") == "ad"
+                or path == "/ck/a" and matches_site(host, ("bing.com",))
+                or path in {"/link", "/baidu.php"} and _domain(host) in {"baidu.com", "www.baidu.com", "m.baidu.com"}):
             continue
         targeted = matches_site(host, sites)
         host_mentioned = targeted or any(tok in host.split(".") for tok in q_tokens)

@@ -15,7 +15,7 @@ from wsc.search.observation import Observation, _usable
 from wsc.search.papers import proposal
 from wsc.search.providers import is_cjk_query, repository_matches, target_sites, web_project_name
 from wsc.search.qualifications import limitation_query
-from wsc.search.sections import main_heading
+from wsc.search.sections import main_heading, topic_terms
 
 
 @dataclass(frozen=True)
@@ -152,24 +152,50 @@ class ResearchPlan:
             return limitation_query(q, t.statements, requested=True)
         return ""
 
+    def _adds_topic(self, known, url):
+        """Only compare a visible title with the original question, never a snippet."""
+        t = self.task
+        title = t.previews.get(url, ("",))[0]
+        return known < t.topic.intersection(topic_terms(title))
+
     def check_topic(self, step: Decision, fresh, result):
         """If all previews missed every cue, test one body before committing the rest."""
         t, req = self.task, self.request
         if (t.rounds or step.action != "discover" or req.platform != "web" or req.sites
-                or self.work or t.catalogue or t.publishers or t.subjects or t.focus or t.targets or t.records
+                or self.work or t.catalogue or t.publishers or t.subjects or t.focus or t.records
                 or not self.allows_suggestions(step)):
             return
+        # The English fallback can collapse distinct CJK terms into [UNK].
+        # Swap only the first two read choices on a strict title gain AND a
+        # stronger native rank. Preserve the displayed list and recorded ranks.
+        if (req.purpose == "locate" and not req.user_needs and not t.targets and req.limit >= 2
+                and step.read_limit and is_cjk_query(t.question)
+                and result.get("reranker") == "flashrank_onnx" and len(fresh) >= 2):
+            rows = result.get("results") or []
+            if len(rows) >= 2 and fresh[:2] == [r.get("url") for r in rows[:2]]:
+                a, b = (r.get("rrf_score") for r in rows[:2])
+                known = t.topic.intersection(topic_terms(t.previews.get(fresh[0], ("",))[0]))
+                if (isinstance(a, (int, float)) and isinstance(b, (int, float)) and a < b
+                        and self._adds_topic(known, fresh[1])):
+                    fresh[0], fresh[1] = fresh[1], fresh[0]
+                    t.discovery[fresh[0]]["reason"] = "title_coverage"
         name = web_project_name(t.question.split())
         if not name.isalpha():
             return
-        if req.purpose == "locate" and (req.user_needs or len(t.topic) >= 2):
+        # Two unqualified keywords can be a broad search. Inferring an
+        # exclusive project from capitalization alone would drop every
+        # candidate. Keep the normal two-round locator unless the previews
+        # identify the subject or the caller supplied a concrete checklist.
+        identified = len(t.topic) > 2 or (
+            len(t.topic) == 2 and any(name.casefold() in t.hints.get(u, ()) for u in fresh))
+        if req.purpose == "locate" and (req.user_needs or identified):
             t.named_subject = name
-            if req.user_needs:
+            if req.user_needs or t.targets:
                 # An explicit checklist asks for text. Weak previews alone
                 # are not a reason to switch to the repository index.
                 return
         if (req.rounds < 2 or not self.allow_directory or req.read_ceiling == 1 or not step.read_limit
-                or len(t.topic) < 2 or len(set(fresh)) < 2
+                or len(t.topic) < 2 or len(set(fresh)) < 2 or t.targets
                 or any(url not in t.previews or t.hints.get(url) for url in fresh)):
             return
         channels = set(result.get("source_reports") or ()) | set(result.get("pending_sources") or ())
@@ -180,7 +206,7 @@ class ResearchPlan:
     def _named_retry(self, cap: int) -> Decision | None:
         """Use an already indexed lead first. Never query a checklist or follow a menu URL."""
         t, req = self.task, self.request
-        if not t.named_subject or not cap or req.rounds < 2:
+        if not t.named_subject or t.targets or not cap or req.rounds < 2:
             return None
         matches = [p for term in req.user_needs for p in t.conditions.get(term, ())]
         if any(not p.get("link_only") for p in matches):
@@ -238,7 +264,7 @@ class ResearchPlan:
             yield task.plan(fresh, 1)
             if task.originals and cap > 1:
                 yield from task.batches(fresh, cap - 1)
-        elif not task.rounds and task.named_subject and cap > 1:
+        elif not task.rounds and task.named_subject and not task.targets and cap > 1:
             yield task.plan(fresh, 1)
             # The next decision rechecks the actual remaining budget.
             retry = self._named_retry(cap - 1)
@@ -665,6 +691,12 @@ class ResearchPlan:
         # different landings yield no passages, exhaust the original pool first.
         if task.progress() == "unresolved" and len(task.originals) > 1 and task.remaining():
             return Decision("remaining", q, cap, self.request.sites)
+        # Prefer an indexed next result that preserves every cue in the
+        # actual excerpts to expanding a partial CJK hit with its headline.
+        if platform == "web" and is_cjk_query(q) and not task.frontier.pressure and (unread := task.remaining()):
+            covered = set().union(*task.excerpts.values())
+            if self._adds_topic(covered, unread[0]):
+                return Decision("remaining", q, cap, self.request.sites)
         attempts = logs[-1]["fetched"]
         fetched = task.readings[-attempts:] if attempts else []
         return search("title_context", _derive_followup_query(q, fetched))
