@@ -355,6 +355,71 @@ def extract_defuddle(html: str) -> str:
         return ""
 
 
+def _label_tab_panels(tree: Any) -> None:
+    """Keep each accessible alternative beside its label, without enabling hidden text globally."""
+    def blocked(node: Any) -> bool:
+        a = node.attributes
+        return ("disabled" in a or "inert" in a or "style" in a
+                or any((a.get(k) or "").lower() == "true" for k in ("aria-hidden", "aria-disabled")))
+
+    def unavailable(node: Any) -> bool:
+        while node and node.parent:
+            if ("hidden" in node.attrs or "inert" in node.attrs
+                    or (node.attrs.get("aria-hidden") or "").lower() == "true"):
+                return True
+            node = node.parent
+        return False
+
+    for row in tree.css('[role="tablist"]'):
+        group = row.parent
+        if not group or blocked(row) or blocked(group) or unavailable(row):
+            continue
+        # Only a self-contained control row followed by panels, optionally in a wrapper.
+        children = group.iter()
+        if next(children, None) != row:
+            continue
+        panels = list(children)
+        if len(panels) == 1:
+            wrapper = panels[0]
+            if blocked(wrapper) or "hidden" in wrapper.attrs or wrapper.attrs.get("role"):
+                continue
+            panels = list(wrapper.iter())
+        tabs = list(row.iter())
+        if len(tabs) != len(panels) or len(tabs) < 2:
+            continue
+        # Docusaurus links by position. Otherwise require both directions of the ARIA binding.
+        positional = "tabs-container" in (group.attrs.get("class") or "").split()
+        labels = []
+        ids = set()
+        for tab, panel in zip(tabs, panels, strict=True):
+            t, p = tab.attributes, panel.attributes
+            if (t.get("role") != "tab" or p.get("role") != "tabpanel"
+                    or blocked(tab) or blocked(panel) or "hidden" in t or next(tab.iter(), None)):
+                break
+            if not positional or "aria-controls" in t or "aria-labelledby" in p:
+                if (not t.get("id") or not p.get("id")
+                        or t.get("aria-controls") != p["id"] or p.get("aria-labelledby") != t["id"]):
+                    break
+                if t["id"] == p["id"] or t["id"] in ids or p["id"] in ids:
+                    break
+                ids.update((t["id"], p["id"]))
+            if t.get("aria-selected") != ("false" if "hidden" in p else "true"):
+                break
+            label = tab.text(strip=True)
+            if not label or p.get("hidden") not in (None, "", "hidden"):
+                break
+            labels.append(label)
+        if len(labels) != len(tabs) or sum("hidden" not in p.attrs for p in panels) != 1:
+            continue
+        for label, panel in zip(labels, panels, strict=True):
+            marker = tree.create_node("p")
+            marker.insert_child(label)
+            panel.insert_before(marker)
+            if "hidden" in panel.attrs:
+                del panel.attrs["hidden"]
+        row.decompose()
+
+
 def html_to_md(html: str, base_url: str = "", *, use_gpu_clean: bool = False) -> tuple[str, str, list[str]]:
     """Distill HTML to Markdown via `selectolax` (KaTeX preserved) + Rust `html-to-markdown` + `trafilatura` + Firecrawl 2-pass + `__NEXT_DATA__` + optional RTX GPU clean."""
     if not (html or "").strip():
@@ -383,6 +448,8 @@ def html_to_md(html: str, base_url: str = "", *, use_gpu_clean: bool = False) ->
         for tag in ("script", "style", "noscript", "svg", "nav", "footer"):
             for node in tree.css(tag):
                 node.decompose()
+        if "tablist" in html:
+            _label_tab_panels(tree)
         if tree.body and tree.body.html:
             cleaned_html = tree.body.html
 
