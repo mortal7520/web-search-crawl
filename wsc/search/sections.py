@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import closing
+from functools import cached_property
 
 from markdown_it import MarkdownIt
 
@@ -78,22 +79,35 @@ def label_span(text: str, start: int, end: int) -> bool:
 SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|\n[ \t]*\n")
 
 
-def prose_span(text: str, start: int, end: int) -> tuple[int, int]:
-    """Restore soft-wrapped context without changing the raw source coordinate system."""
+class Paragraphs:
+    """Document-scoped line map. Release it with the lookup, never cache a page globally."""
+    def __init__(self, text: str):
+        self.text = text
+
+    @cached_property
+    def ranges(self) -> list[tuple[int, int, int]]:
+        if len(self.text) > 800_000:
+            return []
+        offsets = [0, *(m.end() for m in re.finditer(r"\r\n?|\n", self.text)), len(self.text)]
+        blocks = MarkdownIt("commonmark").disable("inline").enable("table").parse(self.text)
+        return [(offsets[t.map[0]], offsets[t.map[1]], t.level)
+                for t in blocks if t.type == "paragraph_open" and t.map]
+
+
+def prose_span(text: str, start: int, end: int, paragraphs: Paragraphs | None = None,
+               *, following=False) -> tuple[int, int]:
+    """Limit excerpt length, not the context needed to identify a table, list or fence."""
     original = start, end
     if end - start >= 600 or (not start and end == len(text)):
         return original
-    # Complete lines only, at most one excerpt on either side of a ranked hit.
     lo = 0 if start <= 600 else (text.find("\n", start - 601, start) + 1 or start)
     hi = len(text) if len(text) - end <= 600 else max(end, text.rfind("\n", end, end + 601))
-    sample = text[lo:hi]
-    offsets = [lo, *(lo + m.end() for m in re.finditer(r"\r\n?|\n", sample)), hi]
-    for token in MarkdownIt("commonmark").disable("inline").enable("table").parse(sample):
-        if token.type != "paragraph_open" or not token.map:
+    for a, b, level in (paragraphs or Paragraphs(text)).ranges:
+        if a > start:
+            break
+        if end > b:
             continue
-        a, b = (offsets[n] for n in token.map)
-        if not a <= start < end <= b:
-            continue
+        a, b = max(a, lo), min(b, hi)
         # A hard break inside a paragraph is an explicit boundary. Do not
         # collect a link-only menu or reveal a redacted neighbour.
         for line in re.finditer(r"[^\n]*\n?", text[a:b]):
@@ -112,9 +126,13 @@ def prose_span(text: str, start: int, end: int) -> tuple[int, int]:
         b = max(end, a + len(text[a:b].rstrip("\r\n")))
         for sep in SENTENCE_BREAK.finditer(text, a, b):
             if sep.end() <= start:
-                if not (token.level and text[a:sep.start()].strip().removesuffix(".").isdigit()):
+                if not (level and text[a:sep.start()].strip().removesuffix(".").isdigit()):
                     a = sep.end()
             elif sep.start() >= end or (sep.start() == end - 1 and text[end - 1] == "\r"):
+                if following:
+                    # A related passage can include the next sentence in this paragraph.
+                    following = False
+                    continue
                 b = max(end, sep.start())
                 break
         if scrub_credentials(text[a:b]) != text[a:b]:
@@ -362,8 +380,9 @@ def _select(db, rows, text, query, wanted, best):
     if complete and wanted - (rows[idx][3] | matched[idx]):
         idx = max(complete, key=score)
     a, b, path, named = rows[idx][:4]
+    paragraphs = Paragraphs(text)
     if not label_span(text, a, b):
-        a, b = prose_span(text, a, b)
+        a, b = prose_span(text, a, b, paragraphs)
     result = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
               "matched": [w for w in query if w in matched[idx]],
               "section": [h[1] for h in path], "heading_matches": sorted(named)}
@@ -375,7 +394,7 @@ def _select(db, rows, text, query, wanted, best):
         if extra := missing & matched[j]:
             c, d = rows[j][:2]
             if not label_span(text, c, d):
-                c, d = prose_span(text, c, d)
+                c, d = prose_span(text, c, d, paragraphs)
             if a <= c and d <= b:
                 result["matched"].extend(sorted(extra))
             else:

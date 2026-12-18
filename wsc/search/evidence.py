@@ -344,9 +344,9 @@ class ResearchResult:
             if not batch or len(self.graph.claims) >= 24:
                 continue
             shown = {k: {**v, "excerpt": v["excerpt"][:1200]} for k, v in list(batch.items())[:6]}
-            for v in shown.values():
-                if v["end"] - v["start"] > len(v["excerpt"]):
-                    v["context_truncated"] = True
+            for key, v in shown.items():
+                if len(batch[key]["excerpt"]) > len(v["excerpt"]):
+                    batch[key]["context_truncated"] = v["context_truncated"] = True
                 v["end"] = v["start"] + len(v["excerpt"])
                 if v.get("locator", {}).get("kind") == "pdf_text":
                     v["reading_text"] = scrub_credentials(pdf_reading(v["excerpt"])[0])
@@ -355,18 +355,19 @@ class ResearchResult:
             for proposal in draft or ():
                 if len(self.graph.claims) >= 24 or not self._bind(proposal, shown):
                     self.rejected += 1
-        if self.graph.claims:
+        reviewable = [c for c in self.graph.claims.values() if not c.get("context_truncated")]
+        if reviewable:
             # A literal subquote can omit a condition. Let the judge see the
             # same bounded context as extraction, without altering the quote.
             context = {}
-            for claim in self.graph.claims.values():
+            for claim in reviewable:
                 key = claim["anchor_id"]
                 excerpt = self.graph.anchors[key]["excerpt"][:1200]
                 if claim["quote"] != excerpt:
                     context[key] = excerpt
             draft = yield from self.cognition.ask("synthesize_delta", spec=spec, verified_graph={
                 **({"quote_context": context} if context else {}),
-                "artifacts": list(self.graph.artifacts.values()), "proposals": list(self.graph.claims.values()),
+                "artifacts": list(self.graph.artifacts.values()), "proposals": reviewable,
                 "gaps": self.evidence["gaps"], "criteria": self.criteria, "basis": "anchors_only",
                 "relations": self.graph.relations, "independence": "unverified",
                 "optional_review_field": "When applies=false, mismatch=different_version|different_context|unresolved",

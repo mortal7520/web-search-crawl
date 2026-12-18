@@ -8,7 +8,7 @@ from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.criteria import literal_spans
-from wsc.search.sections import SENTENCE_BREAK, label_span, locate, pdf_reading, prose_span, terms as _terms
+from wsc.search.sections import SENTENCE_BREAK, Paragraphs, label_span, locate, pdf_reading, prose_span, terms as _terms
 
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
@@ -26,6 +26,7 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
         # Keep the original exact-term path when Porter is unavailable.
         pass
     spans, short, wanted = [], 0, set(words)
+    paragraphs = Paragraphs(text)
     # Keep sentence boundaries in ordinary prose. Bound long unbroken lines.
     for line in re.finditer(r"[^\n]+", text):
         start = line.start()
@@ -48,7 +49,7 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
                 if (left or right) and not raw.startswith("#") and "](" not in raw:
                     # Bound structural parses even if every probe fails.
                     short += 1
-                    a, b = prose_span(text, start, end)
+                    a, b = prose_span(text, start, end, paragraphs)
                     if b - a >= 12:
                         spans.append((start, end))
             start = end
@@ -72,7 +73,7 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
                 return None
             start, end = next((spans[i] for i in hits if not label_span(text, *spans[i])), spans[hits[0]])
             if not label_span(text, start, end):
-                start, end = prose_span(text, start, end)
+                start, end = prose_span(text, start, end, paragraphs)
             tokens = dict.fromkeys(_terms(text[start:end]))
             result = {"start": start, "end": end, "excerpt": scrub_credentials(text[start:end]),
                       "matched": [w for w in words if w in tokens]}
@@ -89,15 +90,8 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
                     continue
                 if a < end and start < b:
                     continue
-                # Include an adjacent explanation, but never splice passages.
-                limit = min(a + 360, start if a < start else len(text))
-                boundary = text.rfind("\n", b, limit)
-                if limit == len(text):
-                    boundary = limit
-                if boundary > b and b < len(text) and text[b] == "\n":
-                    b = boundary
                 if not label_span(text, a, b):
-                    a, b = prose_span(text, a, b)
+                    a, b = prose_span(text, a, b, paragraphs, following=a >= end)
                     if a < end and start < b:
                         continue
                 result["additional"] = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
@@ -788,13 +782,16 @@ def _research_lines(report):
         lines.append(f"{c['claim_id']}  {who} · {label}  {statement}".rstrip())
         key = c["anchor_id"]
         a = anchors[key]
-        if c.get("reading_text"):
-            lines.append(f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['reading_text'])}")
-        elif c["quote"] != a["excerpt"]:
+        if c["quote"] != a["excerpt"]:
             left, right = c["start"] - a["start"], c["end"] - a["start"]
             raw = a["excerpt"]
-            marked = raw[:left] + "【" + raw[left:right] + "】" + raw[right:]
+            if c.get("reading_text"):
+                marked = pdf_reading(raw[:left])[0] + "【" + c["reading_text"] + "】" + pdf_reading(raw[right:])[0]
+            else:
+                marked = raw[:left] + "【" + raw[left:right] + "】" + raw[right:]
             lines.append(f"    {key} [{c['citation']}] 引句字符 {c['start']}–{c['end']}  {_clean(marked)}")
+        elif c.get("reading_text"):
+            lines.append(f"    {key} [{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['reading_text'])}")
         elif key in shown:
             lines.append(f"    见上文 {key} [{c['citation']}] 字符 {c['start']}–{c['end']}")
         else:

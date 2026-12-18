@@ -135,6 +135,8 @@ def test_pdf_discretionary_break_has_raw_and_reading_coordinates(monkeypatch, ma
     first, second = out["research"]["claims"]
     assert len(out["research"]["findings"]) == 1
     assert second["reading_text"] == clear and clear in render_brief(out)
+    marked = next(line for line in render_brief(out).splitlines() if f"【{clear}】" in line)
+    assert second["anchor_id"] in marked and "New method." in marked
     for claim in (first, second):
         loc = claim["locator"]
         assert raw[loc["start"]:loc["end"]] == claim["quote"]

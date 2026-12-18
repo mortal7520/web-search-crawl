@@ -158,7 +158,8 @@ def test_crlf_and_large_paragraph_keep_the_nearby_boundary():
     assert point["excerpt"] == text[point["start"]:point["end"]] and len(point["excerpt"]) <= 600
 
 
-def test_clipped_provider_context_cannot_promote_a_proposal(monkeypatch):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_clipped_provider_context_cannot_promote_a_proposal(monkeypatch, mixed):
     engine = importlib.import_module("wsc.search.deep_research")
     text = "Starting the turbine is permitted." + " Further details." * 80 + " Except on site."
     # Supply a valid larger extractor window, not a forged quote or position.
@@ -172,16 +173,50 @@ def test_clipped_provider_context_cannot_promote_a_proposal(monkeypatch):
     def send(row, proposal=None):
         return json.loads(mcp.research_step(row["research_id"], row["continuation"], proposal))
 
-    step = send(json.loads(mcp.research_start("turbine", sources=[URL], max_reads=1)))
-    a = step["request"]["arguments"]["artifact_chunk"]["anchors"][0]
+    args = dict(sources=[URL], max_reads=1, needs=["Except on site"] if mixed else [])
+    step = send(json.loads(mcp.research_start("turbine", **args)))
+    anchors = step["request"]["arguments"]["artifact_chunk"]["anchors"]
+    a = anchors[0]
     assert a["context_truncated"] and a["excerpt"] == text[:1200]
-    step = send(step, [{"anchor_id": a["anchor_id"], "statement": "Always permitted.", "relation": "supports",
-                       "quote": "Starting the turbine is permitted.", "inferred": False}])
-    graph = step["request"]["arguments"]["verified_graph"]
-    assert graph["proposals"][0]["context_truncated"] and graph["quote_context"][a["anchor_id"]] == text[:1200]
-    result = send(step, dict(reviews=[dict(claim_id="C1", entailment="supported",
-                                          applies=True, reason="The first line says so.")], findings=[]))["result"]
-    claim, = result["research"]["claims"]
+    proposals = [{"anchor_id": a["anchor_id"], "statement": "Always permitted.", "relation": "supports",
+                  "quote": "Starting the turbine is permitted.", "inferred": False}]
+    if mixed:
+        proposals.append(dict(proposals[0], anchor_id=anchors[1]["anchor_id"], quote="Except on site.",
+                              statement="An exception is listed."))
+    step = send(step, proposals)
+    if mixed:
+        graph = step["request"]["arguments"]["verified_graph"]
+        assert [p["claim_id"] for p in graph["proposals"]] == ["C2"]
+        assert a["anchor_id"] not in graph.get("quote_context", {})
+        step = send(step, dict(reviews=[dict(claim_id=k, entailment="supported", applies=True,
+                                           reason="Source text.") for k in ("C1", "C2")], findings=[]))
+    assert step["done"]
+    result = step["result"]
+    assert result["research"]["rejected_proposals"] == int(mixed)
+    if mixed:
+        assert result["research"]["claims"][1]["entailment"] == "supported"
+    assert result["research"]["anchors"][0]["context_truncated"]
+    assert result["research"]["claims"][0]["context_truncated"]
+    claim = result["research"]["claims"][0]
     assert claim["state"] == "candidate" and "judged_by" not in claim
     assert result["research"]["anchors"][0]["excerpt"] == text
     assert "语境不完整" in render_brief(result)
+
+
+@pytest.mark.parametrize("prefix,hit,suffix", [
+    ("| ID | Conditions |\n| --- | --- |\n" + "| 0 | Rejected |\n" * 64 + "| 1 | Before |\n",
+     "| 2 | turbine generator |", "\n| 3 | After |"),
+    ("~~~\n" + "return 42\n" * 130 + "before\n", TERM, "\nafter\n~~~"),
+    ("<pre>\n" + "before\n" * 130, TERM, "\nafter\n</pre>"),
+])
+def test_distant_block_start_still_separates_rows(prefix, hit, suffix):
+    text = prefix + hit + suffix
+    for p in (locate_title(text, TERM, exact=True, whole=True), passage(text, TERM)):
+        assert p["excerpt"] == text[p["start"]:p["end"]] == hit
+
+
+def test_distant_list_start_keeps_the_clause_in_its_item():
+    clause = "    Operator must not\n    start the turbine generator."
+    text = "1. Other rule.\n" + "    Separate note.\n" * 80 + clause + "\n2. Different case."
+    for p in (locate_title(text, TERM, exact=True, whole=True), passage(text, TERM)):
+        assert p["excerpt"] == text[p["start"]:p["end"]] == clause.lstrip()
