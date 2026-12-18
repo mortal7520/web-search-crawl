@@ -363,10 +363,15 @@ class EvidenceGraph:
                         return refs, {"from": page["url"], **heading}
         return refs, None
 
-    def _lead(self, pending) -> tuple[str, list[str]] | None:
+    def _lead(self, pending, *, replace: str = "") -> tuple[str, list[str]] | None:
         """Prefer additional query coverage, anchored in what we already read."""
         covered = set().union(*self.excerpts.values())
         if not covered or self.topic <= covered:
+            return None
+        # After only one read the next ranked source wins ties. Only consider
+        # replacing a preview whose topic cues all repeat the actual excerpt.
+        prior = self.hints.get(replace, set())
+        if replace and (not prior or not prior <= covered):
             return None
         best = None
         score = (0, 0, False)
@@ -382,6 +387,13 @@ class EvidenceGraph:
                         continue
                 except ValueError:
                     continue
+                if replace:
+                    title, snippet = self.previews.get(url, ("", ""))
+                    words = set(_terms(snippet))
+                    if (not prior <= hint or len(hint & covered) < 2
+                            or not covered.intersection(_terms(title))
+                            or not words & covered or not words & gain):
+                        continue
                 best, score = (url, sorted(gain)), rank
         return best
 
@@ -562,9 +574,8 @@ class EvidenceGraph:
                 and (nominated := self.frontier.next_suggestion(pending))):
             take(nominated, "proposed_lead")
             self.discovery[nominated]["proposal"] = self.frontier.suggestions[nominated]
-        # A missing term after a single page is too weak to displace the next
-        # ranked result. Strong links above still apply, and the lead remains
-        # visible in coverage even if the budget ends here.
+        # With one observation compare against the actual fallback below,
+        # after all stronger routing signals have had their turn.
         if reserved and not chosen and cap and len(self.originals) > 1 and (lead := self._lead(pending)):
             url, terms_to_check = lead
             take(url, "uncovered_terms")
@@ -599,6 +610,13 @@ class EvidenceGraph:
                     other, cause = swap
                     take(other, "read_feedback")
                     self.discovery[other]["after_failure"] = cause
+                elif (reserved and not chosen and len(self.originals) == 1 and not alternative
+                      and not self.frontier.exploring and not self.frontier.pressure
+                      and first not in self.targets and first not in self.records
+                      and (probe := self._lead(pending, replace=first))):
+                    other, terms_to_check = probe
+                    take(other, "uncovered_terms")
+                    self.probes[other] = terms_to_check
                 else:
                     reason = "additional_provider" if first != url else ""
                     take(first, "topic_title" if lead else reason)
