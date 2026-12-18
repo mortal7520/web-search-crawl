@@ -30,6 +30,7 @@ class Decision:
     linked_name: str = ""
     references: tuple[str, ...] = ()
     stop: str = ""
+    subject: str = ""
 
 
 @dataclass(frozen=True)
@@ -678,7 +679,7 @@ class ResearchPlan:
                 and not {"AND", "OR", "NOT"}.intersection(q.upper().split())
                 and reports.get("openserp", {}).get("state") == "usable"
                 and (subject := _public_subject(task))):
-            return search("subject_docs", f"{subject} official documentation")
+            return search("subject_docs", f"{subject.replace(' ', '')} official documentation", subject=subject)
         if angle := self._perspective():
             if remaining is not None and count == 1 and self.request.rounds > 2 and len(self.request.angles) == 2:
                 cap = min(cap, max(1, remaining - 1))

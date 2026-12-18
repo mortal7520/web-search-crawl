@@ -13,7 +13,7 @@ from wsc.search.cognition import Cognition
 from wsc.search.delivery import assess
 from wsc.search.evidence import ResearchResult, task_view
 from wsc.search.fusion import candidate_key
-from wsc.search.observation import _usable
+from wsc.search.observation import _usable, mentions_subject
 from wsc.search.papers import first_versions, same_title
 from wsc.search.planning import Decision, ResearchPlan
 from wsc.search.providers import matches_site, repository_matches
@@ -160,6 +160,8 @@ def _offer(run: ResearchRun, step: Decision, sres: dict) -> tuple[list[dict], li
         hits = [dict(r, selection_reason="project_name") for r in hits
                 if r.get("repo_match") == "name" and not r.get("is_fork")
                 and repository_matches(r.get("url") or "", task.frontier.project_probe)]
+    if step.subject:
+        hits = [h for h in hits if mentions_subject(step.subject, str(h.get("title") or "")[:512])]
     if step.linked_name:
         hits = _linked_projects(hits, step.linked_name, step.references)
     if task.aliases and cur_query == f'"{task.aliases[0]["title"]}"':
@@ -191,6 +193,8 @@ def _offer(run: ResearchRun, step: Decision, sres: dict) -> tuple[list[dict], li
                                                if isinstance(u, str) and _in_scope(u, scope)
                                                and (not host or directory.manual(u, host))]}
             task.offer(hit, cur_query, ranks.get(url, rank), ridx)
+            if step.subject:
+                task.discovery[url]["subject_hint"] = step.subject
             if ranks and (plan.origin_topic or rank == 1):
                 task.discovery[url]["edition_of"] = hit["edition_of"]
             if req.terms and not req.sources:

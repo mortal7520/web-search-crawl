@@ -24,6 +24,17 @@ from wsc.search.qualifications import (
 from wsc.search.sections import main_heading, section_topic, topic_terms
 
 
+def mentions_subject(name: str, *fields: str) -> bool:
+    """A public spelling can be spaced or compact. Never match a domain substring."""
+    for field in fields:
+        value = field.casefold()
+        for spelling in dict.fromkeys((name.casefold(), name.replace(" ", "").casefold())):
+            mention = locate_title(value, spelling, exact=True, whole=True)
+            if mention and not mention.get("link_only"):
+                return True
+    return False
+
+
 def _usable(page: dict[str, Any]) -> bool:
     return (not page.get("error") and 200 <= int(page.get("status") or 0) < 300
             and has_visible_text(page.get("markdown") or "")
@@ -628,16 +639,12 @@ class EvidenceGraph:
             self.register_landing(page)
             return
         text = page["markdown"]
-        heading = main_heading(text) if self.conditions or self.named_subject else None
-        if self.named_subject:
-            # Another product can meet exactly the same requirements. Keep
-            # unassociated material in the read ledger, outside citations.
+        subject = self.named_subject or self.discovery.get(requested, {}).get("subject_hint")
+        heading = main_heading(text) if self.conditions or subject else None
+        if subject:
+            # Recheck the landing even when the indexed title matched.
             start = heading["start"] if heading else 0
-            for field in (page.get("title") or "", text[start:]):
-                mention = locate_title(field.casefold(), self.named_subject.casefold(), exact=True, whole=True)
-                if mention and not mention.get("link_only"):
-                    break
-            else:
+            if not mentions_subject(subject, page.get("title") or "", text[start:]):
                 self.unmatched.append(requested)
                 return
         found = {}
