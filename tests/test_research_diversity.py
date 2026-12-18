@@ -12,15 +12,18 @@ TOPIC = "HLS playlist media sequence"
 
 
 def collect(monkeypatch, *, second="Playlist", third="HLS media playlist sequence rules",
-            same=False, link=False, purpose="locate", explicit=False, reads=2, preview="",
+            same=False, link=False, purpose="locate", explicit=False, reads=2, preview="", second_preview="", deeper=False,
             body="An HLS playlist lists stream segments."):
     guide = [{"url": A, "title": "HLS playlist basics", "source": "guide"},
              {"url": B, "title": third, "source": "guide", "snippet": preview}]
-    other = {"url": C, "title": second, "source": "dictionary"}
+    other = {"url": C, "title": second, "source": "dictionary", "snippet": second_preview}
+    extra = "https://guide.example/older"
+    if deeper:
+        guide.insert(1, {"url": extra, "title": "Playlist glossary", "source": "guide"})
     pools = {"guide": [guide[0], dict(other, source="guide"), guide[1]]} if same else {
         "guide": guide, "dictionary": [other]}
     hits = fuse_and_deduplicate(pools)
-    assert [h["url"] for h in hits] == [A, C, B]
+    assert [h["url"] for h in hits] == ([A, C, extra, B] if deeper else [A, C, B])
 
     def read(u, **opts):
         assert opts["respect_robots"]
@@ -53,6 +56,25 @@ def test_fusion_does_not_make_a_generic_new_channel_compulsory(monkeypatch, purp
 ])
 def test_original_order_and_stronger_witnesses_survive(monkeypatch, case):
     assert [url for url, _ in collect(monkeypatch, **case)] == [A, C]
+
+
+@pytest.mark.parametrize("extra", [
+    {"second": "Pistes de lecture en continu"},
+    {"second": "再生リストの規則"},
+    {"second": "", "second_preview": "Playlist"},
+    {"second": "Видеоряд"},
+])
+def test_another_language_or_missing_title_is_not_a_generic_match(monkeypatch, extra):
+    assert [url for url, _ in collect(monkeypatch, **extra)] == [A, C]
+
+
+def test_discovery_keeps_host_diversity_for_a_single_search_channel(monkeypatch):
+    reads = collect(monkeypatch, purpose="discover", same=True)
+    assert reads == [(A, "rank"), (C, "unread_host")]
+
+
+def test_a_distant_matching_title_cannot_jump_the_queue(monkeypatch):
+    assert [url for url, _ in collect(monkeypatch, deeper=True)] == [A, C]
 
 
 def test_a_new_channel_can_be_the_useful_one(monkeypatch):

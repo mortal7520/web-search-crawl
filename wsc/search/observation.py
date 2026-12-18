@@ -361,19 +361,24 @@ class EvidenceGraph:
         return best
 
     def _topic_title(self, diverse, pending):
-        """Spend the diversity slot on a related lead before a generic new route."""
+        """Compare only the next two competing routes. Never search the tail for a keyword match."""
         if (diverse not in self.previews or diverse in self.targets or diverse in self.records
-                or len(self.hints[diverse]) > 1 or self.frontier.pressure):
+                or len(self.hints[diverse]) != 1 or self.frontier.pressure
+                or not set(self.discovery[diverse]["sources"]) - self.attempted):
             return
         covered = set().union(*self.excerpts.values())
         if len(covered) < 2 or covered == self.topic:
             return
-        # Do not let a snippet alone move a result. The heading must carry
-        # the whole topic, including what we actually read and what is missing.
-        for url in pending:
-            if (url in self.previews and self.hints[url] == self.topic and candidate_key(url) not in self.seen
-                    and self.topic.issubset(_terms(self.previews[url][0]))):
-                return url
+        choices = iter(pending)
+        first, second = next(choices, None), next(choices, None)
+        if diverse not in (first, second):
+            return
+        # One broad cue from a new channel competes with a complete heading
+        # from the previously read channel. A snippet alone cannot displace it.
+        other = second if diverse == first else first
+        if (other in self.previews and self.attempted.intersection(self.discovery[other]["sources"])
+                and self.topic.issubset(_terms(self.previews[other][0]))):
+            return other
 
     def _different_preview(self, first, pending):
         """One last read. Keep every candidate, including apparent copies."""
