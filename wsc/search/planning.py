@@ -155,6 +155,15 @@ class ResearchPlan:
     def check_topic(self, step: Decision, fresh, result):
         """If all previews missed every cue, test one body before committing the rest."""
         t, req = self.task, self.request
+        if (not t.rounds and step.action == "discover" and req.platform == "web"
+                and req.purpose == "locate" and req.user_needs and not req.sites
+                and self.allows_suggestions(step) and not (self.work or t.catalogue or t.subjects or t.focus)):
+            name = web_project_name(t.question.split())
+            if name.isalpha():
+                # An explicit checklist asks for text. Do not redirect it to
+                # the repository index just because all previews are weak.
+                t.named_subject = name
+                return
         if (t.rounds or step.action != "discover" or req.rounds < 2 or req.platform != "web"
                 or req.sites or self.work or t.catalogue or t.publishers or t.subjects or t.focus
                 or not self.allow_directory or not self.allows_suggestions(step)
@@ -168,6 +177,32 @@ class ResearchPlan:
             if name.isalpha() and not any(name.casefold() in u.casefold() for u in fresh):
                 t.frontier.project_probe = name
 
+    def _named_retry(self, cap: int) -> Decision | None:
+        """Use an already indexed lead first. Never query a checklist or follow a menu URL."""
+        t, req = self.task, self.request
+        if not t.named_subject or not cap or req.rounds < 2:
+            return None
+        matches = [p for term in req.user_needs for p in t.conditions.get(term, ())]
+        if any(not p.get("link_only") for p in matches):
+            return None
+        name = t.named_subject.casefold()
+        if t.named_lead():
+            return Decision("remaining", t.question, cap, req.sites) if t.unmatched and not t.originals else None
+        if not t.originals and t.unmatched:
+            return Decision("document", t.named_subject, cap, ())
+        # Only a public search hit, corroborated by its landing, can scope
+        # another search. No guessed suffix, redirected host or page text.
+        for point in matches:
+            page = t.originals[candidate_key(point["url"])]
+            url = page.get("input_url")
+            if url != page["url"] or url != (page.get("meta") or {}).get("final_url"):
+                continue
+            host = urlsplit(url).hostname or ""
+            labels = host.removeprefix("www.").split(".")
+            if len(labels) == 2 and labels[0] == name and labels[1].isalpha() and host.isascii():
+                return Decision("original", f"site:{host} {t.question}", cap, (host,))
+        return None
+
     def batches(self, step: Decision, fresh: list[str], cap: int):
         """Select reads under one decision. Never reorder or shorten an explicit source list."""
         req, task = self.request, self.task
@@ -177,12 +212,12 @@ class ResearchPlan:
         task.frontier.conditions = (req.needs if task.frontier.exploring else req.user_needs if free else ())
         if req.legacy:
             yield list(dict.fromkeys(fresh))[:cap]
-        elif step.action == "project_index":
+        elif step.action == "project_index" or (task.named_subject and step.sites):
             # An exact identity lead can consume only one slot. Keep other
             # search results in the frontier, outside this specialist read.
             if cap and (lead := next((u for u in fresh if candidate_key(u) not in task.seen), None)):
                 task.seen.add(candidate_key(lead))
-                task.discovery[lead]["reason"] = "project_name"
+                task.discovery[lead]["reason"] = "project_name" if step.action == "project_index" else "named_candidate"
                 yield [lead]
         elif step.action in {"supplied", "paired_indexes"}:
             yield task.plan(fresh, cap)
@@ -203,6 +238,15 @@ class ResearchPlan:
             yield task.plan(fresh, 1)
             if task.originals and cap > 1:
                 yield from task.batches(fresh, cap - 1)
+        elif not task.rounds and task.named_subject and cap > 1:
+            yield task.plan(fresh, 1)
+            # The next decision rechecks the actual remaining budget.
+            retry = self._named_retry(cap - 1)
+            if not retry or retry.action == "remaining":
+                if cap == 2:
+                    yield task.plan(fresh, 1, reserved=True)
+                else:
+                    yield from task.batches(fresh, cap - 1)
         elif not req.terms:
             yield from task.batches(fresh, cap, perspective=step.action == "perspective")
         else:
@@ -597,6 +641,8 @@ class ResearchPlan:
             if remaining is not None and count == 1 and self.request.rounds > 2 and len(self.request.angles) == 2:
                 cap = min(cap, max(1, remaining - 1))
             return search("perspective", angle)
+        if count == 1 and (retry := self._named_retry(cap)):
+            return retry
         if count == 1 and task.aliases:
             return search("alias", f'"{task.aliases[0]["title"]}"')
         if count == 1 and not self.request.sites and task.publishers and self.allow_directory and logs[-1]["ok"] and (missing := task.missing_manuals()):

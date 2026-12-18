@@ -121,6 +121,7 @@ class EvidenceGraph:
         self.probes: dict[str, list[str]] = {}
         self.context: dict[tuple[str, str], dict[str, Any]] = {}
         self.conditions: dict[str, list[dict]] = {}
+        self.named_subject = ""
 
     def progress(self) -> str:
         """Conservative evidence state shared by the next decision and delivery."""
@@ -290,6 +291,12 @@ class EvidenceGraph:
     def remaining(self) -> list[str]:
         return self.frontier.remaining()
 
+    def named_lead(self) -> str:
+        """A provider hint can steer a retry but cannot support an answer."""
+        name = self.named_subject.casefold()
+        return next((u for u in self.remaining() if name in self.hints.get(u, ())
+                     or self.discovery[u].get("need_hints")), "")
+
     def linked_evidence(self, missing: set[str]) -> set[str]:
         """A menu destination alone says nothing about the missing text."""
         return {key for (_, key), point in self.context.items()
@@ -430,6 +437,8 @@ class EvidenceGraph:
             if reason:
                 self.discovery[url]["reason"] = reason
 
+        if cap and self.named_subject and self.unmatched and not self.originals and (lead := self.named_lead()):
+            take(lead, "named_candidate")
         if perspective and cap:
             # An unrelated old host must not displace the only result of a new public query.
             # If it offered no untried URL, use the original queue as usual.
@@ -605,14 +614,28 @@ class EvidenceGraph:
                 return
             self.profiles[url] = profile
         requested = page.get("input_url") or url
-        if not self.register_landing(page):
+        if key in self.originals:
+            self.register_landing(page)
             return
-        heading = main_heading(page["markdown"]) if self.conditions else None
-        for term, points in self.conditions.items():
-            match = locate_title(page["markdown"], term, exact=True, whole=True,
+        text = page["markdown"]
+        heading = main_heading(text) if self.conditions else None
+        found = {}
+        for term in self.conditions:
+            match = locate_title(text, term, exact=True, whole=True,
                                  body_start=heading["end"] if heading else 0)
-            if match and page["markdown"][match["start"]:match["end"]] == match["excerpt"]:
-                points.append({"url": url, **match})
+            if match and text[match["start"]:match["end"]] == match["excerpt"]:
+                found[term] = match
+        # Keep requirements written without the subject (e.g. an alias or
+        # translation). A URL or a menu alone cannot make a glossary a source.
+        if self.named_subject and not any(not p.get("link_only") for p in found.values()):
+            name = self.named_subject.casefold()
+            mention = locate_title(text.casefold(), name, exact=True, whole=True)
+            if name not in _terms(page.get("title") or "") and (not mention or mention.get("link_only")):
+                self.unmatched.append(requested)
+                return
+        self.register_landing(page)
+        for term, match in found.items():
+            self.conditions[term].append({"url": url, **match})
         if section:
             self.passages.append({"url": url, **section})
             return

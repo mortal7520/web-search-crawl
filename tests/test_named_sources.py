@@ -1,0 +1,144 @@
+"""An indexed page and a topical source are different units of coverage."""
+import importlib
+import json
+
+import pytest
+
+from wsc.kernel.models import Page
+from wsc.surfaces.mcp_search import research
+from wsc.surfaces.cli import main
+
+dr = importlib.import_module("wsc.search.deep_research")
+Q = "how to survey tides with CoastWatch"
+HOME, GUIDE = "https://coastwatch.example/", "https://coastwatch.example/guide"
+WORD, SECOND = "https://glossary.example/with", "https://wordbook.example/how"
+TERM = "tidal datum"
+OTHER = "https://other.example/not-an-index-hit"
+MATCH = "The CoastWatch manual lists the tidal datum for each sensor."
+
+
+@pytest.fixture
+def run(monkeypatch):
+    state = dict(queries=[], reads=[], first=[WORD, SECOND], follow=[GUIDE], pages={
+        WORD: "How to use the word with in a sentence.",
+        SECOND: "How is an adverb in this glossary.",
+        HOME: "CoastWatch public release.\n\n[tidal datum](" + OTHER + ")",
+        GUIDE: MATCH,
+    }, titles={HOME: "CoastWatch", GUIDE: "CoastWatch tide manual", WORD: "how", SECOND: "with"})
+
+    def search(q, **options):
+        state["queries"].append(q)
+        return dict(ok=True, results=[dict(url=url, title=state["titles"].get(url, "how"),
+                                          source="public") for url in
+                                      state["first" if len(state["queries"]) == 1 else "follow"]])
+
+    def fetch(url, **options):
+        assert options["respect_robots"]
+        state["reads"].append(url)
+        return Page(url=url, status=200, markdown=state["pages"][url],
+                    meta={"final_url": state.get("redirect", {}).get(url, url)})
+
+    monkeypatch.setattr(dr, "federated_search", search)
+    monkeypatch.setattr(dr, "fetch", fetch)
+    return state
+
+
+def test_no_source_for_generic_hits_only_cli(run, capsys):
+    main(["research", Q, "--need", TERM, "--max-reads", "2", "--rounds", "1", "--cognition", "off"])
+    data = json.loads(capsys.readouterr().out)
+    assert not data["ok"] and data["error"] == "topic_unverified"
+    assert run["queries"] == [Q] and run["reads"] == [WORD, SECOND]
+    assert not data["citations"] and not data["research"]["anchors"]
+    assert [r["state"] for r in data["research"]["reads"]["attempts"]] == ["unmatched"] * 2
+
+
+@pytest.mark.parametrize("weak", [
+    "[CoastWatch](https://unrelated.example/)", "How to read CoastWatcher.",
+    "Overview https://invalid.example/CoastWatch", "See [the survey](/CoastWatch).",
+])
+def test_missed_subject_keeps_one_read_for_user_name_without_sending_need(run, weak):
+    run["pages"][WORD] = weak
+    data = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
+    assert run["queries"] == [Q, "CoastWatch"] and run["reads"] == [WORD, GUIDE]
+    assert data["evidence"]["unmatched_reads"] == [WORD]
+    assert [c["url"] for c in data["citations"]] == [GUIDE]
+    r = data["research"]
+    assert r["criteria"][0]["state"] == "located" and r["entailment"] == "unverified_without_model"
+    assert all(MATCH[p["start"]:p["end"]] == p["excerpt"] for p in r["anchors"])
+
+
+def test_already_indexed_subject_gets_spare_slot_before_new_lookup(run):
+    run.update(first=[WORD, SECOND, GUIDE])
+    data = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
+    assert run["queries"] == [Q] and run["reads"] == [WORD, GUIDE]
+    assert data["research"]["criteria"][0]["state"] == "located"
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_verified_name_site_can_focus_search_but_cannot_supply_urls(run, redirect):
+    run.update(first=[HOME, WORD], follow=[OTHER, GUIDE])
+    if redirect:
+        run["redirect"] = {GUIDE: OTHER}
+    data = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
+    assert run["queries"] == [Q, "site:coastwatch.example " + Q]
+    assert run["reads"] == [HOME, GUIDE]
+    if redirect:
+        assert data["fetched"][1]["error"] == "off_site"
+    assert data["research"]["criteria"][0]["state"] == ("link_only" if redirect else "located")
+
+
+@pytest.mark.parametrize("first", ["https://coastwatch.example.trick.org/", "https://other.example/"])
+def test_never_invent_host_or_use_page_claimed_address(run, first):
+    run.update(first=[first], follow=[])
+    run["pages"][first] = run["pages"][HOME]
+    data = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
+    assert not any("site:" in q or TERM in q or "other.example" in q for q in run["queries"])
+    assert run["reads"] == [first] and data["research"]["criteria"][0]["state"] == "link_only"
+
+
+@pytest.mark.parametrize("body", [
+    "The tidal datum for the region is in the June register.",
+    "CoastWatch lists a tide table for every site.",
+    "The COASTWATCH survey includes stations in Norway.",
+])
+def test_literal_requirement_or_subject_keeps_a_candidate(run, body):
+    run["pages"][WORD] = body
+    data = json.loads(research(Q, needs=[TERM], max_reads=1, rounds=2))
+    assert run["reads"] == [WORD] and run["queries"] == [Q]
+    assert data["citations"][0]["url"] == WORD
+
+
+@pytest.mark.parametrize("kind", ["supplied", "site", "explore", "ordinary", "no_budget"])
+def test_never_reinterpret_explicit_scope_or_increase_allowance(run, kind):
+    opts = dict(needs=[TERM], max_reads=1, rounds=1)
+    q = Q
+    if kind == "supplied":
+        opts["sources"] = [WORD]
+    elif kind == "site":
+        q = "site:glossary.example " + Q
+    elif kind == "explore":
+        opts["purpose"] = "discover"
+    elif kind == "no_budget":
+        opts["max_reads"] = 0
+    else:
+        opts.pop("needs")
+    data = json.loads(research(q, **opts))
+    assert run["reads"] == ([] if kind == "no_budget" else [WORD])
+    assert run["queries"] == ([] if kind == "supplied" else [q])
+    if kind != "no_budget":
+        assert data["citations"][0]["url"] == WORD
+
+
+def test_inferred_site_search_does_not_silently_read_offsite_or_stale_tail(run):
+    run.update(first=[HOME, WORD], follow=[OTHER])
+    data = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
+    assert run["queries"] == [Q, "site:coastwatch.example " + Q]
+    assert run["reads"] == [HOME] and WORD in data["evidence"]["unread"]
+    assert data["research"]["criteria"][0]["state"] == "link_only"
+
+
+def test_one_per_round_can_read_an_already_indexed_lead(run):
+    run.update(first=[WORD, SECOND, GUIDE], follow=[])
+    data = json.loads(research(Q, needs=[TERM], max_fetch=1, max_reads=2, rounds=2))
+    assert run["queries"] == [Q] and run["reads"] == [WORD, GUIDE]
+    assert data["research"]["criteria"][0]["state"] == "located"
