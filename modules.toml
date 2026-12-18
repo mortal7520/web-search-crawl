@@ -1,7 +1,7 @@
 # WebSearchCrawl v4.3 — Single Declarative OSS Module Registry (Spec Only)
 # Live runtime status and hash-chained changelogs go strictly out-of-tree under APP_ROOT/status/.
 # Detach any module via `enabled = false`, `local/overlay.toml`, or `WSC_DISABLE_MODULES=<id>`.
-schema_version = "4.2"
+schema_version = "4.3"
 
 [overlay]
 local_file = "local/overlay.toml"

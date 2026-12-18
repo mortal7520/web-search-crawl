@@ -169,7 +169,7 @@ def get_status() -> str:
     from wsc.search.providers import available_tier0_providers
 
     return _j({
-        "schema_version": "4.2",
+        "schema_version": "4.3",
         "platforms_count": len(PLATFORM_CATALOG),
         "tier0_active": [name for name, _ in available_tier0_providers()],
         "audit": load_or_run_audit(),

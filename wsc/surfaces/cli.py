@@ -1,4 +1,4 @@
-"""L5 Unified CLI for WebSearchCrawl v4.2 (100% compatible with sibling callers: `wsc read <url>`, `crawl fetch --format markdown`, `agent-reach search <platform> <query>`)."""
+"""L5 Unified CLI for WebSearchCrawl v4.3 (100% compatible with sibling callers: `wsc read <url>`, `crawl fetch --format markdown`, `agent-reach search <platform> <query>`)."""
 
 from __future__ import annotations
 

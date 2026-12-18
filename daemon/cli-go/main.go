@@ -18,7 +18,7 @@ import (
 const (
 	wscVersion            = "4.3.0"
 	daemonProtocolVersion = 2
-	versionJSON           = `{"version":"` + wscVersion + `","cli":"wsc-go"}`
+	versionJSON           = `{"version":"4.3.0","cli":"wsc-go"}`
 )
 
 var daemonSafeCmds = map[string]bool{
