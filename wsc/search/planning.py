@@ -13,7 +13,7 @@ from wsc.search.aliases import locate_title, shared_excerpt, signature_excerpt
 from wsc.search.fusion import candidate_key
 from wsc.search.observation import Observation, _usable
 from wsc.search.papers import proposal
-from wsc.search.providers import is_cjk_query, repository_matches, target_sites, web_project_name
+from wsc.search.providers import distinctive_project, is_cjk_query, repository_matches, target_sites, web_project_name
 from wsc.search.qualifications import limitation_query
 from wsc.search.sections import main_heading, topic_terms
 
@@ -127,10 +127,13 @@ class ResearchPlan:
                      if c["kind"] == "literal" and c["state"] != "observed") or self.request.terms
 
     def allows_suggestions(self, step: Decision) -> bool:
+        return self._open_question() and not step.host and step.action != "project_index"
+
+    def _open_question(self) -> bool:
         req = self.request
         return not (req.legacy or req.sources or req.manual or req.target or req.terms
                     or req.required_text or req.symbol or req.version or self.version
-                    or self.origin_topic or self.standard_url or step.host or step.action == "project_index")
+                    or self.origin_topic or self.standard_url)
 
     def _perspective(self) -> str:
         """Only the original public topic, never an observed title or a private checklist."""
@@ -274,7 +277,7 @@ class ResearchPlan:
                 else:
                     yield from task.batches(fresh, cap - 1)
         elif not req.terms:
-            yield from task.batches(fresh, cap, perspective=step.action == "perspective")
+            yield from task.batches(fresh, cap, perspective=step.action in {"perspective", "subject_docs"})
         else:
             # Read one leading candidate before committing the rest of the budget.
             # Recheck between waves; failed pages consume slots just like successful ones.
@@ -663,6 +666,19 @@ class ResearchPlan:
         if (self.work or catalogue.get("criteria") or catalogue.get("phrase") or catalogue.get("more")
                 or len(catalogue.get("records", ())) > 1):
             return search("original", q)
+        # Preserve hard targets and explicit public angles. Only replace a
+        # generic second-round expansion after the subject lead failed.
+        if (count == 1 and task.failures and platform == "web" and self.allow_directory
+                and not (self.request.sites or self.request.angles or task.named_subject or task.subjects
+                         or task.targets or task.publishers or task.focus or task.aliases or task.records)
+                and self.request.purpose in {"locate", "compare", "investigate"}
+                and self._open_question() and not self.request.user_needs
+                and not any(task.topic <= cues for cues in task.excerpts.values())
+                and all(c.isalpha() or c.isspace() or c in "?？" for c in q)
+                and not {"AND", "OR", "NOT"}.intersection(q.upper().split())
+                and reports.get("openserp", {}).get("state") == "usable"
+                and (subject := _public_subject(task))):
+            return search("subject_docs", f"{subject} official documentation")
         if angle := self._perspective():
             if remaining is not None and count == 1 and self.request.rounds > 2 and len(self.request.angles) == 2:
                 cap = min(cap, max(1, remaining - 1))
@@ -721,6 +737,43 @@ def _fragment_query(query: str, terms: tuple[str, ...]) -> str:
         if kept and any(re.fullmatch(r"[A-Za-z]+", w) for w in kept):
             return " ".join([*kept, *terms])
     return " ".join([query, *(f'"{t}"' for t in terms)])
+
+
+def _public_subject(task: Observation) -> str:
+    """One unresolved name from public search titles, never from a page or model.
+
+    A compact spelling on one host can identify its spaced form on another.
+    This is a lead for finding a document, not a claim about ownership.
+    """
+    failed = {p["input_url"] for p in task.failures}
+    seen = {p["input_url"] for p in task.readings}
+    names = {}
+    for url, (title, _) in task.previews.items():
+        if task.discovery[url]["sources"] not in (["openserp:baidu"], ["openserp:bing"]):
+            continue
+        if "://" in title or "@" in title or len(task.topic.intersection(topic_terms(title))) < 2:
+            continue
+        # No operators, URLs, identifiers with digits or fragments of a token.
+        words = list(re.finditer(r"(?<![A-Za-z0-9_./:@=+-])[A-Za-z]{3,24}(?![A-Za-z0-9_./:@=+-])", title))
+        for i, word in enumerate(words):
+            forms = [word[0]]
+            if i and title[words[i-1].end():word.start()] == " ":
+                forms.append(title[words[i-1].start():word.end()])
+            for form in forms:
+                key = form.replace(" ", "").lower()
+                if 5 <= len(key) <= 24 and key not in task.question.replace(" ", "").casefold():
+                    names.setdefault(key, {})[url] = form
+    leads = []
+    for variants in names.values():
+        if not failed.intersection(variants) or (seen - failed).intersection(variants):
+            continue
+        hosts = {(urlsplit(u).hostname or "").removeprefix("www.") for u in variants}
+        if len(hosts) < 2 or not any(" " not in s for s in variants.values()):
+            continue
+        name = next((s for s in variants.values() if distinctive_project(s.replace(" ", ""))), "")
+        if name:
+            leads.append(name)
+    return leads[0] if len(leads) == 1 else ""
 
 
 def _document_query(query: str) -> str:

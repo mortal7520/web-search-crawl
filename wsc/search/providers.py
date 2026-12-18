@@ -497,11 +497,15 @@ def _distinctive(term):
     return re.search(r"[a-z][A-Z]|[a-zA-Z]\d|[-_.][a-zA-Z]", term)
 
 
+def distinctive_project(term: str) -> bool:
+    return bool(_project_token(term) and _distinctive(term))
+
+
 def web_project_name(terms: list[str]) -> str:
     """Avoid guessing between two products, names and versions or query operators."""
     if len(terms) < 2:
         return ""
-    names = [w for w in terms if _project_token(w) and _distinctive(w)]
+    names = [w for w in terms if distinctive_project(w)]
     if len(names) == 1 and all(w == names[0] or (w.isalpha() and w not in {"AND", "OR", "NOT"}) for w in terms):
         return names[0]
     return ""

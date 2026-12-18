@@ -477,7 +477,7 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         # repeating a search or counting the same hits a second time.
         return {"ok": True, "stop_reason": "reused"}
     elif step.action in {"discover", "paper_origin", "document", "alias", "focus", "target", "upstream",
-                         "original", "manual", "conditions", "title_context", "project_index", "perspective"}:
+                         "original", "manual", "conditions", "title_context", "project_index", "perspective", "subject_docs"}:
         # Only the initial general search can use the title directory.
         # A cited-document lookup above replaces a whole search round.
         opts = {}
@@ -496,7 +496,7 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         if fresh:
             opts["cache_ttl"] = 0
         if (step.action != "discover" or not plan.request.budget or plan.task.target or plan.request.legacy or step.query != q):
-            opts["engines"] = _BASE_ENGINES
+            opts["engines"] = ("openserp",) if step.action == "subject_docs" else _BASE_ENGINES
         platform = "github" if step.action == "project_index" else plan.task.platform
         return federated_search(step.query, platform=platform, limit=limit, **opts)
     raise ValueError("unknown discovery action")
