@@ -26,10 +26,12 @@ from wsc.search.sections import main_heading, section_topic, topic_terms
 
 def mentions_subject(name: str, *fields: str) -> bool:
     """A public spelling can be spaced or compact. Never match a domain substring."""
+    if not name.strip():
+        return False
     for field in fields:
         value = field.casefold()
         for spelling in dict.fromkeys((name.casefold(), name.replace(" ", "").casefold())):
-            mention = locate_title(value, spelling, exact=True, whole=True)
+            mention = locate_title(value, spelling, exact=True, whole=True, name_only=True)
             if mention and not mention.get("link_only"):
                 return True
     return False
@@ -618,35 +620,32 @@ class EvidenceGraph:
         """Called only for readable, in-scope pages."""
         url = page["url"]
         key = candidate_key(url)
-        self.seen.add(key)
-        declarations = page.pop("_declarations", ())
-        if self.frontier.project_probe and not self.rounds:
-            text = (page.get("title") or "") + "\n" + page["markdown"][:96000]
-            if not self.topic.intersection(_terms(text)):
-                self.unmatched.append(page["input_url"])
-                return
-            self.frontier.project_probe = ""
-        if self.focus and key not in self.originals:
-            # Screen prose once. Navigation links and URL fragments cannot
-            # turn an unrelated page into evidence or a follow-up source.
-            profile = operation_profile(page, self.topic, self.focus)
-            if not profile:
-                self.unmatched.append(page["input_url"])
-                return
-            self.profiles[url] = profile
         requested = page.get("input_url") or url
+        self.seen.update((key, candidate_key(requested)))
+        declarations = page.pop("_declarations", ())
         if key in self.originals:
             self.register_landing(page)
             return
         text = page["markdown"]
         subject = self.named_subject or self.discovery.get(requested, {}).get("subject_hint")
         heading = main_heading(text) if self.conditions or subject else None
-        if subject:
-            # Recheck the landing even when the indexed title matched.
-            start = heading["start"] if heading else 0
-            if not mentions_subject(subject, page.get("title") or "", text[start:]):
+        # A rejected landing consumes a read, but cannot satisfy a probe or
+        # leave a provisional profile behind for the next page.
+        probe = self.frontier.project_probe and not self.rounds
+        title = page.get("title") or ""
+        start = heading["start"] if heading else 0
+        matched = not subject or mentions_subject(subject, title, text[start:])
+        if probe and matched:
+            matched = bool(self.topic.intersection(_terms(title + "\n" + text[:96000])))
+        profile = operation_profile(page, self.topic, self.focus) if self.focus and matched else None
+        if not matched or (self.focus and not profile):
+            if requested not in self.unmatched:
                 self.unmatched.append(requested)
-                return
+            return
+        if profile:
+            self.profiles[url] = profile
+        if probe:
+            self.frontier.project_probe = ""
         found = {}
         for term in self.conditions:
             match = locate_title(text, term, exact=True, whole=True,

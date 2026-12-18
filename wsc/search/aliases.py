@@ -120,7 +120,7 @@ def _mentions(text: str, title: str, exact: bool, *, wrap=False):
 
 
 def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = False,
-                 whole: bool = False, body_start: int = 0) -> dict[str, str | int] | None:
+                 whole: bool = False, body_start: int = 0, name_only: bool = False) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
     heading = label = None
     def matches():
@@ -136,6 +136,13 @@ def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = Fal
             # or require spaces between a Chinese sentence and a Latin name.
             if ((pos and _word(text[pos-1]) and _word(text[pos])) or
                     (end < len(text) and _word(text[end-1]) and _word(text[end]))):
+                continue
+        if name_only:
+            # A bare hostname, mail address or path is not evidence of a
+            # product name. A sentence-final period remains punctuation.
+            if ((pos and text[pos - 1] in "./@=")
+                    or (end < len(text) and text[end] in "/@=")
+                    or (end + 1 < len(text) and text[end] in ".-" and _word(text[end + 1]))):
                 continue
         start = max(pos - 90, text.rfind("\n", 0, pos) + 1)
         stop = text.find("\n", end)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -185,6 +186,7 @@ def _offer(run: ResearchRun, step: Decision, sres: dict) -> tuple[list[dict], li
             ranks[reordered[0]["url"]] = ranks[reordered[0]["edition_of"]]
             hits = reordered
     fresh = []
+    strength = {}
     for rank, hit in enumerate(hits, 1):
         url = str(hit.get("url") or "")
         if url and _in_scope(url, scope) and (not host or any(directory.manual(url, h) for h in scope)):
@@ -195,6 +197,9 @@ def _offer(run: ResearchRun, step: Decision, sres: dict) -> tuple[list[dict], li
             task.offer(hit, cur_query, ranks.get(url, rank), ridx)
             if step.subject:
                 task.discovery[url]["subject_hint"] = step.subject
+                score = hit.get("rrf_score")
+                if (type(score) is int or (type(score) is float and math.isfinite(score))) and score > 0:
+                    strength[url] = score
             if ranks and (plan.origin_topic or rank == 1):
                 task.discovery[url]["edition_of"] = hit["edition_of"]
             if req.terms and not req.sources:
@@ -211,15 +216,15 @@ def _offer(run: ResearchRun, step: Decision, sres: dict) -> tuple[list[dict], li
         for entry in sres["_pool"]:
             if _in_scope(entry["url"], scope):
                 task.retain(entry, cur_query, ridx, document=plan.document_path(entry["url"]))
-    if step.subject and len(fresh) > 1:
+    if step.subject and len(strength) == len(fresh) > 1:
         # Keep the result ranks intact. A matching root is just a lead,
         # never a reason to infer ownership or skip the landing check.
-        strength = {r.get("url"): r["rrf_score"] for r in hits if type(r.get("rrf_score")) in (int, float)}
-        best = max(fresh, key=lambda u: strength.get(u, 0))
+        # Preserve order on ties. Invalid scores or duplicate URLs skip the bonus.
+        best = max(fresh, key=strength.__getitem__)
         root = urllib.parse.urlsplit(best)
         labels = (root.hostname or "").split(".")
         name = step.subject.replace(" ", "").lower()
-        if (strength.get(best, 0) > strength.get(fresh[0], 0) and root.scheme == "https"
+        if (strength[best] > strength[fresh[0]] and root.scheme == "https"
                 and root.netloc.lower() == root.hostname
                 and root.path in ("", "/") and not root.query and not root.fragment
                 and labels[:-1] in ([name], ["docs", name], ["www", name])
