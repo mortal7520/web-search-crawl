@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 
@@ -62,7 +63,7 @@ def exercise(root: Path, phase: str) -> None:
     if initial:
         # Simulate an upgrade or lost marker on a populated WSC cache.
         db.version_manager.version_file.unlink()
-    mode = CacheMode.ENABLED if phase == "fresh" else CacheMode.DISABLED
+    mode = CacheMode.WRITE_ONLY if phase == "fresh" else CacheMode.DISABLED
     base = "https://93.184.216.34/"
     response = AsyncCrawlResponse(html="<p>" + "offline article body " * 40 + "</p>",
                                  response_headers={}, status_code=200)
@@ -76,7 +77,7 @@ def exercise(root: Path, phase: str) -> None:
     with patch("crawl4ai.migrations.run_migration", new_callable=AsyncMock) as migrate, \
             patch.object(Strategy, "__aenter__", new_callable=AsyncMock), \
             patch.object(Strategy, "__aexit__", new_callable=AsyncMock, return_value=False), \
-            patch.object(Strategy, "crawl", new_callable=AsyncMock, return_value=response), \
+            patch.object(Strategy, "crawl", new_callable=AsyncMock, return_value=response) as fetch, \
             patch.object(http, "fetch_robots_raw", return_value="User-agent: *\nAllow: /\n") as robot_bytes, \
             patch.object(router, "fetch_robots_raw", robot_bytes), \
             patch.dict(os.environ):
@@ -88,6 +89,27 @@ def exercise(root: Path, phase: str) -> None:
         assert batch["ok"], batch["pages"][0].get("error")
         site = browser.crawl_site_pages(base + "three", max_depth=0, max_pages=1, check_llms_txt=False)
         assert site["ok"]
+        # Only the browser is substituted. On the second request the server
+        # returns a different 2xx. The stored body alone cannot prove it.
+        fetch.return_value = AsyncCrawlResponse(
+            html=response.html, response_headers={}, status_code=201,
+        )
+        mixed = json.loads(mcp_crawl.crawl_batch([base + "two", "http://127.0.0.1/"], max_concurrency=1))
+        public, denied = mixed["pages"]
+        assert not mixed["ok"] and mixed["succeeded"] == mixed["failed"] == 1, public.get("error")
+        assert public["status"] == 201 and public["ok"] and public["input_index"] == 0
+        assert denied["input_index"] == 1 and not denied["ok"] and denied["error"].startswith("Blocked")
+        again = json.loads(mcp_crawl.crawl_fetch(base + "one", engine="crawl4ai", respect_robots=True))
+        assert again["ok"] and again["status"] == 201
+        site = browser.crawl_site_pages(base + "three", max_depth=0, max_pages=1, check_llms_txt=False)
+        assert site["ok"] and site["pages"][0]["status"] == 201
+        missing = SimpleNamespace(url=base, success=True, status_code=None, html=response.html)
+        with patch("crawl4ai.AsyncWebCrawler.arun", new_callable=AsyncMock, return_value=missing):
+            unchecked = browser.fetch_crawl4ai(base)
+            assert unchecked.status == 0 and unchecked.error == "transport_error" and not unchecked.ok()
+            missing.status_code, missing.redirected_status_code = 200, 403
+            denied_redirect = browser.fetch_crawl4ai(base)
+            assert denied_redirect.status == 403 and not denied_redirect.ok()
         assert asyncio.run(cache_mode(True)) == mode
         migrate.assert_not_called()
         assert legacy not in opened

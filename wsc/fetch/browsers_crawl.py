@@ -71,6 +71,11 @@ def _attach_ssrf_hook(crawler: Any, *, private: bool) -> None:
     crawler.crawler_strategy.set_hook("before_goto", _before_goto)
 
 
+def _response_status(result: Any) -> int:
+    final = getattr(result, "redirected_status_code", None)
+    return int(final if final is not None else getattr(result, "status_code", None) or 0)
+
+
 def _extract_page(p: Page, result: Any) -> None:
     p.html = str(getattr(result, "html", "") or "")
     md = getattr(result, "markdown", None)
@@ -121,10 +126,11 @@ def fetch_crawl4ai(
         validate_public_url(final_url, allow_private=private)
         p.url = final_url
         success = bool(getattr(res, "success", False))
-        raw_st = getattr(res, "status_code", None)
-        p.status = int(raw_st) if raw_st is not None else (200 if success else 0)
+        p.status = _response_status(res)
         if not success:
             p.error = str(getattr(res, "error_message", "crawl4ai failed"))[:240]
+        elif not p.status:
+            p.error = "transport_error"
         else:
             _extract_page(p, res)
             tables = getattr(res, "tables", None)
@@ -233,8 +239,7 @@ def _result_row(result: Any, *, engine: str, private: bool, batch: Batch | None 
     try:
         final = str(getattr(result, "redirected_url", None) or getattr(result, "url", None) or "")
         p.url = batch.check_url(final) if batch else validate_public_url(final, allow_private=private)[0]
-        final_status = getattr(result, "redirected_status_code", None)
-        p.status = int(final_status if final_status is not None else getattr(result, "status_code", None) or 0)
+        p.status = _response_status(result)
         error = getattr(result, "error_message", None) or getattr(getattr(result, "dispatch_result", None), "error_message", None)
         if getattr(result, "success", None) is not True or error:
             p.error = str(error or "crawl4ai failed")

@@ -40,8 +40,11 @@ async def cache_mode(enabled: bool) -> Any:
     version = manager.version_manager
     if Path(manager.db_path).resolve() != db_path or version.version_file.resolve() != root / "version.txt":
         return CacheMode.DISABLED
+    # Crawl4AI 0.9.6 persists the body but omits the HTTP status and final
+    # redirect URL. Keep the writes, require fresh transport evidence on reads.
+    mode = CacheMode.WRITE_ONLY
     if manager._initialized:
-        return CacheMode.ENABLED
+        return mode
 
     def prepare() -> bool:
         # The singleton spans event loops (CLI daemon and MCP threads). Do
@@ -59,4 +62,4 @@ async def cache_mode(enabled: bool) -> Any:
             manager._initialized = True
             return True
 
-    return CacheMode.ENABLED if await asyncio.to_thread(prepare) else CacheMode.DISABLED
+    return mode if await asyncio.to_thread(prepare) else CacheMode.DISABLED
