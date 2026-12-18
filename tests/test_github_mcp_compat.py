@@ -36,6 +36,28 @@ def test_other_traffic_is_opaque(first):
 @pytest.mark.parametrize("name,expected", [("mcp-proxy.exe", True), ("mcp-proxy", True),
                                            ("my-mcp-proxy", False), ("python.exe", False)])
 def test_direct_clients_keep_native_protocol(monkeypatch, name, expected):
-    parent = SimpleNamespace(name=lambda: name, exe=lambda: "other")
+    parent = SimpleNamespace(name=lambda: name, exe=lambda: __file__)
     monkeypatch.setattr(wrapper.psutil, "Process", lambda: SimpleNamespace(parent=lambda: parent))
     assert wrapper.shared_proxy() is expected
+
+
+def test_child_exit_does_not_close_the_forwarders_pipe(monkeypatch):
+    class Child:
+        stdin = io.BytesIO()
+
+        def __enter__(self):
+            return self
+
+        def wait(self):
+            return 17
+
+        def __exit__(self, *exc):
+            if self.stdin is not None:
+                self.stdin.close()
+
+    pipe = Child.stdin
+    monkeypatch.setattr(wrapper.subprocess, "Popen", lambda *a, **kw: Child())
+    monkeypatch.setattr(wrapper.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    assert wrapper.proxy_stdio(["server", "stdio"], {}) == 17
+    assert not pipe.closed
+    pipe.close()

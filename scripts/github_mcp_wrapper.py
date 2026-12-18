@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cmd = [str(exe), *build_command_args(argv, child_env)]
     try:
-        if cmd[1] == "stdio" and shared_proxy():
+        if cmd[1:2] == ["stdio"] and shared_proxy():
             return proxy_stdio(cmd, child_env)
         proc = subprocess.run(cmd, env=child_env, check=False)
         return int(proc.returncode)

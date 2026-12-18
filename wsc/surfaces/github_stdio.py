@@ -14,7 +14,7 @@ def shared_proxy() -> bool:
     """Recognize a direct mcp-proxy parent, including the Windows venv launcher."""
     try:
         parent = psutil.Process().parent()
-        if parent and os.name == "nt" and os.path.normcase(parent.exe()) == os.path.normcase(sys.executable):
+        if parent and os.name == "nt" and os.path.samefile(parent.exe(), sys.executable):
             parent = parent.parent()
         return bool(parent and parent.name().lower() in {"mcp-proxy", "mcp-proxy.exe"})
     except (psutil.Error, OSError):
@@ -57,6 +57,8 @@ def proxy_stdio(cmd: list[str], env: dict[str, str]) -> int:
     with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE) as proc:
         assert proc.stdin is not None
         pipe = proc.stdin
+        # The pump owns the write end, including when GitHub exits first.
+        proc.stdin = None
 
         def forward() -> None:
             try:
