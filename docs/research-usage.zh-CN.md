@@ -22,7 +22,7 @@ wsc research "marimo" --platform github --max-fetch 1 --rounds 2 --max-reads 2
 wsc research "Local Deep Research" --platform github --purpose locate --limit 6 --rounds 2 --max-reads 4 --cognition off
 ```
 
-查看 `rounds[0].source_reports`。本机可用的 `gh` 优先。当它要求登录（`github.state=login_required`），明确选择 GitHub 的普通关键词查询可在首轮访问一次 [GitHub 公开仓库目录](https://docs.github.com/en/rest/search/search#search-repositories)。这次请求向 GitHub 发送查询词和候选条数，不带账号凭据。设置了 `GH_HOST`、使用站点限定或 `owner/repo` 等写法时跳过该请求。网页模式自动转查仓库也不会触发它。
+查看 `rounds[0].source_reports`。本机可用的 `gh` 优先。当它要求登录（`github.state=login_required`），明确选择 GitHub 的普通关键词查询可在首轮访问一次 [GitHub 公开仓库目录](https://docs.github.com/en/rest/search/search#search-repositories)。这次请求向 GitHub 发送查询词和候选条数，不带账号凭据。设置了 `GH_HOST` 或 GitHub 命令行令牌环境变量、使用站点限定、布尔运算符或 `owner/repo` 等写法时跳过该请求。网页模式自动转查仓库也不会触发它。
 
 公开目录的状态单列在 `github:public`，其中 `empty` 表示未返回条目，`restricted` 表示本次请求受限。目录查询不占正文读取次数。仓库名匹配和分叉信息只帮助选读。同名项目、空壳仓库和复刻项目都可能上榜，需打开正文，回到原仓库核实作者、代码、许可和依赖。
 

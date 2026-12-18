@@ -411,9 +411,10 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
             count = max(limit, 10) if extra and limit > 0 else limit
             cmd = [exe, "search", "repos", "--limit", str(count), "--json",
                    "fullName,url,description,stargazersCount,isFork", *extra, "--", *(words or terms)]
-            rc, out_b, _ = run_cmd(cmd, timeout=remaining, cancel_event=cancel_event)
-            if rc == 4 and not extra and source == "gh_cli":
-                # gh reports a missing local login before issuing a search.
+            rc, out_b, err = run_cmd(cmd, timeout=remaining, cancel_event=cancel_event)
+            if (rc == 4 and not extra and source == "gh_cli" and not out_b
+                    and err.startswith(b"To get started with GitHub CLI") and b"gh auth login" in err):
+                # gh's local preflight, not a remote auth error. Do not retain stderr.
                 return ProviderRows(state="login_required")
             if rc != 0:
                 return ProviderRows(state="failed")
@@ -484,7 +485,10 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
 
 def search_public_repositories(query: str, limit: int) -> ProviderRows:
     """One exact public catalog request, with no credentials or readme expansion."""
-    if (limit <= 0 or "GH_HOST" in os.environ or len(query) > 256 or scrub_credentials(query) != query
+    terms = query.split()
+    configured = ("GH_HOST", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+    if (limit <= 0 or any(k in os.environ for k in configured) or len(query) > 256
+            or scrub_credentials(query) != query or {"AND", "OR", "NOT"}.intersection(terms)
             or not re.fullmatch(r"\w[\w.-]*(?: +\w[\w.-]*)*", query)):
         return ProviderRows(state="skipped")
     from wsc.fetch.router import fetch
@@ -506,7 +510,8 @@ def search_public_repositories(query: str, limit: int) -> ProviderRows:
         return ProviderRows.failure(exc)
 
     rows, forks = [], set()
-    for item in data["items"][:count]:
+    items = data["items"][:count]
+    for item in items:
         if (not isinstance(item, dict) or item.get("private") is not False or type(item.get("fork")) is not bool
                 or item.get("visibility", "public") != "public"):
             continue
@@ -520,15 +525,20 @@ def search_public_repositories(query: str, limit: int) -> ProviderRows:
         if item["fork"]:
             forks.add(item["html_url"])
     results = clean_rows(rows, query=query, source="github:public", platform="github")
-    hint = repository_hint(query.split(), results)
+    hint = repository_hint(terms, results)
+    # Compare every word of a spaced name with the slug, keeping known identifiers first.
+    if len(terms) > 1 and not any(distinctive_project(t) for t in terms):
+        full = "-".join(terms)
+        if any(r["url"] not in forks and repository_matches(r["url"], full) for r in results):
+            hint = full
     for row in results:
         if row["url"] in forks:
             row["is_fork"] = True
         if hint and repository_matches(row["url"], hint):
             row.update(repository_hint=hint, repo_match="name")
-    if not rows and data["items"]:
-        return ProviderRows(state="filtered", filtered=len(data["items"]))
-    results.filtered += len(data["items"]) - len(rows)
+    if not rows and items:
+        return ProviderRows(state="filtered", filtered=len(items))
+    results.filtered += len(items) - len(rows)
     if data.get("incomplete_results"):
         results.lookups = [dict(scope="query", state="incomplete", hits=len(results))]
     return results

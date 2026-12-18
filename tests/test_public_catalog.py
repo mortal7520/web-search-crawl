@@ -30,7 +30,8 @@ def offline(monkeypatch):
 
     def command(*args, **opts):
         calls.append("gh")
-        return state["rc"], b"[]", b""
+        return state["rc"], b"" if state["rc"] == 4 else b"[]", state.get(
+            "err", b"To get started with GitHub CLI, please run:  gh auth login")
 
     def public(url, **kw):
         calls.append("metadata")
@@ -49,7 +50,7 @@ def offline(monkeypatch):
         calls.append("ddgs")
         return []
 
-    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setattr(providers, "os", SimpleNamespace(environ={}))
     monkeypatch.setattr(providers, "find_bin", lambda *a: "gh.exe")
     monkeypatch.setattr(providers, "run_cmd", command)
     monkeypatch.setattr(router, "fetch", public)
@@ -98,7 +99,7 @@ def test_no_new_transport_for_ordinary_outcomes(offline, rc):
     assert calls == ["gh", "ddgs"]
 
 
-def test_no_permission_for_implicit_or_skipped_requests(offline, monkeypatch):
+def test_no_permission_for_implicit_or_skipped_requests(offline):
     calls, _ = offline
     lookup(skip_sources=("github",))
     lookup(skip_sources=("github:public",))
@@ -106,12 +107,12 @@ def test_no_permission_for_implicit_or_skipped_requests(offline, monkeypatch):
     cancelled = threading.Event()
     cancelled.set()
     providers.search_github(NAME, 3, cancel_event=cancelled)
-    monkeypatch.setenv("GH_HOST", "private.example")
+    providers.os.environ["GH_HOST"] = "private.example"
     lookup()
     assert calls == ["ddgs", "gh", "ddgs", "gh", "gh", "ddgs"]
 
 
-@pytest.mark.parametrize("q", ["site:docs.github.com " + NAME, "owner/repo", 'a "title"', "project is:private"])
+@pytest.mark.parametrize("q", ["site:docs.github.com " + NAME, "owner/repo", 'a "title"', "project is:private", "sky OR archive", "x AND y", "sky NOT archive"])
 def test_operator_and_scope_inputs_keep_the_existing_route(offline, q):
     calls, _ = offline
     lookup(q)
@@ -150,7 +151,7 @@ def test_public_search_is_empty_and_login_is_a_separate_issue(offline):
     assert calls == ["gh", "metadata", "ddgs"]
     assert not result["citations"]
     brief = render_brief(result)
-    assert "本机 GitHub CLI 未登录" in brief and "返回空列表（github:public" in brief
+    assert "GitHub CLI 要求登录" in brief and "返回空列表（github:public" in brief
 
 
 @pytest.mark.parametrize("action,platform", [("project_index", "web"), ("focus", "github")])
@@ -169,3 +170,48 @@ def test_partial_reply_keeps_disclosure_even_without_a_description(offline):
     result = lookup()
     assert result["results"][0]["url"] == HOME + UPSTREAM
     assert result["source_reports"]["github:public"]["lookups"][0]["state"] == "incomplete"
+
+
+@pytest.mark.parametrize("message", [b"", b"SSO authorization required", b"gh auth login"])
+def test_a_code_alone_is_not_permission_to_send_a_query(offline, message):
+    calls, state = offline
+    state["err"] = message
+    lookup()
+    assert calls == ["gh", "ddgs"]
+
+
+@pytest.mark.parametrize("var", ["GH_TOKEN", "GH_ENTERPRISE_TOKEN"])
+def test_configured_identity_does_not_trigger_public_transport(offline, var):
+    calls, _ = offline
+    providers.os.environ[var] = "placeholder"
+    lookup()
+    assert "metadata" not in calls
+
+
+def test_a_second_discover_action_is_not_the_initial_request(offline):
+    calls, _ = offline
+    plan = SimpleNamespace(task=SimpleNamespace(question=NAME, platform="github", rounds=[{}], target=""),
+                           request=SimpleNamespace(legacy=False, budget=1, limit=3))
+    step = SimpleNamespace(action="discover", query=NAME, sites=(), host="", read_limit=1)
+    dr._discover(plan, step, fresh=True)
+    assert calls == ["gh", "ddgs"]
+
+
+def test_whole_name_with_spaces_keeps_the_matching_repository_in_a_single_read(offline, monkeypatch):
+    calls, state = offline
+    state.update(query="Sky Archive", items=[repo("other/sky-archive-cli"), repo("other/sky-archive-ui"), repo()])
+
+    def read(url, **kw):
+        calls.append(url)
+        return Page(url=url, status=200, markdown="Sky Archive includes an open catalog of observations.")
+
+    monkeypatch.setattr(dr, "fetch", read)
+    d = dr.deep_research("Sky Archive", limit=3, platform="github", rounds=1, max_reads=1)
+    assert calls == ["gh", "metadata", HOME + UPSTREAM]
+    assert d["citations"][0]["discovery"]["repo_match"] == "name"
+
+
+def test_keep_product_identity_ahead_of_a_wrapper_for_a_use_case(offline):
+    _, state = offline
+    state.update(query="SkyArchive Export", items=[repo("other/skyarchive-export"), repo("atlas/SkyArchive")])
+    assert lookup(state["query"])["results"][0]["url"] == HOME + "atlas/SkyArchive"

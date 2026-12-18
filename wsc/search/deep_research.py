@@ -498,7 +498,8 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
                    for name, report in log.get("source_reports", {}).items()
                    if report["state"] in {"unavailable", "restricted"}}
         # The anonymous catalog is only for an explicit first-round GitHub search.
-        if step.action == "project_index" or (plan.task.platform == "github" and step.action != "discover"):
+        platform = "github" if step.action == "project_index" else plan.task.platform
+        if resolve_platform(platform)[0] == "github" and (step.action != "discover" or plan.task.rounds):
             blocked.add("github:public")
         if step.action == "project_index":
             blocked.add("ddgs")  # Generic web results cannot identify forks in this specialist slot.
@@ -508,7 +509,6 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
             opts["cache_ttl"] = 0
         if (step.action != "discover" or not plan.request.budget or plan.task.target or plan.request.legacy or step.query != q):
             opts["engines"] = ("openserp",) if step.action == "subject_docs" else _BASE_ENGINES
-        platform = "github" if step.action == "project_index" else plan.task.platform
         return federated_search(step.query, platform=platform, limit=limit, **opts)
     raise ValueError("unknown discovery action")
 
