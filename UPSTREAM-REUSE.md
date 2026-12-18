@@ -1,14 +1,14 @@
 # Upstream Reuse and Attribution Matrix (v4.3)
 
-### GitHub MCP protocol compatibility
+WebSearchCrawl v4.3 organizes all crawling, caching, parsing, search, vector memory, archival, and governance work into a strict 6-layer DAG (`L0 Kernel -> L5 Surfaces`) delegating to maintained upstream open-source projects with permissive licenses. Machine-readable provenance is tracked in [`provenance.json`](./provenance.json) and enforced at runtime by `wsc audit`.
+
+## GitHub MCP protocol compatibility
 
 The shared connector uses [GitHub MCP Server 2.3.0](https://github.com/github/github-mcp-server/blob/c6b62954c062b3ad779f4e208716e09cb4a723e0/pkg/inventory/typed_schema.go) (MIT) for both registration and results. [mcp-proxy 1.6.0](https://github.com/TBXark/mcp-proxy/blob/4525ba4251887b646abd329b0952178d9d8e725a/client.go) (MIT) publishes one upstream catalog to clients with different protocol versions. The wrapper declines initial discovery on this path to select the server's native legacy registration. It never rewrites tool schemas or result data. [psutil 7.2.2](https://github.com/giampaolo/psutil/tree/release-7.2.2) (BSD-3-Clause) identifies the launcher on Windows and Unix without reading command lines. Direct clients keep protocol negotiation. [Python MCP SDK 2.3.0](https://github.com/modelcontextprotocol/python-sdk/tree/v2.3.0) (MIT) checks both handshakes.
 
-WebSearchCrawl v4.2 organizes all crawling, caching, parsing, search, vector memory, archival, and governance work into a strict 6-layer DAG (`L0 Kernel -> L5 Surfaces`) delegating to maintained upstream open-source projects with permissive licenses. Machine-readable provenance is tracked in [`provenance.json`](./provenance.json) and enforced at runtime by `wsc audit`.
-
 ## 1. Core Python, Rust-Backed, and Governance Packages
 
-| Module Slot | Project | Upstream URL | Verified Version | SPDX License | Role in v4.2 |
+| Module Slot | Project | Upstream URL | Verified Version | SPDX License | Role in v4.3 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `http_wreq` | **w3lib** | https://github.com/scrapy/w3lib | `2.6.0` | BSD-3-Clause | Recognize HTML encoding declarations, BOMs and standard charset labels before strict decoding for HTTP and WARC. |
 | `http_wreq` | **frostwork** | https://github.com/scrapy/frostwork | `0.2.2` | Apache-2.0 | HTML encoding prescan used by w3lib. |

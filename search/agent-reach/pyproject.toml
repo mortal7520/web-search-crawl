@@ -8,7 +8,7 @@ version = "4.3.0"
 description = "Thin MCP/CLI facade delegating directly to WebSearchCrawl v4.3 6-layer OSS engines"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["web-search-crawl>=4.0.0"]
+dependencies = ["web-search-crawl>=4.3.0"]
 
 [project.scripts]
 agent-reach = "agent_reach.cli:main"

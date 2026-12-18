@@ -89,8 +89,8 @@
     },
     {
       "module": "search_oss",
-      "upstream": ["deedy5/ddgs@9.16.1", "karust/openserp@0.3.2", "rensa@0.6.0", "steipete/mcporter@0.7.3", "jackwener/opencli@1.8.0"],
-      "spdx": "MIT AND Apache-2.0"
+      "upstream": ["deedy5/ddgs@9.16.1", "karust/openserp@0.3.2", "rensa@0.6.0", "steipete/mcporter@0.7.3", "jackwener/opencli@1.8.0", "github/github-mcp-server@2.3.0", "TBXark/mcp-proxy@1.6.0", "modelcontextprotocol/python-sdk@2.3.0", "giampaolo/psutil@7.2.2"],
+      "spdx": "MIT AND Apache-2.0 AND BSD-3-Clause"
     },
     {
       "module": "doc_rust",

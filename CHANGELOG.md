@@ -12,7 +12,7 @@ All notable changes to WebSearchCrawl are documented in this file.
 
 ### GitHub MCP compatibility
 
-The GitHub stdio wrapper asks mcp-proxy to use GitHub's handshake-compatible catalog. This keeps older clients from receiving the nullable and array schemas of the newer protocol. Through that shared connection, clients receive GitHub's legacy text results. Direct modern stdio clients retain native structured results.
+When mcp-proxy launches the GitHub stdio wrapper, the wrapper declines initial discovery so GitHub MCP Server negotiates its native legacy catalog. This keeps older clients from receiving the nullable and array schemas of the newer protocol. Through that shared connection, clients receive GitHub's legacy text results. Direct modern stdio clients retain native structured results.
 
 Install updated dependencies, including psutil, then refresh the GitHub connector in your host. Run `python scripts/check_github_runtime.py` for direct stdio or add `--shared` for the local gateway on port 5295. Both checks list tools without reading repository data.
 
