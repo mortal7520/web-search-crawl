@@ -181,3 +181,17 @@ def test_partial_locator_needs_the_actual_subject_and_available_cues_in_one_body
 def test_empty_versioned_chapter_cannot_lend_identity_to_a_partial_neighbour(identity):
     text = f"# {identity}\n\n# Another guide\n\n{identity} supports contour map layers."
     assert passage(text, identity + " contour map layers browser") == {"error": "section_without_prose"}
+
+
+@pytest.mark.parametrize("text", [
+    "# PeakAtlas\n\n# Other\n\n[PeakAtlas map layers][1]\n\n[1]: https://other.example/",
+    '# PeakAtlas\n\n# Other\n\n<a href="/go">PeakAtlas map layers</a>',
+    "# Other\n\nPeakAtlas supports map layers.\n\n## PeakAtlas",
+    "# Other\n\nPeakAtlas supports map layers.\n\n# PeakAtlas",
+    "## PeakAtlas\n\n## Other\n\nPeakAtlas supports map layers.",
+    "# Other\n\n## PeakAtlas\n\n# Start\n\nPeakAtlas supports map layers.",
+    "# PeakAtlas\n\n# Foreword\n\n# About\n\nPeakAtlas supports map layers.",
+    "# PeakAtlas\n\n# Foreword\n\n## Other\n\nPeakAtlas supports map layers.",
+])
+def test_empty_header_fallback_has_no_scope_outside_immediate_chapter_prose(text):
+    assert passage(text, "PeakAtlas map layers browser") == {"error": "section_without_prose"}

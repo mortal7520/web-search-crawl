@@ -31,7 +31,7 @@ def topic_terms(query: str) -> set[str]:
     return set(list(dict.fromkeys(terms(text[:512])))[:32]) - _STOP
 
 
-def _visible(parser, raw, heading=False, *, prose_only=False):
+def _visible(parser, raw, heading=False):
     if not any(c in raw for c in "[<!"):
         return raw
     words, outside = [], []
@@ -40,8 +40,7 @@ def _visible(parser, raw, heading=False, *, prose_only=False):
         if token.type in {"link_open", "link_close"}:
             linked = token.type == "link_open"
         elif token.type in {"text", "code_inline"}:
-            if not prose_only or not linked:
-                words.append(token.content)
+            words.append(token.content)
             if not linked:
                 outside.append(token.content)
     if not heading and not any(c.isalnum() for c in "".join(outside)):
@@ -378,26 +377,27 @@ def _select(db, rows, text, query, wanted, best, titles):
     # A partial word match outside the requested section never suffices.
     main = [i for i, row in enumerate(rows) if best and row[5] == best]
     complete = [i for i, hits in enumerate(matched) if wanted <= hits]
-    if not main and not complete and titles:
-        # A book title and its first chapter may both be H1s. Do not guess
-        # parentage. A paragraph elsewhere must itself name the subject and
-        # cover all available cues, leaving absent words explicitly missing.
+    paragraphs = Paragraphs(text)
+    if not main and not complete and titles and (book := main_heading(text)):
+        # A title immediately followed by a chapter may be two H1s. Never
+        # transfer the title to a neighbour. Require the paragraph itself
+        # to repeat all available cues, and show the actual chapter path.
         present = wanted.intersection(w for hits in matched for w in hits)
-        if titles < present:
-            parser = MarkdownIt("commonmark")
-            for i, hits in enumerate(matched):
-                if present <= hits:
-                    a, b = rows[i][:2]
-                    body = _visible(parser, text[a:b], prose_only=True)
-                    if present.issubset(_scoped_terms(body)):
-                        main.append(i)
+        if titles < present and titles.issubset(_scoped_terms(book["title"])):
+            after = re.compile(r"(?:[ \t]*\r?\n)*").match(text, book["end"]).end()
+            # Only complete plain paragraphs qualify. Parsing an isolated
+            # line would lose Markdown references and multi-line links.
+            plain = {(a, a + len(text[a:b].rstrip())) for a, b, level in paragraphs.ranges
+                     if not level and b - a <= 482 and not any(c in text[a:b] for c in "[<>]")}
+            main = [i for i, (a, b, path, _, words, _) in enumerate(rows)
+                    if len(path) == 1 and path[0][0] == 1 and path[0][1]["start"] == after
+                    and (a, b) in plain and present.issubset(words)]
     if not main and not complete:
         return {"error": "section_without_prose" if best else "section_identity_mismatch"}
     idx = max(main or complete, key=score)
     if complete and wanted - (rows[idx][3] | matched[idx]):
         idx = max(complete, key=score)
     a, b, path, named = rows[idx][:4]
-    paragraphs = Paragraphs(text)
     if not label_span(text, a, b):
         a, b = prose_span(text, a, b, paragraphs)
     result = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
