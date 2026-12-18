@@ -165,7 +165,10 @@ def _comparison_lines(data: dict) -> list[str]:
     for pair in data["overlaps"][:4]:
         first, second = pair["citations"]
         (a, b), (c, d) = pair["shared"]
-        lines.append(f"[{first}] 字符 {a}–{b} 与 [{second}] 字符 {c}–{d} 有共同片段（忽略分词间空白）。")
+        if pair.get("index_ends"):
+            lines.append(f"[{first}] 字符 {a}–{b} 与 [{second}] 字符 {c}–{d} 共用文档目录提示，正文需另核。")
+        else:
+            lines.append(f"[{first}] 字符 {a}–{b} 与 [{second}] 字符 {c}–{d} 有共同片段（忽略分词间空白）。")
         if "difference" in pair:
             lines.append("相同上下文中的文字差异，先后关系待核。")
             for i, (start, end), ctx in zip(pair["citations"], pair["difference"], pair["contexts"], strict=True):

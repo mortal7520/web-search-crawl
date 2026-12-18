@@ -6,8 +6,10 @@ import re
 from collections import Counter
 from difflib import SequenceMatcher
 from itertools import combinations, islice
+from urllib.parse import urlsplit
 
 from wsc.kernel.net_guard import scrub_credentials
+from wsc.search.fusion import candidate_key
 from wsc.search.standards import Standard
 
 
@@ -40,27 +42,80 @@ def _reference_key(match):
     return "RFC", match[1] or match[2], match[3]
 
 
-def compare_full_pair(left: str, right: str) -> str:
+# Mintlify's index notice, measured on its own docs, Firecrawl and LangChain.
+# SHA-256 of the entire LF-normalised block with the self-index URL replaced
+# by <INDEX>. Even one extra word is substantive until proven otherwise.
+_INDEX_NOTICE = "552e6a21068773cd932663b3277b644e9685154e88bd891419025bc9eedc9295"
+
+
+def _index_end(page: dict) -> int:
+    text = page["markdown"]
+    boundary = re.search(r"\r?\n\r?\n", text[:512])
+    if not boundary or not text.startswith("> "):
+        return 0
+    header = text[:boundary.start()].replace("\r\n", "\n")
+    url = page.get("url", "")
+    index = next((v for v in header.split() if v.startswith("https://")), "")
+    if not index:
+        return 0
+    try:
+        base = urlsplit(url)
+    except ValueError:
+        return 0
+    if base.scheme != "https" or not base.hostname or base.hostname != base.netloc:
+        return 0
+    if index not in ("https://" + base.hostname + "/llms.txt", "https://" + base.hostname + "/docs/llms.txt"):
+        return 0
+    marker = header.replace(index, "<INDEX>").encode("utf-8", "surrogatepass")
+    digest = hashlib.sha256(marker).hexdigest()
+    return boundary.end() if digest == _INDEX_NOTICE else 0
+
+
+def compare_full_pair(left: str, right: str, *, index_pages=()) -> str:
     """Screen a proposed pair for reused text and IDs, never certify independence."""
     if not left or not right or max(len(left), len(right)) > 96_000:
         return "not_compared"
+    index_ends = ()
+    if index_pages:
+        # Derive offsets from actual materials. Never trust caller-supplied slices.
+        if len(index_pages) != 2 or tuple(p["markdown"] for p in index_pages) != (left, right):
+            return "not_compared"
+        index_ends = tuple(_index_end(p) for p in index_pages)
+        if not all(index_ends):
+            return "not_compared"
+        # Short links may fit under a single text window. Use existing extracted
+        # destinations to catch a common source or one page citing the other.
+        paths = []
+        for page in index_pages:
+            paths.append({candidate_key(page["url"])} | {
+                candidate_key(href) for href in page.get("links") or () if isinstance(href, str) and href
+            })
+        if paths[0] & paths[1]:
+            return "shared_reference"
     refs, texts = [], []
-    for body in (left, right):
+    for i, body in enumerate((left, right)):
         cited = list(islice(_REFERENCE.finditer(body), 97))
         if len(cited) > 96:
             return "reference_limit"
         refs.append({_reference_key(m) for m in cited})
-        texts.append("".join(c for c in body.casefold() if c.isalnum()))
+        # Keep the original size and reference checks, even for a known notice.
+        prose = body[index_ends[i]:] if index_ends else body
+        texts.append("".join(c for c in prose.casefold() if c.isalnum()))
     if refs[0] & refs[1]:
         return "shared_reference"
     # Index every 16th 32-character window in one text, check every window
     # of the other. Any shared 48-character run contains an indexed window,
     # whatever the offsets. Exact string comparisons, no probabilistic hashes.
     a, b = sorted(texts, key=len)
-    samples = {a[i:i+32] for i in range(0, len(a)-31, 16)}
+    if index_ends and len(a) < 32:
+        return "not_compared"
+    # After excluding the exact header, check *every* window. Re-aligning
+    # the old 16-character stride could otherwise lose a shorter match.
+    stride = 1 if index_ends else 16
+    samples = {a[i:i+32] for i in range(0, len(a)-31, stride)}
     if any(b[i:i+32] in samples for i in range(len(b)-31)):
         return "text_overlap"
-    return "no_overlap_detected"
+    return "shared_index_only" if index_ends else "no_overlap_detected"
 
 
 def _mentions(pages, groups):
@@ -275,6 +330,10 @@ def compare_sources(pages: list[dict], terms: list[str]) -> dict:
         pair = _focused_pair(focus[i], focus[j], terms) or _align(samples[i], samples[j], terms)
         if not pair:
             continue
+        # The raw alignment and all offsets stay in the original text.
+        ends = [_index_end(pages[k-1]) for k in (i, j)]
+        if all(stop and span[1] <= stop for span, stop in zip(pair["shared"], ends, strict=True)):
+            pair["index_ends"] = ends
         if "difference" in pair:
             excerpts = []
             for index, (start, end) in zip((i, j), pair["difference"], strict=True):
@@ -317,6 +376,8 @@ def source_relations(evidence, citations, bind):
         yield row
     for pair in comparison.get("overlaps", ()):
         row = dict(kind="text_overlap", citations=pair["citations"], shared=pair["shared"])
+        if "index_ends" in pair:
+            row["index_ends"] = pair["index_ends"]
         if pair.get("contexts") and all(pair["contexts"]):
             keys = [bind(i, "text_difference", ctx)
                     for i, ctx in zip(pair["citations"], pair["contexts"], strict=True)]

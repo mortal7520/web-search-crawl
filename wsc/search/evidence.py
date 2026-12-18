@@ -351,15 +351,23 @@ class ResearchResult:
         pair = {g["citations"][0] for g in comparison.get("groups", ()) if g["sha256"] in families}
         if len(pair) != 2 or pair.intersection(comparison.get("not_aligned", ())):
             return False
-        if any(pair <= set(x["citations"]) for x in comparison.get("overlaps", ())):
-            return False
+        ends = ()
+        for common in comparison.get("overlaps", ()):
+            if pair <= set(common["citations"]):
+                ends = common.get("index_ends")
+                if not ends or len(urls) != 2:
+                    return False
+                starts = dict(zip(common["citations"], ends, strict=True))
+                if any(c["start"] < starts.get(c["citation"], 0) for c in self.graph.claims.values()):
+                    return False
         # The short alignment and displayed references can both be clipped.
         # Check the actual pair only after the other gates. Max six proposals.
         key = tuple(sorted(pair))
         if key not in self.pair_checks:
             material = list(self.graph.originals.values())
-            self.pair_checks[key] = compare_full_pair(*(material[n-1]["markdown"] for n in key))
-        return self.pair_checks[key] == "no_overlap_detected"
+            pages = tuple(material[n-1] for n in key)
+            self.pair_checks[key] = compare_full_pair(*(p["markdown"] for p in pages), index_pages=pages if ends else ())
+        return self.pair_checks[key] in {"no_overlap_detected", "shared_index_only"}
 
     def evaluate(self):
         eligible = self._locate()
