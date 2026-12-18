@@ -31,7 +31,7 @@ def topic_terms(query: str) -> set[str]:
     return set(list(dict.fromkeys(terms(text[:512])))[:32]) - _STOP
 
 
-def _visible(parser, raw, heading=False):
+def _visible(parser, raw, heading=False, *, prose_only=False):
     if not any(c in raw for c in "[<!"):
         return raw
     words, outside = [], []
@@ -40,7 +40,8 @@ def _visible(parser, raw, heading=False):
         if token.type in {"link_open", "link_close"}:
             linked = token.type == "link_open"
         elif token.type in {"text", "code_inline"}:
-            words.append(token.content)
+            if not prose_only or not linked:
+                words.append(token.content)
             if not linked:
                 outside.append(token.content)
     if not heading and not any(c.isalnum() for c in "".join(outside)):
@@ -330,12 +331,15 @@ def locate(text: str, question: str) -> dict | None:
     parser = MarkdownIt("commonmark")
     rows = []
     best = ()
+    titles = set()
     for a, b, path in candidates:
         named = set().union(*(h[2] for h in path))
         if (names or numbered) and _conflict(names, numbered, path):
             continue
         strength = (len(named & names), len(named)) if named else ()
         if a == b:
+            if not names and not numbered:
+                titles.update(named)
             if names <= named:
                 best = max(best, strength)
             continue
@@ -347,10 +351,10 @@ def locate(text: str, question: str) -> dict | None:
     if not rows:
         return {"error": "section_identity_mismatch" if not best else "section_without_prose"}
     with closing(sqlite3.connect(":memory:")) as db:
-        return _select(db, rows, text, query, wanted, best)
+        return _select(db, rows, text, query, wanted, best, titles)
 
 
-def _select(db, rows, text, query, wanted, best):
+def _select(db, rows, text, query, wanted, best, titles):
     # Index query words too, so the same Porter tokenizer maps both plural
     # forms and literal identifiers back to the user's original query terms.
     db.execute("CREATE VIRTUAL TABLE chunks USING fts5(body, tokenize='porter unicode61')")
@@ -374,6 +378,19 @@ def _select(db, rows, text, query, wanted, best):
     # A partial word match outside the requested section never suffices.
     main = [i for i, row in enumerate(rows) if best and row[5] == best]
     complete = [i for i, hits in enumerate(matched) if wanted <= hits]
+    if not main and not complete and titles:
+        # A book title and its first chapter may both be H1s. Do not guess
+        # parentage. A paragraph elsewhere must itself name the subject and
+        # cover all available cues, leaving absent words explicitly missing.
+        present = wanted.intersection(w for hits in matched for w in hits)
+        if titles < present:
+            parser = MarkdownIt("commonmark")
+            for i, hits in enumerate(matched):
+                if present <= hits:
+                    a, b = rows[i][:2]
+                    body = _visible(parser, text[a:b], prose_only=True)
+                    if present.issubset(_scoped_terms(body)):
+                        main.append(i)
     if not main and not complete:
         return {"error": "section_without_prose" if best else "section_identity_mismatch"}
     idx = max(main or complete, key=score)

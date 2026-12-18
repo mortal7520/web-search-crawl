@@ -138,3 +138,46 @@ def test_complementary_paragraphs_and_chinese_boundaries():
     for item in (p, p["additional"]):
         assert text[item["start"]:item["end"]] == item["excerpt"]
         assert item["end"] <= text.index("## 山顶")
+
+
+def test_empty_book_heading_does_not_hide_explicit_paragraph_in_real_chapter(monkeypatch):
+    q = "browser contour map layers with PeakAtlas"
+    answer = "The PeakAtlas map supports contour layers in local units."
+    text = "# PeakAtlas guide\r\n\r\n# Getting started\r\n\r\n" + answer
+    monkeypatch.setattr(dr, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=text, meta={"final_url": u}))
+    data = json.loads(research(q, sources=[URL], max_reads=1))
+    assert len(data["evidence"]["passages"]) == 1
+    item = data["evidence"]["passages"][0]
+    assert item["unmatched_terms"] == ["browser"]
+    assert [h["title"] for h in item["section"]] == ["Getting started"]
+    assert item["section"][0]["start"] == text.index("# Getting started")
+    assert text[item["start"]:item["end"]] == item["excerpt"] == answer
+    assert data["research"]["entailment"] == "unverified_without_model"
+    assert data["research"]["anchors"][0]["excerpt"] == answer
+    assert "browser" in render_brief(data)
+
+
+def test_cjk_book_title_is_not_silently_converted_to_a_chapter_claim():
+    text = "# 星桥\n\n# 导读\n\n星桥可开启海图。"
+    p = passage(text, "星桥 海图 离线")
+    assert p["unmatched_terms"] == ["离线"]
+    assert p["section"][0]["title"] == "导读" and p["excerpt"] == "星桥可开启海图。"
+
+
+@pytest.mark.parametrize("body", [
+    "Another atlas has contour map layers.",
+    "PeakAtlas is a mapping tool.",
+    "PeakAtlas supports contour maps.\n\nOther software displays more layers.",
+    "See [PeakAtlas supports contour map layers](https://other.example/details).",
+    "See [Details](https://other.example/PeakAtlas/contour/map/layers).",
+    "~~~\nPeakAtlas supports contour map layers.\n~~~",
+])
+def test_partial_locator_needs_the_actual_subject_and_available_cues_in_one_body(body):
+    text = "# PeakAtlas\n\n# Another guide\n\n" + body
+    assert passage(text, "PeakAtlas contour map layers browser") == {"error": "section_without_prose"}
+
+
+@pytest.mark.parametrize("identity", ["Atlas 2.0", "Tira-X", "Atlas 2"])
+def test_empty_versioned_chapter_cannot_lend_identity_to_a_partial_neighbour(identity):
+    text = f"# {identity}\n\n# Another guide\n\n{identity} supports contour map layers."
+    assert passage(text, identity + " contour map layers browser") == {"error": "section_without_prose"}
