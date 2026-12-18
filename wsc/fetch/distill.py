@@ -363,16 +363,16 @@ def _label_tab_panels(tree: Any) -> None:
                 or any((a.get(k) or "").lower() == "true" for k in ("aria-hidden", "aria-disabled")))
 
     def unavailable(node: Any) -> bool:
+        # Stop at Lexbor's document node, after checking the html element.
         while node and node.parent:
-            if ("hidden" in node.attrs or "inert" in node.attrs
-                    or (node.attrs.get("aria-hidden") or "").lower() == "true"):
+            if "hidden" in node.attrs or blocked(node):
                 return True
             node = node.parent
         return False
 
     for row in tree.css('[role="tablist"]'):
         group = row.parent
-        if not group or blocked(row) or blocked(group) or unavailable(row):
+        if not group or unavailable(row) or row.text(deep=False, strip=True):
             continue
         # Only a self-contained control row followed by panels, optionally in a wrapper.
         children = group.iter()

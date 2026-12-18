@@ -92,3 +92,20 @@ def test_labels_do_not_turn_into_html_or_new_links():
     _, md, links, _ = convert(GROUP.replace("Python</li>", "B &amp; C &lt;a href='/'&gt;ok&lt;/a&gt;</li>"))
     assert "USE_PYTHON" in md and "B & C" in md
     assert not links and "[ok](" not in md
+
+
+@pytest.mark.parametrize("element,attr", [
+    ("html", "hidden"), ("html", "inert"), ("html", 'aria-hidden="true"'),
+    ("fieldset", "disabled"), ("section", 'aria-disabled="true"'),
+])
+def test_disabled_ancestor_is_not_an_interactive_tab_set(element, attr):
+    body = f"<p>{'Visible preamble. ' * 10}</p>" + LABELED
+    if element == "html":
+        body = f"<body>{body}</body>"
+    _, text, _, _ = distill_response(f"<{element} {attr}>{body}</{element}>", content_type="text/html")
+    assert "USE_LINUX" not in text
+
+
+def test_control_row_text_is_not_discarded():
+    _, text, _, _ = convert(LABELED.replace('role="tablist">', 'role="tablist">Choose the correct release: '))
+    assert "Choose the correct release:" in text and "USE_WINDOWS" in text
