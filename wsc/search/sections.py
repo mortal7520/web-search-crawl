@@ -114,10 +114,19 @@ def prose_span(text: str, start: int, end: int) -> tuple[int, int]:
             if sep.end() <= start:
                 if not (token.level and text[a:sep.start()].strip().removesuffix(".").isdigit()):
                     a = sep.end()
-            elif sep.start() >= end:
-                b = sep.start()
+            elif sep.start() >= end or (sep.start() == end - 1 and text[end - 1] == "\r"):
+                b = max(end, sep.start())
                 break
-        if b - a <= 600 and scrub_credentials(text[a:b]) == text[a:b]:
+        if scrub_credentials(text[a:b]) != text[a:b]:
+            break
+        if b - a > 600:
+            # Very long unpunctuated paragraphs still have a neighbouring
+            # line on each side. Keep whole lines or the original selection.
+            a = max(a, text.rfind("\n", a, max(a, start - 1)) + 1)
+            stop = text.find("\n", end + 1, b)
+            if stop >= 0:
+                b = stop
+        if b - a <= 600:
             return a, b
         break
     return original

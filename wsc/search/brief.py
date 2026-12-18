@@ -8,7 +8,7 @@ from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.criteria import literal_spans
-from wsc.search.sections import label_span, locate, pdf_reading, prose_span, terms as _terms
+from wsc.search.sections import SENTENCE_BREAK, label_span, locate, pdf_reading, prose_span, terms as _terms
 
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
@@ -25,7 +25,7 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
     except sqlite3.OperationalError:
         # Keep the original exact-term path when Porter is unavailable.
         pass
-    spans, short, wanted = [], [], set(words)
+    spans, short, wanted = [], 0, set(words)
     # Keep sentence boundaries in ordinary prose. Bound long unbroken lines.
     for line in re.finditer(r"[^\n]+", text):
         start = line.start()
@@ -37,15 +37,21 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
                     end = cut + 1
             if end - start >= 12:
                 spans.append((start, end))
-            elif len(short) < 8 and not wanted.isdisjoint(_terms(text[start:end])):
-                short.append((start, end))
+            elif short < 8 and not wanted.isdisjoint(_terms(text[start:end])):
+                # A continuation may contain the only hit. Standalone lines,
+                # menus and headings must not compete for paragraph slots.
+                raw = text[start:end].strip()
+                prev = start - (2 if text[max(0, start-2):start] == "\r\n" else 1)
+                left = prev > 0 and text[prev-1] != "\n" and not SENTENCE_BREAK.match(text, prev)
+                right = (end+1 < len(text) and text[end+1] not in "\r\n"
+                         and not SENTENCE_BREAK.match(text, end - int(text[end-1] == "\r")))
+                if (left or right) and not raw.startswith("#") and "](" not in raw:
+                    # Bound structural parses even if every probe fails.
+                    short += 1
+                    a, b = prose_span(text, start, end)
+                    if b - a >= 12:
+                        spans.append((start, end))
             start = end
-    # A short continuation may contain the only query hit in the paragraph.
-    for a, b in short:
-        if not label_span(text, a, b):
-            a, b = prose_span(text, a, b)
-            if b - a >= 12 and (a, b) not in spans:
-                spans.append((a, b))
     if not spans:
         return None
     try:
@@ -773,6 +779,8 @@ def _research_lines(report):
             labels_for_claim.append("推断")
         if c["version_condition"] != "applies":
             labels_for_claim.append("适用条件待核")
+        if c.get("context_truncated"):
+            labels_for_claim.append("提议时语境不完整")
         label = " · ".join(labels_for_claim)
         who = labels.get(c.get("judged_by"), "未审")
         # Keep an unreviewed paraphrase in the proposal data, never as a headline.
@@ -782,6 +790,11 @@ def _research_lines(report):
         a = anchors[key]
         if c.get("reading_text"):
             lines.append(f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['reading_text'])}")
+        elif c["quote"] != a["excerpt"]:
+            left, right = c["start"] - a["start"], c["end"] - a["start"]
+            raw = a["excerpt"]
+            marked = raw[:left] + "【" + raw[left:right] + "】" + raw[right:]
+            lines.append(f"    {key} [{c['citation']}] 引句字符 {c['start']}–{c['end']}  {_clean(marked)}")
         elif key in shown:
             lines.append(f"    见上文 {key} [{c['citation']}] 字符 {c['start']}–{c['end']}")
         else:

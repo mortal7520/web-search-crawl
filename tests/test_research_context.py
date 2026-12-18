@@ -68,6 +68,8 @@ def test_review_and_reader_receive_the_context_of_a_short_proposal(reads):
     brief = render_brief(done)
     assert misleading not in brief and "未核实" in brief and "候选" in brief
     assert not any(line.endswith("  " + fragment) for line in brief.splitlines())
+    assert f"字符 {claim['start']}–{claim['end']}" in brief
+    assert f"must not 【{fragment}】" in brief
     assert reads == [URL]
 
 
@@ -122,3 +124,64 @@ def test_context_never_adds_a_credential_to_an_otherwise_clean_point():
     text = "See https://tools.example/?token=synthetic_value for\n" + TERM + " inspection."
     for p in (locate_title(text, TERM, exact=True, whole=True), passage(text, TERM)):
         assert "synthetic_value" not in p["excerpt"] and TERM in p["excerpt"]
+
+
+@pytest.mark.parametrize("prefix", ["[Pump](/x)\n" * 10, "Pump\n\n" * 10, "# Pump\n" * 10])
+def test_navigation_short_lines_cannot_use_up_the_prose_budget(prefix):
+    body = "Never start the auxiliary\nPump."
+    found = passage(prefix + "\n" + body, "Pump")
+    assert found and found["excerpt"] == body
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_short_sentences_do_not_trigger_repeated_parses_or_hide_later_context(monkeypatch, eol):
+    brief = importlib.import_module("wsc.search.brief")
+    expand, calls = brief.prose_span, []
+
+    def counted(*args):
+        calls.append(args[1])
+        return expand(*args)
+
+    monkeypatch.setattr(brief, "prose_span", counted)
+    body = "Never start the auxiliary" + eol + "Pump."
+    found = passage(("Pump." + eol) * 13500 + body, "Pump")
+    assert found and found["excerpt"] == body and len(calls) <= 3
+
+
+def test_crlf_and_large_paragraph_keep_the_nearby_boundary():
+    text = "Prior condition.\r\nNever start the motor.\r\nAnother instruction."
+    point = locate_title(text, "motor", exact=True, whole=True)
+    assert point["excerpt"].rstrip() == "Never start the motor."
+    text = "other notes\n" * 80 + "Do not\nstart the turbine generator when wet."
+    point = locate_title(text, TERM, exact=True, whole=True)
+    assert point["excerpt"].endswith("Do not\nstart the turbine generator when wet.")
+    assert point["excerpt"] == text[point["start"]:point["end"]] and len(point["excerpt"]) <= 600
+
+
+def test_clipped_provider_context_cannot_promote_a_proposal(monkeypatch):
+    engine = importlib.import_module("wsc.search.deep_research")
+    text = "Starting the turbine is permitted." + " Further details." * 80 + " Except on site."
+    # Supply a valid larger extractor window, not a forged quote or position.
+    monkeypatch.setattr("wsc.search.observation.passage", lambda *a: dict(start=0, end=len(text),
+                                                                          excerpt=text, matched=["turbine"]))
+    monkeypatch.setattr(engine, "fetch", lambda u, **kw: Page(url=u, status=200, markdown=text,
+                                                              meta={"final_url": u}))
+    monkeypatch.setenv("WSC_MCP_TRANSPORT", "stdio")
+    monkeypatch.setattr(mcp, "_sessions", {})
+
+    def send(row, proposal=None):
+        return json.loads(mcp.research_step(row["research_id"], row["continuation"], proposal))
+
+    step = send(json.loads(mcp.research_start("turbine", sources=[URL], max_reads=1)))
+    a = step["request"]["arguments"]["artifact_chunk"]["anchors"][0]
+    assert a["context_truncated"] and a["excerpt"] == text[:1200]
+    step = send(step, [{"anchor_id": a["anchor_id"], "statement": "Always permitted.", "relation": "supports",
+                       "quote": "Starting the turbine is permitted.", "inferred": False}])
+    graph = step["request"]["arguments"]["verified_graph"]
+    assert graph["proposals"][0]["context_truncated"] and graph["quote_context"][a["anchor_id"]] == text[:1200]
+    result = send(step, dict(reviews=[dict(claim_id="C1", entailment="supported",
+                                          applies=True, reason="The first line says so.")], findings=[]))["result"]
+    claim, = result["research"]["claims"]
+    assert claim["state"] == "candidate" and "judged_by" not in claim
+    assert result["research"]["anchors"][0]["excerpt"] == text
+    assert "语境不完整" in render_brief(result)

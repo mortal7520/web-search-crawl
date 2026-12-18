@@ -230,6 +230,8 @@ class ResearchResult:
                                       proposed_by=self.cognition.log[-1]["tier"],
                                       origin="primary" if primary else "secondary" if secondary else "unknown",
                                       version_condition="unknown", conflicts=[], state="candidate")
+        if point.get("context_truncated"):
+            self.graph.claims[key]["context_truncated"] = True
         if loc.get("kind") == "pdf_text":
             self.graph.claims[key].update(quote=quote, reading_text=visible)
             page_start = loc["start"] + offset
@@ -241,7 +243,7 @@ class ResearchResult:
         ids = [r["claim_id"] for r in draft["reviews"]]
         for review in draft["reviews"]:
             key = review["claim_id"]
-            if key not in claims or ids.count(key) != 1:
+            if key not in claims or ids.count(key) != 1 or claims[key].get("context_truncated"):
                 self.rejected += 1
                 continue
             claim = claims[key]
@@ -343,6 +345,8 @@ class ResearchResult:
                 continue
             shown = {k: {**v, "excerpt": v["excerpt"][:1200]} for k, v in list(batch.items())[:6]}
             for v in shown.values():
+                if v["end"] - v["start"] > len(v["excerpt"]):
+                    v["context_truncated"] = True
                 v["end"] = v["start"] + len(v["excerpt"])
                 if v.get("locator", {}).get("kind") == "pdf_text":
                     v["reading_text"] = scrub_credentials(pdf_reading(v["excerpt"])[0])
