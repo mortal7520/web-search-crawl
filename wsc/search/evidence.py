@@ -352,7 +352,16 @@ class ResearchResult:
                 if len(self.graph.claims) >= 24 or not self._bind(proposal, shown):
                     self.rejected += 1
         if self.graph.claims:
+            # A literal subquote can omit a condition. Let the judge see the
+            # same bounded context as extraction, without altering the quote.
+            context = {}
+            for claim in self.graph.claims.values():
+                key = claim["anchor_id"]
+                excerpt = self.graph.anchors[key]["excerpt"][:1200]
+                if claim["quote"] != excerpt:
+                    context[key] = excerpt
             draft = yield from self.cognition.ask("synthesize_delta", spec=spec, verified_graph={
+                **({"quote_context": context} if context else {}),
                 "artifacts": list(self.graph.artifacts.values()), "proposals": list(self.graph.claims.values()),
                 "gaps": self.evidence["gaps"], "criteria": self.criteria, "basis": "anchors_only",
                 "relations": self.graph.relations, "independence": "unverified",

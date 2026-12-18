@@ -8,7 +8,7 @@ from typing import Any
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.criteria import literal_spans
-from wsc.search.sections import label_span, locate, pdf_reading, terms as _terms
+from wsc.search.sections import label_span, locate, pdf_reading, prose_span, terms as _terms
 
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
@@ -25,7 +25,7 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
     except sqlite3.OperationalError:
         # Keep the original exact-term path when Porter is unavailable.
         pass
-    spans = []
+    spans, short, wanted = [], [], set(words)
     # Keep sentence boundaries in ordinary prose. Bound long unbroken lines.
     for line in re.finditer(r"[^\n]+", text):
         start = line.start()
@@ -37,7 +37,15 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
                     end = cut + 1
             if end - start >= 12:
                 spans.append((start, end))
+            elif len(short) < 8 and not wanted.isdisjoint(_terms(text[start:end])):
+                short.append((start, end))
             start = end
+    # A short continuation may contain the only query hit in the paragraph.
+    for a, b in short:
+        if not label_span(text, a, b):
+            a, b = prose_span(text, a, b)
+            if b - a >= 12 and (a, b) not in spans:
+                spans.append((a, b))
     if not spans:
         return None
     try:
@@ -57,9 +65,10 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
             if not hits:
                 return None
             start, end = next((spans[i] for i in hits if not label_span(text, *spans[i])), spans[hits[0]])
-            raw = text[start:end]
-            tokens = dict.fromkeys(_terms(raw))
-            result = {"start": start, "end": end, "excerpt": scrub_credentials(raw),
+            if not label_span(text, start, end):
+                start, end = prose_span(text, start, end)
+            tokens = dict.fromkeys(_terms(text[start:end]))
+            result = {"start": start, "end": end, "excerpt": scrub_credentials(text[start:end]),
                       "matched": [w for w in words if w in tokens]}
             # Local relevance feedback. Look beyond the original search terms
             # without disclosing page text to another service or query.
@@ -72,6 +81,8 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
                 covered = other.intersection(missing)
                 if not covered and (len(common) < 2 or len(other.difference(tokens)) < 3):
                     continue
+                if a < end and start < b:
+                    continue
                 # Include an adjacent explanation, but never splice passages.
                 limit = min(a + 360, start if a < start else len(text))
                 boundary = text.rfind("\n", b, limit)
@@ -79,6 +90,10 @@ def passage(text: str, query: str) -> dict[str, Any] | None:
                     boundary = limit
                 if boundary > b and b < len(text) and text[b] == "\n":
                     b = boundary
+                if not label_span(text, a, b):
+                    a, b = prose_span(text, a, b)
+                    if a < end and start < b:
+                        continue
                 result["additional"] = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
                                         "shared_terms": sorted(common), "additional_matches": sorted(covered)}
                 break
@@ -720,9 +735,10 @@ def _research_lines(report):
                 ref = " ".join(cell["anchors"] + cell["claims"])
                 cells.append(f"[{ids}] {status[cell['state']]} {ref}".rstrip())
             lines.append(f"{_clean(row['term'])}  " + "  ·  ".join(cells or ["未读到材料"]))
+    anchors = {a["anchor_id"]: a for a in report["anchors"]}
+    shown = set()
     if report.get("criteria"):
         lines.append("逐项回查（只核对文字，不据此判定条件成立）")
-        anchors = {a["anchor_id"]: a for a in report["anchors"]}
         for n, check in enumerate(report["criteria"], 1):
             label = {"located": "找到字句", "related": "仅有相关片段", "link_only": "仅链接文字",
                      "missing": "已读范围未找到"}[check["state"]]
@@ -734,7 +750,11 @@ def _research_lines(report):
                 a = anchors[key]
                 tag = ("仅链接 " if a["role"] == "link_label" else
                        "仅相关 " if key in check.get("nearby", ()) else "")
-                lines.append(f"    {tag}{key} [{a['citation']}] 字符 {a['start']}–{a['end']}  {_clean(a['excerpt'])[:420]}")
+                if key in shown:
+                    lines.append(f"    {tag}见上文 {key} [{a['citation']}]")
+                    continue
+                shown.add(key)
+                lines.append(f"    {tag}{key} [{a['citation']}] 字符 {a['start']}–{a['end']}  {_clean(a['excerpt'])}")
     inputs = report["reads"]["inputs"]
     if any("same_as" in item or item["state"] != "cited" for item in inputs):
         for item in inputs:
@@ -755,8 +775,18 @@ def _research_lines(report):
             labels_for_claim.append("适用条件待核")
         label = " · ".join(labels_for_claim)
         who = labels.get(c.get("judged_by"), "未审")
-        lines += [f"{c['claim_id']}  {who} · {label}  {_clean(c['statement'])}",
-                  f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c.get('reading_text', c['quote']))}"]
+        # Keep an unreviewed paraphrase in the proposal data, never as a headline.
+        statement = _clean(c["statement"]) if c.get("judged_by") else ""
+        lines.append(f"{c['claim_id']}  {who} · {label}  {statement}".rstrip())
+        key = c["anchor_id"]
+        a = anchors[key]
+        if c.get("reading_text"):
+            lines.append(f"[{c['citation']}] 字符 {c['start']}–{c['end']}  {_clean(c['reading_text'])}")
+        elif key in shown:
+            lines.append(f"    见上文 {key} [{c['citation']}] 字符 {c['start']}–{c['end']}")
+        else:
+            shown.add(key)
+            lines.append(f"    {key} [{a['citation']}] 字符 {a['start']}–{a['end']}  {_clean(a['excerpt'])}")
         if period := c.get("effective_period"):
             lines.append("原句中的适用期（待核）  " + _clean(period["excerpt"]))
         if c.get("judgment"):

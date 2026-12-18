@@ -75,6 +75,54 @@ def label_span(text: str, start: int, end: int) -> bool:
     return (left != start or right != end) and link_label_only(text[left:right])
 
 
+SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|\n[ \t]*\n")
+
+
+def prose_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """Restore soft-wrapped context without changing the raw source coordinate system."""
+    original = start, end
+    if end - start >= 600 or (not start and end == len(text)):
+        return original
+    # Complete lines only, at most one excerpt on either side of a ranked hit.
+    lo = 0 if start <= 600 else (text.find("\n", start - 601, start) + 1 or start)
+    hi = len(text) if len(text) - end <= 600 else max(end, text.rfind("\n", end, end + 601))
+    sample = text[lo:hi]
+    offsets = [lo, *(lo + m.end() for m in re.finditer(r"\r\n?|\n", sample)), hi]
+    for token in MarkdownIt("commonmark").disable("inline").enable("table").parse(sample):
+        if token.type != "paragraph_open" or not token.map:
+            continue
+        a, b = (offsets[n] for n in token.map)
+        if not a <= start < end <= b:
+            continue
+        # A hard break inside a paragraph is an explicit boundary. Do not
+        # collect a link-only menu or reveal a redacted neighbour.
+        for line in re.finditer(r"[^\n]*\n?", text[a:b]):
+            left, right = a + line.start(), a + line.end()
+            raw = line.group().rstrip("\r\n")
+            if not raw:
+                continue
+            hard = raw.endswith(("  ", "\\"))
+            menu = "](" in raw and link_label_only(raw)
+            if right <= start and (hard or menu):
+                lo = right
+            if (left >= end and menu) or (right >= end and hard):
+                b = max(end, left if menu else left + len(raw))
+                break
+        a = max(a, lo)
+        b = max(end, a + len(text[a:b].rstrip("\r\n")))
+        for sep in SENTENCE_BREAK.finditer(text, a, b):
+            if sep.end() <= start:
+                if not (token.level and text[a:sep.start()].strip().removesuffix(".").isdigit()):
+                    a = sep.end()
+            elif sep.start() >= end:
+                b = sep.start()
+                break
+        if b - a <= 600 and scrub_credentials(text[a:b]) == text[a:b]:
+            return a, b
+        break
+    return original
+
+
 def main_heading(text: str) -> dict | None:
     """First top-level H1 and its Markdown span, excluding quoted or fenced examples."""
     sample = text[:16384]
@@ -305,6 +353,8 @@ def _select(db, rows, text, query, wanted, best):
     if complete and wanted - (rows[idx][3] | matched[idx]):
         idx = max(complete, key=score)
     a, b, path, named = rows[idx][:4]
+    if not label_span(text, a, b):
+        a, b = prose_span(text, a, b)
     result = {"start": a, "end": b, "excerpt": scrub_credentials(text[a:b]),
               "matched": [w for w in query if w in matched[idx]],
               "section": [h[1] for h in path], "heading_matches": sorted(named)}
@@ -315,9 +365,14 @@ def _select(db, rows, text, query, wanted, best):
         j = max(others, key=lambda i: len(missing & matched[i]))
         if extra := missing & matched[j]:
             c, d = rows[j][:2]
-            result["additional"] = {"start": c, "end": d, "excerpt": scrub_credentials(text[c:d]),
-                                    "shared_terms": sorted(matched[j] & matched[idx]),
-                                    "additional_matches": sorted(extra)}
+            if not label_span(text, c, d):
+                c, d = prose_span(text, c, d)
+            if a <= c and d <= b:
+                result["matched"].extend(sorted(extra))
+            else:
+                result["additional"] = {"start": c, "end": d, "excerpt": scrub_credentials(text[c:d]),
+                                        "shared_terms": sorted(matched[j] & matched[idx]),
+                                        "additional_matches": sorted(extra)}
             missing -= extra
     if missing:
         result["unmatched_terms"] = sorted(missing)

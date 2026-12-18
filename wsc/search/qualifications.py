@@ -10,7 +10,7 @@ from markdown_it import MarkdownIt
 
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.search.brief import _terms
-from wsc.search.sections import _visible, list_definitions, siblings, topic_terms
+from wsc.search.sections import SENTENCE_BREAK, _visible, list_definitions, siblings, topic_terms
 
 # Only explicit language qualifies. In particular "does not block" can be an
 # advantage. Negation alone does not tell us whether a claim is challenged.
@@ -26,7 +26,6 @@ _CAPABILITY = re.compile(
     r"|支持|能够|可用于|可以|允许|提供", re.I)
 _STOP = set("the and for with from has have does can are how what this that only supports support "
             "work works use using will you limitations 支持 可以 能否 是否 什么 如何 使用".split())
-_SENTENCE = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|\n[ \t]*\n")
 _BOUND = re.compile(
     r"\b(?:can only|only (?:one|a single)|"
     r"(?:but|and) (?:all )?within (?:that |a )?single|at most|limited to|no \w+ can)\b|最多|至多|仅限|只能", re.I)
@@ -104,7 +103,7 @@ def prose_sentences(text: str, terms: set[str], *, minimum=12):
     start = 0
     # At a hard cut, keep complete sentences only. A long one-line
     # document still has usable text before the last sentence boundary.
-    for boundary in _SENTENCE.finditer(text if truncated else text + "\n\n"):
+    for boundary in SENTENCE_BREAK.finditer(text if truncated else text + "\n\n"):
         a, b = start, boundary.start()
         start = boundary.end()
         if not minimum <= b - a <= 600:

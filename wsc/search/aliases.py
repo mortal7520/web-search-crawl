@@ -9,7 +9,7 @@ from markdown_it.helpers import parseLinkDestination
 from selectolax.lexbor import LexborHTMLParser
 
 from wsc.kernel.net_guard import scrub_credentials
-from wsc.search.sections import label_span
+from wsc.search.sections import label_span, prose_span
 
 
 def _article(url: str) -> tuple[str, str] | None:
@@ -150,6 +150,9 @@ def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = Fal
             if start < body_start or point["excerpt"].lstrip().startswith("#"):
                 heading = heading or point
                 continue
+            a, b = prose_span(text, start, stop)
+            if a >= body_start and (a, b) != (start, stop):
+                point.update(start=a, end=b, excerpt=text[a:b])
         return point
     return heading or label
 
