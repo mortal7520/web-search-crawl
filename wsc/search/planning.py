@@ -750,7 +750,8 @@ def _public_subject(task: Observation) -> str:
     seen = {p["input_url"] for p in task.readings}
     names = {}
     for url, (title, _) in task.previews.items():
-        if task.discovery[url]["sources"] not in (["openserp:baidu"], ["openserp:bing"]):
+        sources = set(task.discovery[url]["sources"])
+        if not sources or not sources <= {"openserp:baidu", "openserp:bing"}:
             continue
         if "://" in title or "@" in title or len(task.topic.intersection(topic_terms(title))) < 2:
             continue
@@ -763,23 +764,31 @@ def _public_subject(task: Observation) -> str:
             for form in forms:
                 key = form.replace(" ", "").lower()
                 if 5 <= len(key) <= 24 and key not in task.question.replace(" ", "").casefold():
-                    names.setdefault(key, {})[url] = form
-    leads = []
+                    names.setdefault(key, set()).add((url, i, form))
+    leads, joined = [], set()
     for variants in names.values():
-        if not failed.intersection(variants) or (seen - failed).intersection(variants):
+        urls = {u for u, _, _ in variants}
+        if not failed.intersection(urls) or (seen - failed).intersection(urls):
             continue
-        hosts = {(urlsplit(u).hostname or "").removeprefix("www.") for u in variants}
-        if len(hosts) < 2 or not any(" " not in s for s in variants.values()):
+        hosts = {(urlsplit(u).hostname or "").removeprefix("www.") for u in urls}
+        forms = {s for _, _, s in variants}
+        if len(hosts) < 2 or not any(" " not in s for s in forms):
             continue
         # Real mixed case must occur inside a word: joining two ordinary
         # title-case words must not manufacture a product. Retain the spaced
         # spelling for matching both forms, regardless of result order.
-        forms = set(variants.values())
         if not any(distinctive_project(word) for form in forms for word in form.split()):
             continue
-        if len({s.index(" ") for s in forms if " " in s}) <= 1:
-            leads.append(min(forms, key=lambda s: (" " not in s, s)))
-    return leads[0] if len(leads) == 1 else ""
+        if len({s.index(" ") for s in forms if " " in s}) > 1:
+            return ""
+        leads.append((min(forms, key=lambda s: (" " not in s, s)), variants))
+        for u, i, form in variants:
+            if " " in form:
+                joined.update(((u, i - 1), (u, i)))
+    # A token seen only inside an attested two-word spelling is not a
+    # second project. A separate occurrence still makes the lead ambiguous.
+    unique = [s for s, hits in leads if " " in s or any((u, i) not in joined for u, i, _ in hits)]
+    return unique[0] if len(unique) == 1 else ""
 
 
 def _document_query(query: str) -> str:

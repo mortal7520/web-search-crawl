@@ -175,3 +175,20 @@ def test_two_public_spellings_bind_the_same_way_in_both_orders(index, spaced_fir
     index.update(one=labels[0], two=labels[1], title="Shore BookUI", landing="ShoreBookUI")
     assert ask()["citations"][0]["url"] == DOC
     assert index["issued"][-1] == ("bing", ASK)
+
+
+@pytest.mark.parametrize("aliases", [
+    "ShoreBookUI (Shore BookUI)", "Shore BookUI (ShoreBookUI)",
+    "ShoreBookUI — shorebookui", "shorebookui — ShoreBookUI",
+])
+def test_repeated_spelling_in_one_title_does_not_hide_a_public_name(index, aliases):
+    index.update(one="本地文献管理 " + aliases, two="本地文献管理 " + aliases, title="ShoreBookUI")
+    assert ask()["citations"][0]["url"] == DOC
+    assert index["issued"][-1] == ("bing", ASK)
+
+
+def test_a_second_name_outside_the_attested_spelling_is_ambiguous(index):
+    labels = "本地文献管理 ShoreBookUI (Shore BookUI) / BookUI"
+    index.update(one=labels, two=labels)
+    ask()
+    assert not any("official documentation" in q for q in index["queries"])
