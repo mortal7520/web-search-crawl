@@ -36,8 +36,9 @@ def lookup(q, *, engines=("ddgs", "openserp", "firstparty"), **opts):
                                _research_pool=opts.pop("research", True), **opts)
 
 
-def test_research_keeps_original_and_spends_no_extra_call(routes):
-    result = lookup(QUESTION)
+@pytest.mark.parametrize("engines", [("ddgs", "openserp"), ("ddgs", "openserp", "firstparty")])
+def test_research_keeps_original_and_spends_no_extra_call(routes, engines):
+    result = lookup(QUESTION, engines=engines)
     assert Counter(routes) == Counter([("bing", ALTERNATE, 5), ("ddgs", QUESTION, 5)])
     assert result["query"] == QUESTION and result["results"][0]["url"] == URL
     assert result["source_reports"]["openserp"]["query_order"] == "name_first"
