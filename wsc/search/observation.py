@@ -360,6 +360,21 @@ class EvidenceGraph:
                 best, score = (url, sorted(gain)), rank
         return best
 
+    def _topic_title(self, diverse, pending):
+        """Spend the diversity slot on a related lead before a generic new route."""
+        if (diverse not in self.previews or diverse in self.targets or diverse in self.records
+                or len(self.hints[diverse]) > 1 or self.frontier.pressure):
+            return
+        covered = set().union(*self.excerpts.values())
+        if len(covered) < 2 or covered == self.topic:
+            return
+        # Do not let a snippet alone move a result. The heading must carry
+        # the whole topic, including what we actually read and what is missing.
+        for url in pending:
+            if (url in self.previews and self.hints[url] == self.topic and candidate_key(url) not in self.seen
+                    and self.topic.issubset(_terms(self.previews[url][0]))):
+                return url
+
     def _different_preview(self, first, pending):
         """One last read. Keep every candidate, including apparent copies."""
         if first not in self.previews or first in self.targets or first in self.records:
@@ -529,13 +544,16 @@ class EvidenceGraph:
             if candidate_key(url) in self.seen:
                 continue
             if len(chosen) + 1 == cap:
-                if self.frontier.exploring and (alternative := self.frontier.new_host(pending)):
-                    take(alternative, "unread_host")
-                    break
-                alternative = providers and next((u for u in pending if candidate_key(u) not in self.seen
-                                                 and set(self.discovery[u]["sources"]) - providers), None)
+                host = self.frontier.exploring and self.frontier.new_host(pending)
+                alternative = host or (providers and next(
+                    (u for u in pending if candidate_key(u) not in self.seen
+                     and set(self.discovery[u]["sources"]) - providers), None))
                 first = alternative or url
-                if reserved and (option := self._different_preview(first, pending)):
+                if reserved and alternative and (lead := self._topic_title(first, pending)):
+                    take(lead, "topic_title")
+                elif host:
+                    take(host, "unread_host")
+                elif reserved and (option := self._different_preview(first, pending)):
                     other, source = option
                     take(other, "different_preview")
                     self.discovery[other].update(repeated_rank=self.discovery[first]["rank"], repeated_in=source)
