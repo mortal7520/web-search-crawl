@@ -87,6 +87,7 @@ _REQUEST = {
     ),
     "synthesize_delta": (
         "Review each provided claim_id. Compare the statement to the exact quote. "
+        "Check quote_context by anchor_id for omitted negations and limits when present. "
         "Check entailment separately from applicability to the question and version. "
         "Use unknown for insufficient evidence. Return empty findings unless a distinct second "
         "passage changes a concrete decision. Never count copied text as independent."
