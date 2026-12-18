@@ -194,11 +194,16 @@ def locate_conditions(text: str, terms, body_start: int) -> dict[str, dict]:
                 or any(c in raw for c in "[<`") or point.get("link_only")):
             continue
         peers = [term for term, other in found.items()
-                 if not other.get("link_only") and term not in owner and owner not in term
+                 if not other.get("link_only") and term != owner
                  and not (point["start"] < body_start <= other["start"])
                  and term in raw and locate_title(raw, term, exact=True, whole=True)]
-        score = (-len(peers), point["start"])
-        for term in [owner, *peers]:
+        # Count distinct phrases, not the words already inside a longer check.
+        checks = [owner, *peers]
+        distinct = [t for t in checks if not any(t != u and t in u for u in checks)]
+        if len(distinct) < 2:
+            continue
+        score = (-len(distinct), point["start"])
+        for term in distinct:
             if term not in best or score < best[term][0]:
                 best[term] = score, point
     for term, (_, point) in best.items():

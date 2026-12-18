@@ -30,6 +30,8 @@ wsc research "marimo" --platform github --max-fetch 1 --rounds 2 --max-reads 2
 
 精确定位时，如果首篇读取失败，下一条有主题线索的结果仍保留原排名机会。缺少线索时，最后一个名额可留给另一渠道。站点限流和故障反馈仍会影响选择。若已检索到核查词对应的候选，优先读它。若首篇跑题、没有这样的候选且还有轮次，可以用原问题中的项目名补查。若核查项只出现在同名站点的目录链接里，程序可用首轮检索地址的主机名和原问题做一次站内搜索。它要求请求地址与落地地址一致，仅识别简单两段域名及其 `www` 形式，不猜域名，不直接打开目录里的地址。补查不用私下给出的核查词。域名相似不能证明官方身份。一次搜索可能调用多个已启用渠道。
 
+只剩一次读取且前面仅取得一份可用正文时，程序可以用已读节选判断下一条候选是否只重复已知线索。后排候选须保留原候选的主题词，能和已读内容对上至少两个主题词，标题能接上已读内容，摘要也同时出现已读和未读的主题词。明确目标、正文引用、跨来源选择和故障反馈优先。命中这些条件也只获得一次阅读机会。可在 `research.reads.attempts` 查看 `uncovered_terms`，在 `evidence.coverage.checks` 对照想找和实际读到的词。读到反例同样有价值，不能由摘要判定结论。
+
 ### 不知道项目名时怎样回查
 
 ```shell
@@ -53,6 +55,14 @@ wsc research "site:sqlite.org SQLite WAL network filesystem" --need "same host" 
 先看 [WAL 手册](https://sqlite.org/wal.html)里进程必须位于同一台机器的条件，再看下一句解释。另一本[锁机制手册](https://sqlite.org/lockingv3.html)有一处否定词紧挨换行。如果希望每次都查这两份，追加 `--source https://sqlite.org/wal.html --source https://sqlite.org/lockingv3.html`。开放检索的第二页可能不同。精确复核时去掉 `--brief`，按对应版本的原始提取文本回查。
 
 命中词在软换行旁时，程序尝试在同一段落内补全语境，最多扩到 600 个字符，保留原文里的换行与绝对偏移。长段、缩写和不规范排版仍需读者核对上下文。简报中的同一处引文按 `A` 编号回指。只引了其中一部分时，`【】` 圈出引句，坐标对应括号内的原文，括号只用于显示。仅有提议的主张保留在 JSON 中，简报展示原文和核实状态。
+
+同一份材料里，一个词可能有多种意思。比如 [W3C 网页批注规范](https://www.w3.org/TR/annotation-model/#text-quote-selector) 既在邮件地址里使用 `prefix`，也在多重匹配规则里使用它。可以同时查两个条件。
+
+```powershell
+wsc research "网页标注同时匹配多处怎么办" --source "https://www.w3.org/TR/annotation-model/" --need "prefix" --need "multiple matching text sequences" --max-reads 1 --cognition off --brief
+```
+
+已经定位的完整正文段落若同时覆盖多个核查项，逐项回查优先显示这一处。同一段里相互包含的短语按较长的计算，同等覆盖按文中顺序。分散的条件仍各自引用。去掉 `--brief`，按 `research.criteria[].anchors` 查看保留的其他位置。这只给已选中的段落排序，不列举全书每次出现的地方，也不证明两个条件在逻辑上能同时成立。
 
 ### 一键执行与宿主协作
 

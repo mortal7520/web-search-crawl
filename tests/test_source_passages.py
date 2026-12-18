@@ -98,3 +98,17 @@ def test_same_number_of_checks_keeps_the_first_occurrence(monkeypatch):
     later = "A prefix is separated by a page boundary."
     d, _ = run(monkeypatch, RULE + "\n\n" + later, [*NEEDS, "page boundary"])
     assert d["prefix"] == [RULE]
+
+
+def test_third_owner_cannot_count_nested_checks_twice(monkeypatch):
+    original = "Docker uses a registry."
+    later = "Linux runs without Docker."
+    d, _ = run(monkeypatch, original + "\n\n" + later, ["Docker", "registry", "Linux", "without Docker"])
+    assert d["Docker"] == [original]
+    assert d["without Docker"] == d["Linux"] == [later]
+
+
+def test_earlier_of_two_equally_rich_alternatives(monkeypatch):
+    later = "A prefix is separated by a page boundary."
+    d, _ = run(monkeypatch, "\n\n".join((OPENING, RULE, later)), ["page boundary", *NEEDS])
+    assert d["prefix"] == [RULE, OPENING]
