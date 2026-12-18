@@ -21,7 +21,7 @@ from wsc.search.qualifications import (
     aligned_items, compare_statements, comparison_subjects, decision_note, other_scenario,
     side_by_side, statements,
 )
-from wsc.search.sections import label_span, main_heading, section_topic, topic_terms
+from wsc.search.sections import main_heading, section_topic, topic_terms
 
 
 def _usable(page: dict[str, Any]) -> bool:
@@ -530,7 +530,8 @@ class EvidenceGraph:
             record = next((u for u in pending if u in self.records), None)
             if record:
                 take(record, "numbered_record_candidate")
-        if self.frontier.conditions and reserved and not chosen and self.originals:
+        if (self.frontier.conditions and not chosen and self.originals
+                and (reserved or (cap == 1 and self.named_subject))):
             # Only an exact, still unlocated phrase is eligible for this
             # reserved slot. A search snippet is never the witness.
             gaps = {n for n in self.frontier.conditions
@@ -627,29 +628,24 @@ class EvidenceGraph:
             self.register_landing(page)
             return
         text = page["markdown"]
-        heading = main_heading(text) if self.conditions else None
+        heading = main_heading(text) if self.conditions or self.named_subject else None
+        if self.named_subject:
+            # Another product can meet exactly the same requirements. Keep
+            # unassociated material in the read ledger, outside citations.
+            start = heading["start"] if heading else 0
+            for field in (page.get("title") or "", text[start:]):
+                mention = locate_title(field.casefold(), self.named_subject.casefold(), exact=True, whole=True)
+                if mention and not mention.get("link_only"):
+                    break
+            else:
+                self.unmatched.append(requested)
+                return
         found = {}
         for term in self.conditions:
             match = locate_title(text, term, exact=True, whole=True,
                                  body_start=heading["end"] if heading else 0)
             if match and text[match["start"]:match["end"]] == match["excerpt"]:
                 found[term] = match
-        # Keep requirements written without the subject (e.g. an alias or
-        # translation). A URL or a menu alone cannot make a glossary a source.
-        selected = None
-        if self.named_subject and not any(t in self.frontier.conditions and not p.get("link_only")
-                                          for t, p in found.items()):
-            name = self.named_subject.casefold()
-            mention = locate_title(text.casefold(), name, exact=True, whole=True)
-            if name not in _terms(page.get("title") or "") and (not mention or mention.get("link_only")):
-                # An unnamed translation can still contain a useful passage.
-                # Ignore stopwords and navigation when no checklist is supplied.
-                if not self.frontier.conditions:
-                    selected = passage(text, self.question)
-                if (not selected or len((self.topic - {name}).intersection(selected.get("matched", ()))) < 2
-                        or label_span(text, selected["start"], selected["end"])):
-                    self.unmatched.append(requested)
-                    return
         if not self.register_landing(page):
             return
         for term, match in found.items():
@@ -664,7 +660,7 @@ class EvidenceGraph:
             if entry := manual.locate(page):
                 self.manual_entries.append(entry)
             return
-        selected = selected or passage(text, self.focus or self.question)
+        selected = passage(text, self.focus or self.question)
         if selected and "error" in selected:
             self.passage_errors.append({"url": url, "reason": selected["error"]})
         elif selected:

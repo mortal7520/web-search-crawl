@@ -37,7 +37,7 @@ def run(monkeypatch):
         state["reads"].append(url)
         if status := state.get("failures", {}).get(url):
             return Page(url=url, status=status, error="read unavailable")
-        return Page(url=url, status=200, markdown=state["pages"][url],
+        return Page(url=url, title=state.get("fetched_titles", {}).get(url, ""), status=200, markdown=state["pages"][url],
                     meta={"final_url": state.get("redirect", {}).get(url, url)})
 
     monkeypatch.setattr(dr, "federated_search", search)
@@ -66,7 +66,7 @@ def test_missed_subject_keeps_one_read_for_user_name_without_sending_need(run, w
     assert [c["url"] for c in data["citations"]] == [GUIDE]
     r = data["research"]
     assert r["criteria"][0]["state"] == "located" and r["entailment"] == "unverified_without_model"
-    assert all(MATCH[p["start"]:p["end"]] == p["excerpt"] for p in r["anchors"])
+    assert r["anchors"] and all(MATCH[p["start"]:p["end"]] == p["excerpt"] for p in r["anchors"])
 
 
 def test_already_indexed_subject_gets_spare_slot_before_new_lookup(run):
@@ -99,11 +99,10 @@ def test_never_invent_host_or_use_page_claimed_address(run, first):
 
 
 @pytest.mark.parametrize("body", [
-    "The tidal datum for the region is in the June register.",
     "CoastWatch lists a tide table for every site.",
     "The COASTWATCH survey includes stations in Norway.",
 ])
-def test_literal_requirement_or_subject_keeps_a_candidate(run, body):
+def test_named_body_keeps_a_candidate(run, body):
     run["pages"][WORD] = body
     data = json.loads(research(Q, needs=[TERM], max_reads=1, rounds=2))
     assert run["reads"] == [WORD] and run["queries"] == [Q]
@@ -192,12 +191,61 @@ def test_plain_named_research_needs_more_than_one_common_word(run, weak, limit):
 
 
 @pytest.mark.parametrize("body", [
-    "The survey of tides is available under the coastal observatory's old name.",
     "观测站使用CoastWatch收集数据，测量前需校准。",
     "Gebruik de CoastWatch toepassing voor deze gegevens.",
 ])
-def test_plain_research_keeps_the_subject_across_scripts_or_two_related_cues(run, body):
+def test_plain_research_keeps_the_subject_across_scripts(run, body):
     run["pages"][WORD] = body
     data = json.loads(research(Q, max_reads=1, rounds=1))
     assert data["citations"][0]["url"] == WORD
     assert data["research"]["entailment"] == "unverified_without_model"
+
+
+@pytest.mark.parametrize("needs", [[], [TERM]])
+def test_another_product_meeting_criteria_cannot_stand_in_for_named_project(run, needs):
+    run["pages"][WORD] = "BayTide can survey tides with a tidal datum from an older register."
+    data = json.loads(research(Q, needs=needs, max_reads=1, rounds=1))
+    assert run["reads"] == [WORD] and not data["citations"]
+    assert data["research"]["reads"]["attempts"][0]["state"] == "unmatched"
+    assert not data["research"]["anchors"]
+
+
+def test_directory_with_indexed_condition_preserves_last_read_across_rounds(run):
+    run.update(first=[HOME, SECOND, GUIDE], follow=[])
+    run["titles"][GUIDE] = "CoastWatch tidal datum"
+    data = json.loads(research(Q, needs=[TERM], rounds=2, max_reads=2, max_fetch=1))
+    assert run["queries"] == [Q] and run["reads"] == [HOME, GUIDE]
+    assert data["research"]["criteria"][0]["state"] == "located"
+
+
+def test_menu_before_real_body_does_not_hide_subject(run):
+    run["pages"][WORD] = "[CoastWatch](/)\n\n# Survey\n\n" + MATCH
+    data = json.loads(research(Q, max_reads=1, rounds=1))
+    assert data["citations"][0]["url"] == WORD
+
+
+def test_redirected_directory_cannot_supply_scope(run):
+    run.update(first=[HOME], follow=[], redirect={HOME: OTHER})
+    data = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
+    assert run["reads"] == [HOME] and all("site:" not in q for q in run["queries"])
+    assert data["research"]["criteria"][0]["state"] == "link_only"
+
+
+@pytest.mark.parametrize("body", [
+    "The survey of tides is available under the coastal observatory's old name.",
+    "The tidal datum for the region is in the June register.",
+])
+@pytest.mark.parametrize("associated", [False, True])
+def test_shared_words_need_a_subject_on_the_fetched_page_not_in_search(run, body, associated):
+    run["pages"][WORD] = body
+    run["titles"][WORD] = "CoastWatch survey tides"
+    if associated:
+        run["fetched_titles"] = {WORD: "CoastWatch guide"}
+    data = json.loads(research(Q, needs=[TERM] if TERM in body else [], max_reads=1, rounds=1))
+    assert [c["url"] for c in data["citations"]] == ([WORD] if associated else [])
+
+
+def test_navigation_before_the_main_heading_does_not_establish_identity(run):
+    run["pages"][WORD] = "Docs / CoastWatch\n\n# Another project\n\nBayTide can survey tides."
+    data = json.loads(research(Q, max_reads=1, rounds=1))
+    assert not data["citations"] and data["error"] == "topic_unverified"

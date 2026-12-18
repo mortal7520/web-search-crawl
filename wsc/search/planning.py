@@ -156,7 +156,7 @@ class ResearchPlan:
         """If all previews missed every cue, test one body before committing the rest."""
         t, req = self.task, self.request
         if (t.rounds or step.action != "discover" or req.platform != "web" or req.sites
-                or self.work or t.catalogue or t.publishers or t.subjects or t.focus
+                or self.work or t.catalogue or t.publishers or t.subjects or t.focus or t.targets or t.records
                 or not self.allows_suggestions(step)):
             return
         name = web_project_name(t.question.split())
@@ -169,7 +169,7 @@ class ResearchPlan:
                 # are not a reason to switch to the repository index.
                 return
         if (req.rounds < 2 or not self.allow_directory or req.read_ceiling == 1 or not step.read_limit
-                or len(t.topic) < 2 or len(set(fresh)) < 2 or t.targets or t.records
+                or len(t.topic) < 2 or len(set(fresh)) < 2
                 or any(url not in t.previews or t.hints.get(url) for url in fresh)):
             return
         channels = set(result.get("source_reports") or ()) | set(result.get("pending_sources") or ())
@@ -186,8 +186,8 @@ class ResearchPlan:
         if any(not p.get("link_only") for p in matches):
             return None
         name = t.named_subject.casefold()
-        if t.named_lead(condition=bool(matches)):
-            return Decision("remaining", t.question, cap, req.sites) if t.unmatched and not t.originals else None
+        if t.named_lead(condition=bool(t.originals)):
+            return Decision("remaining", t.question, cap, req.sites)
         if not t.originals and t.unmatched:
             return Decision("document", t.named_subject, cap, ())
         # Only a public search hit, corroborated by its landing, can scope
