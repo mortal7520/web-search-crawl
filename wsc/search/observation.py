@@ -389,6 +389,8 @@ class EvidenceGraph:
                     continue
                 if replace:
                     title, snippet = self.previews.get(url, ("", ""))
+                    # Contradictory material can fill a gap too. A preview
+                    # earns a read, never a finding or a semantic verdict.
                     words = set(_terms(snippet))
                     if (not prior <= hint or len(hint & covered) < 2
                             or not covered.intersection(_terms(title))
@@ -610,7 +612,10 @@ class EvidenceGraph:
                     other, cause = swap
                     take(other, "read_feedback")
                     self.discovery[other]["after_failure"] = cause
-                elif (reserved and not chosen and len(self.originals) == 1 and not alternative
+                elif alternative:
+                    reason = "additional_provider" if first != url else ""
+                    take(first, "topic_title" if lead else reason)
+                elif (reserved and not chosen and len(self.originals) == 1
                       and not self.frontier.exploring and not self.frontier.pressure
                       and first not in self.targets and first not in self.records
                       and (probe := self._lead(pending, replace=first))):
@@ -618,8 +623,7 @@ class EvidenceGraph:
                     take(other, "uncovered_terms")
                     self.probes[other] = terms_to_check
                 else:
-                    reason = "additional_provider" if first != url else ""
-                    take(first, "topic_title" if lead else reason)
+                    take(url)
                 break
             take(url)
         return chosen

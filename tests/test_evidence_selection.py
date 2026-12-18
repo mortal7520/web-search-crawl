@@ -96,3 +96,28 @@ def test_request_limit_and_read_failure_are_final(catalog):
     assert calls == [URLS[0], URLS[-1]]
     assert result["failed_fetches"] and result["evidence"]["coverage"]["checks"][0]["found"] == []
     assert [c["url"] for c in result["citations"]] == URLS[:1]
+
+
+@pytest.mark.parametrize("route", ["additional_provider", "topic_title", "no_hints"])
+def test_preview_cannot_displace_a_reserved_provider_or_exact_heading(catalog, route):
+    hits, _, calls = catalog
+    if route == "no_hints":
+        hits[1]["title"] = "Local archive"
+    else:
+        hits[2]["source"] = "independent"
+    if route == "topic_title":
+        hits[1]["title"] = "Estuary sediment uncertainty calibration"
+    result = json.loads(research(Q, rounds=1, max_reads=2))
+    assert calls == [URLS[0], URLS[2] if route == "additional_provider" else URLS[1]]
+    assert result["citations"][1]["discovery"].get("reason") == (None if route == "no_hints" else route)
+
+
+def test_counterevidence_is_worth_reading_but_is_not_an_automatic_conclusion(catalog):
+    hits, pages, calls = catalog
+    hits[-1]["snippet"] = "Estuary sediment uncertainty is not yet measured in the winter season."
+    pages[URLS[-1]].markdown = "The estuary sediment report does not include winter uncertainty."
+    result = json.loads(research(Q, rounds=1, max_reads=2))
+    assert calls == [URLS[0], URLS[-1]]
+    assert result["evidence"]["coverage"]["checks"][0]["found"] == ["uncertainty"]
+    assert result["research"]["entailment"] == "unverified_without_model"
+    assert not result["research"]["claims"]
