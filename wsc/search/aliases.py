@@ -9,7 +9,7 @@ from markdown_it.helpers import parseLinkDestination
 from selectolax.lexbor import LexborHTMLParser
 
 from wsc.kernel.net_guard import scrub_credentials
-from wsc.search.sections import label_span, navigation_caption, prose_span
+from wsc.search.sections import Paragraphs, label_span, navigation_caption, prose_span
 
 
 def _article(url: str) -> tuple[str, str] | None:
@@ -120,7 +120,8 @@ def _mentions(text: str, title: str, exact: bool, *, wrap=False):
 
 
 def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = False,
-                 whole: bool = False, body_start: int = 0, name_only: bool = False) -> dict[str, str | int] | None:
+                 whole: bool = False, body_start: int = 0, name_only: bool = False,
+                 paragraphs: Paragraphs | None = None) -> dict[str, str | int] | None:
     """Find a literal mention outside URLs. Do not infer identity or independence."""
     heading = label = None
     def matches():
@@ -159,11 +160,51 @@ def locate_title(text: str, title: str, *, exact: bool = False, wrap: bool = Fal
             if start < body_start or point["excerpt"].lstrip().startswith("#"):
                 heading = heading or point
                 continue
-            a, b = prose_span(text, start, stop)
+            a, b = prose_span(text, start, stop, paragraphs)
             if a >= body_start and (a, b) != (start, stop):
                 point.update(start=a, end=b, excerpt=text[a:b])
         return point
     return heading or label
+
+
+def locate_conditions(text: str, terms, body_start: int) -> dict[str, dict]:
+    """Reuse text already located for other checks, without dropping any original hits."""
+    if not terms:
+        return {}
+    paragraphs = Paragraphs(text)
+    found: dict[str, dict] = {}
+    for term in terms:
+        point = locate_title(text, term, exact=True, whole=True, body_start=body_start, paragraphs=paragraphs)
+        if point and point["excerpt"] == text[point["start"]:point["end"]]:
+            found[term] = point
+    if len(found) < 2:
+        return found
+
+    # A clipped word, heading, link or embedded example must not become
+    # evidence merely because of a neighbouring hit. Use intact prose only.
+    starts = {p["start"] for p in found.values() if not p.get("link_only")}
+    if len(starts) < 2:
+        return found
+    blocks = {a: b for a, b, level in paragraphs.ranges if not level and a in starts}
+    best = {}
+    for owner, point in found.items():
+        stop = blocks.get(point["start"])
+        raw = point["excerpt"]
+        if (not stop or point["end"] > stop or text[point["end"]:stop].strip()
+                or any(c in raw for c in "[<`") or point.get("link_only")):
+            continue
+        peers = [term for term, other in found.items()
+                 if not other.get("link_only") and term not in owner and owner not in term
+                 and not (point["start"] < body_start <= other["start"])
+                 and term in raw and locate_title(raw, term, exact=True, whole=True)]
+        score = (-len(peers), point["start"])
+        for term in [owner, *peers]:
+            if term not in best or score < best[term][0]:
+                best[term] = score, point
+    for term, (_, point) in best.items():
+        if point["start"] != found[term]["start"]:
+            point.setdefault("also", []).append(term)
+    return found
 
 
 def _word(char):

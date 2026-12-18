@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 from wsc.fetch.distill import has_visible_text
 from wsc.kernel.net_guard import scrub_credentials, validate_public_url
 from wsc.search import directory
-from wsc.search.aliases import compare_titles, identifiers, locate_title
+from wsc.search.aliases import compare_titles, identifiers, locate_conditions, locate_title
 from wsc.search.brief import _terms, passage
 from wsc.search.bridges import method_link, operation_profile
 from wsc.search.comparison import cited_candidate, compare_sources
@@ -668,12 +668,7 @@ class EvidenceGraph:
             self.profiles[url] = profile
         if probe:
             self.frontier.project_probe = ""
-        found = {}
-        for term in self.conditions:
-            match = locate_title(text, term, exact=True, whole=True,
-                                 body_start=heading["end"] if heading else 0)
-            if match and text[match["start"]:match["end"]] == match["excerpt"]:
-                found[term] = match
+        found = locate_conditions(text, self.conditions, heading["end"] if heading else 0)
         if not self.register_landing(page):
             return
         for term, match in found.items():

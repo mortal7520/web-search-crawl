@@ -138,7 +138,7 @@ class ResearchResult:
                     for term in self.spec.needs:
                         if point := locate_title(pages[url][1]["markdown"], term, exact=True, whole=True):
                             points.append((url, "criterion", term, point))
-        positions, mentions, related = {}, {}, {}
+        positions, mentions, related, shared = {}, {}, {}, {}
         texts = {i: p for i, p in pages.values()}
 
         def bind(i, role, point):
@@ -161,11 +161,18 @@ class ResearchResult:
                 keys = refs.setdefault(subject, [])
                 if key not in keys:
                     keys.append(key)
+                if refs is mentions:
+                    for term in point.get("also", ()):
+                        shared.setdefault((term, pages[url][0]), key)
         allowed = {i for url, (i, _) in pages.items() if url in supported}
         for term in self.spec.needs:
             # With a hard target, check only already-scoped passages, never
             # a string from a different edition or from a search result.
             exact = mentions.get(term, [])
+            if shared and term in self.graph.conditions:
+                # Keep one lead per source before showing other occurrences.
+                leads = [shared.get((term, self.graph.anchors[k]["citation"]), k) for k in exact]
+                exact = list(dict.fromkeys([*leads, *exact]))
             if term not in self.graph.conditions:
                 exact = [k for k, a in self.graph.anchors.items()
                          if a["citation"] in allowed and a["role"] != "link_label"
