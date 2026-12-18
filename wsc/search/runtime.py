@@ -236,7 +236,7 @@ def _read_batch(run: ResearchRun, step: Decision, fresh: list[str], pooled: bool
 
             def read_one(url):
                 allowed = next(((h,) for h in scope if directory.manual(url, h)), sites) if host else sites
-                if task.named_subject and scope:
+                if task.named_subject and step.action == "original" and scope:
                     allowed = scope
                 if step.action == "project_index" and url in fresh:
                     return read(url, allowance, scope, "", "github", provenance=True, exact=True, fresh=bool(track))

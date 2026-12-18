@@ -157,7 +157,7 @@ class ResearchPlan:
         t, req = self.task, self.request
         if (not t.rounds and step.action == "discover" and req.platform == "web"
                 and req.purpose == "locate" and req.user_needs and not req.sites
-                and self.allows_suggestions(step) and not (self.work or t.catalogue or t.subjects or t.focus)):
+                and self.allows_suggestions(step) and not (self.work or t.catalogue or t.subjects or t.publishers or t.focus)):
             name = web_project_name(t.question.split())
             if name.isalpha():
                 # An explicit checklist asks for text. Do not redirect it to
@@ -186,7 +186,7 @@ class ResearchPlan:
         if any(not p.get("link_only") for p in matches):
             return None
         name = t.named_subject.casefold()
-        if t.named_lead():
+        if t.named_lead(condition=bool(matches)):
             return Decision("remaining", t.question, cap, req.sites) if t.unmatched and not t.originals else None
         if not t.originals and t.unmatched:
             return Decision("document", t.named_subject, cap, ())
@@ -212,7 +212,7 @@ class ResearchPlan:
         task.frontier.conditions = (req.needs if task.frontier.exploring else req.user_needs if free else ())
         if req.legacy:
             yield list(dict.fromkeys(fresh))[:cap]
-        elif step.action == "project_index" or (task.named_subject and step.sites):
+        elif step.action == "project_index" or (task.named_subject and step.action == "original" and step.sites):
             # An exact identity lead can consume only one slot. Keep other
             # search results in the frontier, outside this specialist read.
             if cap and (lead := next((u for u in fresh if candidate_key(u) not in task.seen), None)):

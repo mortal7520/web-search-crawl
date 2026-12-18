@@ -29,12 +29,14 @@ def run(monkeypatch):
     def search(q, **options):
         state["queries"].append(q)
         return dict(ok=True, results=[dict(url=url, title=state["titles"].get(url, "how"),
-                                          source="public") for url in
+                                          source=state.get("channels", {}).get(url, "public")) for url in
                                       state["first" if len(state["queries"]) == 1 else "follow"]])
 
     def fetch(url, **options):
         assert options["respect_robots"]
         state["reads"].append(url)
+        if status := state.get("failures", {}).get(url):
+            return Page(url=url, status=status, error="read unavailable")
         return Page(url=url, status=200, markdown=state["pages"][url],
                     meta={"final_url": state.get("redirect", {}).get(url, url)})
 
@@ -142,3 +144,38 @@ def test_one_per_round_can_read_an_already_indexed_lead(run):
     data = json.loads(research(Q, needs=[TERM], max_fetch=1, max_reads=2, rounds=2))
     assert run["queries"] == [Q] and run["reads"] == [WORD, GUIDE]
     assert data["research"]["criteria"][0]["state"] == "located"
+
+@pytest.mark.parametrize("checklist", [[], [TERM]])
+@pytest.mark.parametrize("status,expected", [(451, GUIDE), (404, GUIDE), (200, HOME)])
+def test_missing_first_body_is_not_evidence_for_channel_diversity(run, checklist, status, expected):
+    run.update(first=[WORD, GUIDE, HOME], channels={HOME: "different"})
+    run["titles"][GUIDE] += " " + TERM
+    run["pages"][WORD] = "An introduction to CoastWatch for local survey teams."
+    if status != 200:
+        run["failures"] = {WORD: status}
+    elif checklist:
+        # No checklist gap should override the positive diversity control.
+        run["pages"][WORD] += " It names the tidal datum."
+    data = json.loads(research(Q, needs=checklist, max_reads=2, rounds=1))
+    assert run["reads"] == [WORD, expected] and run["queries"] == [Q]
+    if status != 200:
+        assert data["citations"][0]["url"] == GUIDE
+        assert data["research"]["reads"]["attempts"][0]["state"] == "failed"
+    else:
+        assert data["citations"][1]["discovery"]["reason"] == "additional_provider"
+
+
+def test_generic_title_is_weaker_than_an_indexed_match_for_the_missing_condition(run):
+    run.update(first=[HOME, SECOND, GUIDE])
+    run["titles"].update({SECOND: "CoastWatch homepage", GUIDE: "CoastWatch survey tidal datum"})
+    result = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
+    assert run["reads"] == [HOME, GUIDE] and run["queries"] == [Q]
+    assert result["research"]["criteria"][0]["state"] == "located"
+
+
+def test_name_only_hit_cannot_block_site_search_after_a_directory(run):
+    run.update(first=[HOME, SECOND])
+    run["titles"][SECOND] = "CoastWatch general news"
+    data = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
+    assert run["queries"] == [Q, "site:coastwatch.example " + Q]
+    assert run["reads"] == [HOME, GUIDE] and data["research"]["criteria"][0]["state"] == "located"

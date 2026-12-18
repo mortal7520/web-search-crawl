@@ -291,11 +291,16 @@ class EvidenceGraph:
     def remaining(self) -> list[str]:
         return self.frontier.remaining()
 
-    def named_lead(self) -> str:
-        """A provider hint can steer a retry but cannot support an answer."""
+    def named_lead(self, *, condition=False) -> str:
+        """Prefer a hint for the requested text. A name alone cannot fill a specific gap."""
         name = self.named_subject.casefold()
-        return next((u for u in self.remaining() if name in self.hints.get(u, ())
-                     or self.discovery[u].get("need_hints")), "")
+        fallback = ""
+        for u in self.remaining():
+            if set(self.frontier.conditions).intersection(self.discovery[u].get("need_hints", ())):
+                return u
+            if not condition and not fallback and name in self.hints.get(u, ()):
+                fallback = u
+        return fallback
 
     def linked_evidence(self, missing: set[str]) -> set[str]:
         """A menu destination alone says nothing about the missing text."""
@@ -561,8 +566,12 @@ class EvidenceGraph:
                 if self.frontier.exploring and (alternative := self.frontier.new_host(pending)):
                     take(alternative, "unread_host")
                     break
-                alternative = providers and next((u for u in pending if candidate_key(u) not in self.seen
-                                                 and set(self.discovery[u]["sources"]) - providers), None)
+                # A failed first read leaves no evidence to diversify. Keep
+                # rank, subject to the existing live host-pressure fallback.
+                alternative = None
+                if providers and (self.originals or chosen or self.frontier.exploring):
+                    alternative = next((u for u in pending if candidate_key(u) not in self.seen
+                                        and set(self.discovery[u]["sources"]) - providers), None)
                 first = alternative or url
                 lead = reserved and alternative and self._topic_title(first, pending)
                 if lead:
@@ -627,13 +636,15 @@ class EvidenceGraph:
                 found[term] = match
         # Keep requirements written without the subject (e.g. an alias or
         # translation). A URL or a menu alone cannot make a glossary a source.
-        if self.named_subject and not any(not p.get("link_only") for p in found.values()):
+        if self.named_subject and not any(t in self.frontier.conditions and not p.get("link_only")
+                                          for t, p in found.items()):
             name = self.named_subject.casefold()
             mention = locate_title(text.casefold(), name, exact=True, whole=True)
             if name not in _terms(page.get("title") or "") and (not mention or mention.get("link_only")):
                 self.unmatched.append(requested)
                 return
-        self.register_landing(page)
+        if not self.register_landing(page):
+            return
         for term, match in found.items():
             self.conditions[term].append({"url": url, **match})
         if section:
