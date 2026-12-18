@@ -771,9 +771,14 @@ def _public_subject(task: Observation) -> str:
         hosts = {(urlsplit(u).hostname or "").removeprefix("www.") for u in variants}
         if len(hosts) < 2 or not any(" " not in s for s in variants.values()):
             continue
-        name = next((s for s in variants.values() if distinctive_project(s.replace(" ", ""))), "")
-        if name:
-            leads.append(name)
+        # Real mixed case must occur inside a word: joining two ordinary
+        # title-case words must not manufacture a product. Retain the spaced
+        # spelling for matching both forms, regardless of result order.
+        forms = set(variants.values())
+        if not any(distinctive_project(word) for form in forms for word in form.split()):
+            continue
+        if len({s.index(" ") for s in forms if " " in s}) <= 1:
+            leads.append(min(forms, key=lambda s: (" " not in s, s)))
     return leads[0] if len(leads) == 1 else ""
 
 

@@ -211,6 +211,22 @@ def _offer(run: ResearchRun, step: Decision, sres: dict) -> tuple[list[dict], li
         for entry in sres["_pool"]:
             if _in_scope(entry["url"], scope):
                 task.retain(entry, cur_query, ridx, document=plan.document_path(entry["url"]))
+    if step.subject and len(fresh) > 1:
+        # Keep the result ranks intact. A matching root is just a lead,
+        # never a reason to infer ownership or skip the landing check.
+        strength = {r.get("url"): r["rrf_score"] for r in hits if type(r.get("rrf_score")) in (int, float)}
+        best = max(fresh, key=lambda u: strength.get(u, 0))
+        root = urllib.parse.urlsplit(best)
+        labels = (root.hostname or "").split(".")
+        name = step.subject.replace(" ", "").lower()
+        if (strength.get(best, 0) > strength.get(fresh[0], 0) and root.scheme == "https"
+                and root.netloc.lower() == root.hostname
+                and root.path in ("", "/") and not root.query and not root.fragment
+                and labels[:-1] in ([name], ["docs", name], ["www", name])
+                and labels[-1].isascii() and labels[-1].isalpha()):
+            fresh.remove(best)
+            fresh.insert(0, best)
+            task.discovery[best]["selection_reason"] = "native_subject_root"
     task.reconsider()
     return hits, fresh
 
