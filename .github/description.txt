@@ -1,0 +1,1 @@
+Search the web, crawl sites and read PDFs. Trace answers to original passages and revisit the details that change a decision. Python CLI and MCP servers for AI agents.

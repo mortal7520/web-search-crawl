@@ -22,7 +22,7 @@ I want to describe what I’m after in my own words and trust an AI to follow ev
 
 ## Installation
 
-Activate a virtual environment with Python 3.11 or later, then install from source.
+Activate a virtual environment with Python 3.11 or later and install from source.
 
 ```sh
 git clone https://github.com/mortal7520/web-search-crawl.git
@@ -31,40 +31,59 @@ python -m pip install -e .
 wsc-py --version
 ```
 
-The Python package installs `wsc-py` and two MCP servers. You can run the example below without the optional Go launcher, a GPU or a model API key.
+This installs `wsc-py` and both MCP servers. The example below needs an internet connection. It runs without a GPU, a model API key or the optional Go launcher.
 
-## Should I delete a link after one 404?
+## From a broken link to the original passage
 
-Suppose you’re cleaning up a reading list. You know the relevant section of the HTTP standard, but you want to check what it actually says.
+You're cleaning up a reading list and one article returns a 404. **Should you delete the link?**
 
 ```sh
 wsc-py research "RFC 9110 §15.5.5 Is a 404 permanent?" --max-reads 1 --cognition off
 ```
 
-Open `research.anchors[0].excerpt` in the JSON. [RFC 9110 §15.5.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5) leaves the duration of a 404 unspecified. If the server knows the condition is likely permanent, the standard prefers 410.
+Look for this sentence in `research.anchors[0].excerpt`.
 
-**I’d keep the link and flag it for another check.** That’s my decision after reading the passage. With `--cognition off`, the tool verifies the text location and leaves the interpretation to you.
+> A 404 status code does not indicate whether this lack of representation is temporary or permanent…
+>
+> [RFC 9110 §15.5.5 · 404 Not Found](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5)
 
-## Start with what you have
+Read a little further. If the server knows the condition is likely permanent, the standard prefers 410.
 
-| You have | Try |
-|---|---|
-| A project name | `wsc-py research "Local Deep Research" --platform github --max-reads 2` |
-| A public URL | `wsc-py read https://example.org/ --engine http --respect-robots --json` |
-| A phrase in a two-column PDF | `wsc-py doc paper.pdf --find "critical" --page 8 --column right` |
+**I'd keep the link and check again in a few days.** That's my call. The command allows one read and turns off model judgment. The JSON gives you the passage and its position so you can check the reasoning yourself.
 
-Replace `paper.pdf` with your local file. For open searches, send only public queries. To read a fixed set of pages, repeat `--source URL` on a research command. Failed reads count toward `--max-reads`.
+## Try your own material
+
+| What you have | What to run |
+| --- | --- |
+| A project name | `wsc-py search "Local Deep Research" --platform github` |
+| A web page | `wsc-py read https://example.org/ --engine http --respect-robots --json` |
+| A phrase in the right column of a paper | `wsc-py doc paper.pdf --find "critical" --page 8 --column right` |
+
+Replace `paper.pdf` with a local file. Open searches send the query to search providers, so use only public information. To read a fixed set of pages, repeat `--source URL` on a `research` command. Failed reads count toward `--max-reads`.
 
 <details>
-<summary>Keep the original passage for later</summary>
+<summary>Found the page but missed the condition that matters?</summary>
 
-Add `--track new` to a research command and save the returned `tracking.ref`. To reopen it offline, repeat the same question and scope with `--recall REF` in place of `--track new`. For ordinary web pages with an archived body, add `--check-saved "a phrase"` to look for additional wording. An unavailable capture is reported as a gap.
+A task submits another task to its own thread pool and waits for the result. What happens when the pool has just one worker?
+
+```sh
+wsc-py research "Waiting for another task in the same pool" --source https://docs.python.org/3/library/concurrent.futures.html --need "one worker thread" --cognition off
+```
+
+Follow the anchor ID in `research.criteria[0].anchors`. The phrase `worker thread` also appears in the instructions for initializing threads. Adding the number takes you to the [single-worker example in the Python manual](https://docs.python.org/3/library/concurrent.futures.html#threadpoolexecutor). The only worker is waiting, so the second task can never start. I'd move the wait outside the pool.
+
+</details>
+
+<details>
+<summary>Want to revisit the version you read?</summary>
+
+To keep evidence, add `--track new` and save `tracking.ref` from the JSON. Keep the original question, sources and checks, replacing `--track new` with `--recall REF` for offline review. For an archived web page, add `--check-saved "a phrase"` to locate more text. Missing captures are reported explicitly.
 
 </details>
 
 ## MCP integration
 
-Choose the server that fits the job. In a client that accepts `mcpServers`, the following configuration runs both over stdio. Use absolute executable paths if the client can’t see your virtual environment.
+Use either server or both. If your client can't find a command, use its absolute path in the virtual environment.
 
 ```json
 {
@@ -75,11 +94,13 @@ Choose the server that fits the job. In a client that accepts `mcpServers`, the 
 }
 ```
 
-- **Research** · Call `research` for a complete run. In a dedicated stdio session, use `research_start` and `research_step` to let your AI host choose leads and propose claims for checking.
-- **Reading** · Use `crawl_fetch` with `respect_robots=true` or `crawl_batch` for several URLs. Match results by `input_index` and check each row’s `ok`, `error` and `meta.text_quality` before quoting it.
+| Server | Where to start |
+| --- | --- |
+| `agent-reach` | Call `research` for a complete run. In a dedicated stdio session, use `research_start` and `research_step` to let the host AI select leads and check proposals against the text. |
+| `crawl-kit` | Use `crawl_fetch` with `respect_robots=true` for a page or `crawl_batch` for several URLs. Match each row by `input_index` and check `ok`, `error` and `meta.text_quality` before quoting it. |
 
 ## Further reading
 
-[Research examples and offline recall](docs/research-usage.zh-CN.md) · [Research architecture](docs/architecture.zh-CN.md) · [Evaluation](docs/research-evaluation.zh-CN.md) (Chinese)
+[Research and offline recall](docs/research-usage.zh-CN.md) · [Architecture](docs/architecture.zh-CN.md) · [Evaluation](docs/research-evaluation.zh-CN.md) (Chinese)
 
 [Security](SECURITY.md) · [Upstream projects](UPSTREAM-REUSE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)

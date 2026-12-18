@@ -22,7 +22,7 @@
 
 ## 快速安装
 
-准备好 Python 3.11 或更新版本，激活虚拟环境后运行以下命令。
+需要 Python 3.11 或更新版本。在已激活的虚拟环境中运行以下命令。
 
 ```sh
 git clone https://github.com/mortal7520/web-search-crawl.git
@@ -31,40 +31,59 @@ python -m pip install -e .
 wsc-py --version
 ```
 
-安装后就有 `wsc-py` 和两个 MCP 入口。下面的例子无需另外编译 Go 启动器，也用不到显卡或模型密钥。
+安装后即可使用 `wsc-py` 和两个 MCP 服务。下面的例子需要联网，无需显卡、模型密钥或 Go 启动器。
 
-## 收到一次 404，就该删掉这个链接吗？
+## 跟着一条线索读到原文
 
-清理收藏夹时，我不想误删一篇暂时打不开的文章。用一次读取，看看 HTTP 标准究竟怎么说。
+清理收藏夹时，一篇文章返回了 404。**这个链接该删吗？**
 
 ```sh
 wsc-py research "RFC 9110 §15.5.5 收到 404 就该永久删掉这个链接吗？" --max-reads 1 --cognition off --brief
 ```
 
-翻到简报里的「与问题相关的原文」，可以直接核对 [RFC 9110 第 15.5.5 节](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5)。单凭 404 无法判断资源是暂时不可用，还是已经永久消失。如果服务器知道这种情况很可能持续下去，标准更推荐返回 410。
+在简报的「与问题相关的原文」里，留意这一句。
 
-**我会留下链接，标记为待复查。** 这是我读完原文后的选择。加上 `--cognition off`，工具只核对原文位置，把判断留给读者。去掉 `--brief`，可以在 JSON 的 `research.anchors` 里查到原文和位置。
+> 404 本身没有说明资源是暂时不可用，还是已经永久消失。
+>
+> 译自 [RFC 9110 §15.5.5 · 404 Not Found](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5)
 
-## 手头只有一点线索时
+再往下读，标准还说，如果服务器知道这种情况很可能是永久的，更适合返回 410。
 
-| 已有的线索 | 可以从这里开始 |
-|---|---|
-| 记得项目名，想找原仓库 | `wsc-py research "Local Deep Research" --platform github --max-reads 2` |
-| 已经有一个公开网址 | `wsc-py read https://example.org/ --engine http --respect-robots --json` |
-| 记得一句话在双栏论文的右栏 | `wsc-py doc paper.pdf --find "critical" --page 8 --column right` |
+**我会保留链接，过几天再试。** 这是我读完原文后的决定。这次只给工具一次读取机会，关掉了模型判断。去掉 `--brief`，就能在 JSON 的 `research.anchors` 里核对原文和位置。
 
-将 `paper.pdf` 换成本地文件。开放搜索会把检索词交给可用的搜索服务，请只用公开信息。若只想核对手头几页，在 `research` 命令里逐个添加 `--source 网址`。读取失败也会占用 `--max-reads` 额度。
+## 换成你手里的材料
+
+| 手里的线索 | 试一试 |
+| --- | --- |
+| 一个项目名 | `wsc-py search "Local Deep Research" --platform github` |
+| 一篇网页 | `wsc-py read https://example.org/ --engine http --respect-robots --json` |
+| 双栏论文右栏的一句话 | `wsc-py doc paper.pdf --find "critical" --page 8 --column right` |
+
+把 `paper.pdf` 换成本地文件。开放搜索会把检索词发给搜索服务，请只输入可公开的信息。只想读指定页面时，给 `research` 逐个添加 `--source 网址`。读取失败也计入 `--max-reads`。
 
 <details>
-<summary>下次想回到当时读过的那一版</summary>
+<summary>读到整页，还是没找到关键条件？</summary>
 
-研究时加上 `--track new`，记下结果中的 `tracking.ref`。下次保留原问题和来源范围，将 `--track new` 换成 `--recall 编号`，即可离线回看。普通网页如果保存了正文，还可以加 `--check-saved "想找的原话"` 补查。存档缺失时会明确标出。
+假设只有一个工作线程。正在运行的任务又向同一个线程池提交子任务，停下来等它完成。会发生什么？
+
+```sh
+wsc-py research "ThreadPoolExecutor 只有一个线程时为什么会死锁？" --source https://docs.python.org/3/library/concurrent.futures.html --need "one worker thread" --cognition off --brief
+```
+
+看「逐项回查」下的原文。只找 `worker thread` 也会命中线程初始化的说明。加上数量条件，就能找到 [Python 手册里的单线程示例](https://docs.python.org/3/library/concurrent.futures.html#threadpoolexecutor)。唯一的线程正在等待，子任务没有机会开始。我会把等待移到线程池外。
+
+</details>
+
+<details>
+<summary>想过几天再查当时读到的那一版？</summary>
+
+把上例的 `--brief` 换成 `--track new`，从 JSON 记下 `tracking.ref`。回查时保留原问题、来源和检查条件，将 `--track new` 换成 `--recall 编号`。如果已存有普通网页正文，可再加 `--check-saved "原文短语"` 离线补查。缺失的存档会单独标明。
 
 </details>
 
 ## MCP 接入
 
-按需要选用其中一个入口即可。下面是支持 `mcpServers` 的客户端同时接入两个 stdio 服务的写法。若客户端找不到虚拟环境里的程序，把命令名换成对应的绝对路径。
+按任务选用其中一个服务，也可以同时使用。客户端如果找不到命令，请填入虚拟环境中可执行文件的完整路径。
 
 ```json
 {
@@ -75,8 +94,10 @@ wsc-py research "RFC 9110 §15.5.5 收到 404 就该永久删掉这个链接吗�
 }
 ```
 
-- **想查清一个问题** · 用 `research` 跑完全程。也可以在独立 stdio 会话中调用 `research_start` 和 `research_step`，让宿主 AI 选择线索、提出判断，再回到原文核对。
-- **想读一批材料** · 单页用 `crawl_fetch` 并设置 `respect_robots=true`。批量用 `crawl_batch`，按 `input_index` 对回每个输入。引用前逐条检查 `ok`、`error` 和 `meta.text_quality`。
+| 服务 | 从哪里开始 |
+| --- | --- |
+| `agent-reach` | 用 `research` 查一个问题。独立 stdio 会话还可以用 `research_start`、`research_step` 让宿主 AI 选择线索，逐步核对原文。 |
+| `crawl-kit` | 读单页用 `crawl_fetch` 并设置 `respect_robots=true`。读一组网址用 `crawl_batch`，按 `input_index` 对回每一项，引用前检查 `ok`、`error` 和 `meta.text_quality`。 |
 
 ## 继续读
 
