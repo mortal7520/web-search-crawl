@@ -43,6 +43,7 @@ from wsc.search.providers import (
     search_arxiv,
     search_ddgs,
     search_github,
+    search_public_repositories,
     search_mcporter,
     search_openserp,
     search_platform_cli,
@@ -64,9 +65,11 @@ _PAPER_INTENT_RE = re.compile(
 
 
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
-    version = "v11" if plat == "github" else "v10" if "directory" in engines else "v6"
+    version = "v10" if "directory" in engines else "v6"
     if "research_pool" in engines:
         version = "v13"
+    if plat == "github":
+        version = "v14"
     raw = f"{version}|reports2|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -150,7 +153,12 @@ def federated_search(
         rows = ProviderRows(state="skipped") if canon in skip_sources else search_platform_cli(canon, q, limit)
         raw = scoped(rows, dom if canon == "github" else "")
         reports[canon] = _source_report(rows, raw)
-        if not raw:
+        if (canon == "github" and reports[canon]["state"] == "login_required"
+                and "github:public" not in skip_sources):
+            rows = search_public_repositories(q, limit)
+            raw = scoped(rows, dom)
+            reports["github:public"] = _source_report(rows, raw)
+        if not raw and reports.get("github:public", {}).get("state") != "restricted":
             site_q = f"site:{dom} {q}" if dom else q
             rows = ProviderRows(state="skipped") if "ddgs" in skip_sources else search_ddgs(site_q, limit)
             raw = scoped(rows, dom)
@@ -165,7 +173,7 @@ def federated_search(
         res = {"ok": True, "query": q, "platform": canon, "source_reports": reports,
                "reranker": rr, "count": len(ranked), "results": ranked}
         if _research_pool:
-            _retain_candidates(res, {"ddgs" if "ddgs" in reports else canon: raw}, deduped)
+            _retain_candidates(res, {next(reversed(reports)): raw}, deduped)
         if use_disk_cache and ranked:
             set_search_cache(ckey, res, ttl=cache_ttl)
         return res
@@ -489,6 +497,9 @@ def _discover(plan: ResearchPlan, step: Decision, *, fresh: bool) -> dict:
         blocked = {name for log in plan.task.rounds if not log.get("cached")
                    for name, report in log.get("source_reports", {}).items()
                    if report["state"] in {"unavailable", "restricted"}}
+        # The anonymous catalog is only for an explicit first-round GitHub search.
+        if step.action == "project_index" or (plan.task.platform == "github" and step.action != "discover"):
+            blocked.add("github:public")
         if step.action == "project_index":
             blocked.add("ddgs")  # Generic web results cannot identify forks in this specialist slot.
         if blocked:

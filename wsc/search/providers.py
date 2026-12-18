@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import sys
@@ -411,6 +412,9 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
             cmd = [exe, "search", "repos", "--limit", str(count), "--json",
                    "fullName,url,description,stargazersCount,isFork", *extra, "--", *(words or terms)]
             rc, out_b, _ = run_cmd(cmd, timeout=remaining, cancel_event=cancel_event)
+            if rc == 4 and not extra and source == "gh_cli":
+                # gh reports a missing local login before issuing a search.
+                return ProviderRows(state="login_required")
             if rc != 0:
                 return ProviderRows(state="failed")
             hits = json.loads(out_b.decode("utf-8", "replace"))
@@ -429,7 +433,7 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
         primary = search()
     except Exception as exc:
         return ProviderRows.failure(exc)
-    if (source != "gh_cli" or limit <= 0 or primary.state in {"skipped", "failed", "restricted", "timeout"} or any(
+    if (source != "gh_cli" or limit <= 0 or primary.state in {"skipped", "failed", "restricted", "timeout", "login_required"} or any(
             t in {"AND", "OR", "NOT"} or not re.fullmatch(r"\w[\w.\-]*", t) for t in terms) or '"' in query):
         return primary
 
@@ -476,6 +480,58 @@ def search_github(query: str, limit: int, cancel_event: threading.Event | None =
     result = ProviderRows(list(merged.values())[:limit]) if merged else primary
     result.lookups = lookups
     return result
+
+
+def search_public_repositories(query: str, limit: int) -> ProviderRows:
+    """One exact public catalog request, with no credentials or readme expansion."""
+    if (limit <= 0 or "GH_HOST" in os.environ or len(query) > 256 or scrub_credentials(query) != query
+            or not re.fullmatch(r"\w[\w.-]*(?: +\w[\w.-]*)*", query)):
+        return ProviderRows(state="skipped")
+    from wsc.fetch.router import fetch
+
+    count = min(limit, 100)
+    url = "https://api.github.com/search/repositories?" + urllib.parse.urlencode({"q": query, "per_page": count})
+    try:
+        page = fetch(url, engine="http", exact_url=True, respect_robots=True, timeout=9,
+                     archive=False, use_cache=False,
+                     headers={"Accept": "application/vnd.github+json", "User-Agent": "WebSearchCrawl/4.2"})
+        if page.status in (401, 403, 429, 451):
+            return ProviderRows(state="restricted")
+        if page.status != 200 or not page.ok() or page.meta.get("final_url") != url:
+            return ProviderRows(state="failed")
+        data = json.loads(page.markdown)
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            return ProviderRows(state="failed")
+    except Exception as exc:
+        return ProviderRows.failure(exc)
+
+    rows, forks = [], set()
+    for item in data["items"][:count]:
+        if (not isinstance(item, dict) or item.get("private") is not False or type(item.get("fork")) is not bool
+                or item.get("visibility", "public") != "public"):
+            continue
+        name = item.get("full_name")
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][\w-]{0,38}/(?!\.{1,2}$)[\w.-]{1,100}", name, re.ASCII)
+                or item.get("html_url") != "https://github.com/" + name):
+            continue
+        description = item.get("description")
+        rows.append({"title": name, "url": item["html_url"],
+                     "snippet": scrub_credentials(description) if isinstance(description, str) else ""})
+        if item["fork"]:
+            forks.add(item["html_url"])
+    results = clean_rows(rows, query=query, source="github:public", platform="github")
+    hint = repository_hint(query.split(), results)
+    for row in results:
+        if row["url"] in forks:
+            row["is_fork"] = True
+        if hint and repository_matches(row["url"], hint):
+            row.update(repository_hint=hint, repo_match="name")
+    if not rows and data["items"]:
+        return ProviderRows(state="filtered", filtered=len(data["items"]))
+    results.filtered += len(data["items"]) - len(rows)
+    if data.get("incomplete_results"):
+        results.lookups = [dict(scope="query", state="incomplete", hits=len(results))]
+    return results
 
 
 def cross_script_context(name: str, terms: list[str]) -> bool:

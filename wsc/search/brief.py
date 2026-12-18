@@ -666,6 +666,7 @@ def _search_limits(result, evidence, citations):
     if empty or any(c["state"] != "located" for c in result.get("research", {}).get("criteria", ())):
         reasons = {"restricted": "访问受限", "failed": "调用失败", "filtered": "候选被过滤",
                    "invalid_response": "返回格式无法识别", "unavailable": "当前不可用",
+                   "login_required": "本机 GitHub CLI 未登录",
                    "empty": "返回空列表", "off_scope": "均在限定范围外", "timeout": "超时",
                    "pending": "提前收束时尚未返回", "deadline": "到时尚未返回", "skipped": "本轮跳过",
                    "usable": "有候选但未入选"}
