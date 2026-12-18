@@ -112,3 +112,11 @@ def test_earlier_of_two_equally_rich_alternatives(monkeypatch):
     later = "A prefix is separated by a page boundary."
     d, _ = run(monkeypatch, "\n\n".join((OPENING, RULE, later)), ["page boundary", *NEEDS])
     assert d["prefix"] == [RULE, OPENING]
+
+
+def test_short_phrase_is_a_separate_check_when_the_other_word_only_looks_similar(monkeypatch):
+    first = "The front port is disabled."
+    later = "An export over TLS uses the secure port."
+    d, _ = run(monkeypatch, first + "\n\n" + later, ["port", "export", "TLS"])
+    assert d["port"] == [later, first]
+    assert d["export"] == d["TLS"] == [later]

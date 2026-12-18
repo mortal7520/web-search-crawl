@@ -62,7 +62,7 @@ wsc research "site:sqlite.org SQLite WAL network filesystem" --need "same host" 
 wsc research "网页标注同时匹配多处怎么办" --source "https://www.w3.org/TR/annotation-model/" --need "prefix" --need "multiple matching text sequences" --max-reads 1 --cognition off --brief
 ```
 
-已经定位的完整正文段落若同时覆盖多个核查项，逐项回查优先显示这一处。同一段里相互包含的短语按较长的计算，同等覆盖按文中顺序。分散的条件仍各自引用。去掉 `--brief`，按 `research.criteria[].anchors` 查看保留的其他位置。这只给已选中的段落排序，不列举全书每次出现的地方，也不证明两个条件在逻辑上能同时成立。
+已经定位的完整正文段落若同时覆盖多个核查项，逐项回查优先显示这一处。同段中短语若已作为完整词组包含在长短语里，按较长的计算。`port` 和 `export` 是两个不同的词。同等覆盖按文中顺序。分散的条件仍各自引用。去掉 `--brief`，按 `research.criteria[].anchors` 查看保留的其他位置。这只给已选中的段落排序，不列举全书每次出现的地方，也不证明两个条件在逻辑上能同时成立。
 
 ### 一键执行与宿主协作
 

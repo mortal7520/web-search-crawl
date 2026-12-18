@@ -199,7 +199,8 @@ def locate_conditions(text: str, terms, body_start: int) -> dict[str, dict]:
                  and term in raw and locate_title(raw, term, exact=True, whole=True)]
         # Count distinct phrases, not the words already inside a longer check.
         checks = [owner, *peers]
-        distinct = [t for t in checks if not any(t != u and t in u for u in checks)]
+        distinct = [t for t in checks if not any(
+            t != u and t in u and locate_title(u, t, exact=True, whole=True) for u in checks)]
         if len(distinct) < 2:
             continue
         score = (-len(distinct), point["start"])
