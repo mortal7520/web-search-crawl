@@ -180,11 +180,30 @@ def _comparison_lines(data: dict) -> list[str]:
     return lines
 
 
+def _saved_lines(inspection):
+    state = inspection["state"]
+    if state != "checked":
+        reason = {"limited_scope": "这份记录只允许回看原先的核验范围", "budget": "读取额度已用完",
+                  "not_archived": "记录没有可回查的正文引用", "unavailable": "存档正文不可用",
+                  "digest_mismatch": "正文与当时的摘要不符"}
+        return ["  未查正文  " + reason[state]]
+    lines = []
+    for point in inspection["anchors"]:
+        label = "仅链接文字" if point["role"] == "link_label" else "已定位"
+        terms = "、".join(map(_clean, point["terms"]))
+        lines.append(f"  {label}  {terms}  字符 {point['start']}–{point['end']}  {_clean(point['excerpt'])}")
+    if terms := inspection["unlocated"]:
+        lines.append("  未定位到可展示的原文  " + "、".join(map(_clean, terms)))
+    return lines
+
+
 def _history_lines(record: dict) -> list[str]:
     if record.get("error"):
         return ["本次追查未保存，旧记录仍可使用。"]
     mode = "离线回看" if record.get("recalled") else "本次追查"
     lines = [f"{mode}  {record['time']}", f"记录编号  {record['ref']}"]
+    if info := record.get("inspection"):
+        lines.append(f"本地查词  已查 {info['checked']}/{info['total']} 份存档正文，未联网，含义待核。")
     if record.get("previous"):
         lines.append(f"上次编号  {record['previous']}")
     if current := record.get("outcome"):
@@ -231,6 +250,8 @@ def _history_lines(record: dict) -> list[str]:
     for item in record["changes"]:
         state = item["state"]
         lines.append(f"{labels[state]}  {_clean((item['after'] or item['before'])['url'])}")
+        if scan := item.get("inspection"):
+            lines.extend(_saved_lines(scan))
         if state in {"baseline", "same"}:
             continue
         if item.get("new_general_condition"):
@@ -834,7 +855,8 @@ def render_brief(result: dict[str, Any]) -> str:
     if "evidence" not in result:
         if "paper_lookup" in result:
             return _HALTS["unresolved_title"] + " " + _clean(result["error"])
-        errors = {"invalid_body_requirement": "无法辨认要求的正文片段，请用引号逐段标明。",
+        errors = {"saved_check_requires_recall": "请提供原任务的记录编号和本地查词条件。",
+                  "invalid_body_requirement": "无法辨认要求的正文片段，请用引号逐段标明。",
                   "conflicting_body_requirement": "无法同时验证指定对象与正文限制，未执行。",
                   "invalid_site_scope": "未能确定唯一的限定域名，未开始检索。",
                   "invalid_read_limit": "未能确认任务和总页数，未开始检索。",

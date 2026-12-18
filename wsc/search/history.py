@@ -10,7 +10,8 @@ from wsc.kernel.archive import read_markdown_blob, store_markdown_blob
 from wsc.kernel.config import ARCHIVE_DIR
 from wsc.kernel.net_guard import scrub_credentials
 from wsc.kernel.registry import is_module_enabled
-from wsc.search.evidence import iter_points as _points
+from wsc.search.cognition import UNVERIFIED
+from wsc.search.evidence import iter_points as _points, saved_matches
 
 _ROOT = ARCHIVE_DIR / "research"
 
@@ -158,9 +159,39 @@ def record(binding, previous, originals, evidence, result=None):
             "basis": snapshot["basis"], "recheck": snapshot["recheck"]}
 
 
-def recalled(ref, snapshot):
-    return {"ref": ref, "previous": snapshot["previous"], "time": snapshot["time"],
-            "outcome": snapshot.get("outcome"),
-            "gaps": snapshot["gaps"], "recalled": True,
-            "basis": snapshot.get("basis", []), "recheck": snapshot.get("recheck", []),
-            "changes": [{"state": "saved", "after": row} for row in snapshot["pages"].values()]}
+def _inspect(page, row_id, terms, citation):
+    digest, ref = page["sha256"], page.get("archive_ref")
+    if not ref or ref != digest[:16] or _digest(page["url"]) != row_id:
+        return {"state": "not_archived"}
+    body = read_markdown_blob(ref)
+    if not body:
+        return {"state": "unavailable"}
+    if _digest(body) != digest:
+        return {"state": "digest_mismatch"}
+    return saved_matches(body, terms, citation)
+
+
+def recalled(ref, snapshot, *, terms=(), budget=0):
+    report = {"ref": ref, "previous": snapshot["previous"], "time": snapshot["time"],
+              "outcome": snapshot.get("outcome"),
+              "gaps": snapshot["gaps"], "recalled": True,
+              "basis": snapshot.get("basis", []), "recheck": snapshot.get("recheck", []),
+              "changes": [{"state": "saved", "after": row} for row in snapshot["pages"].values()]}
+    if not terms:
+        return report
+    # Keep pinned or specialised scopes limited to their original passages.
+    allowed = (report["outcome"] or {}).get("required") in {"relevant_passages", "supplied_sources"}
+    checked = 0
+    for i, (row_id, change) in enumerate(zip(snapshot["pages"], report["changes"]), 1):
+        if not allowed:
+            result = {"state": "limited_scope"}
+        elif i > budget:
+            result = {"state": "budget"}
+        else:
+            result = _inspect(change["after"], row_id, terms, i)
+        change["inspection"] = result
+        checked += result["state"] == "checked"
+    total = len(report["changes"])
+    report["inspection"] = dict(terms=list(terms), checked=checked, total=total, entailment=UNVERIFIED,
+                                state="unavailable" if not checked else "partial" if checked < total else "complete")
+    return report

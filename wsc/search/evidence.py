@@ -8,14 +8,14 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from wsc.kernel.net_guard import scrub_credentials
-from wsc.search.aliases import locate_title
+from wsc.search.aliases import locate_conditions, locate_title
 from wsc.search.brief import passage
 from wsc.search.cognition import Cognition, ProposedClaim, UNVERIFIED
 from wsc.search.comparison import compare_full_pair, source_relations
 from wsc.search.criteria import literal_spans
 from wsc.search.decisions import check_contrasts, grounded_connection, matrix
 from wsc.search.providers import _domain
-from wsc.search.sections import label_span, pdf_reading
+from wsc.search.sections import label_span, main_heading, pdf_reading
 
 if TYPE_CHECKING:
     from wsc.search.observation import EvidenceGraph
@@ -77,6 +77,25 @@ def _anchor(page, point, citation, role):
     return dict(citation=citation, start=start, end=end, excerpt=raw,
                 role="link_label" if point.get("link_only") or label_span(body, start, end) else role,
                 coordinate="extracted_text", anchor_verified=True)
+
+
+def saved_matches(body, terms, citation):
+    """Group the same literal spans as a live read, without asking for a verdict."""
+    head = main_heading(body)
+    points = locate_conditions(body, terms, head["end"] if head else 0)
+    anchors, located = {}, set()
+    for term, point in points.items():
+        item = _anchor({"markdown": body}, point, citation, "criterion")
+        if not item:
+            continue
+        pos = (item["start"], item["end"])
+        hit = anchors.setdefault(pos, dict(**item, terms=[]))
+        for label in (term, *point.get("also", ())):
+            if label not in hit["terms"]:
+                hit["terms"].append(label)
+                located.add(label)
+    return dict(state="checked", anchors=list(anchors.values()),
+                unlocated=[term for term in terms if term not in located])
 
 
 def _pdf_points(pdf):

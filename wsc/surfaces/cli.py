@@ -96,6 +96,8 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--brief", action="store_true", help="Read source passages, alternate titles and gaps (v2)")
     pr.add_argument("--track", metavar="new|REF", help="Save local evidence or compare against REF (v2)")
     pr.add_argument("--recall", metavar="REF", help="Read saved evidence offline with the same question and scope")
+    pr.add_argument("--check-saved", action="append", metavar="TEXT",
+                    help="Locate another phrase in saved text with --recall only (offline, repeat up to 8 times)")
 
     pd = sub.add_parser("doc", help="Convert PDF/Image/Office/Media via pdf_oxide / RTX GPU OCR / isolated Docling / markitdown / yt-dlp")
     pd.add_argument("target")
@@ -279,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
         res = research_result(args.query, find=args.find, column=args.column,
                             limit=args.limit, rounds=args.rounds, max_fetch=args.max_fetch, schema_version=args.schema_version,
                             target=args.target, platform=args.platform, sources=args.sources,
-                            track=args.track, recall=args.recall, purpose=args.purpose,
+                            track=args.track, recall=args.recall, check_saved=args.check_saved, purpose=args.purpose,
                             needs=args.needs, angles=args.angles, max_reads=args.max_reads, cognition=cli_cognition(args.cognition))
         if args.brief:
             print(render_brief(res))

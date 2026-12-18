@@ -526,6 +526,7 @@ def deep_research(
     sources: list[str] | None = None,
     track: str | None = None,
     recall: str | None = None,
+    check_saved: list[str] | None = None,
     find: str | None = None,
     column: str = "full",
     paper_reader: Callable | None = None,
@@ -543,9 +544,12 @@ def deep_research(
         return {"ok": False, "error": "invalid_read_limit", "schema_version": schema_version}
     if purpose is not None and purpose not in PURPOSES:
         return {"ok": False, "error": "invalid_purpose", "schema_version": schema_version}
-    if needs is not None and (not isinstance(needs, list) or len(needs) > 8 or not all(
-            valid_text(n, 160) and n.isprintable() for n in needs)):
-        return {"ok": False, "error": "invalid_criteria", "schema_version": schema_version}
+    if check_saved is not None and (not recall or not check_saved):
+        return {"ok": False, "error": "saved_check_requires_recall", "schema_version": schema_version}
+    for phrases in (needs, check_saved):
+        if phrases is not None and (not isinstance(phrases, list) or len(phrases) > 8 or not all(
+                valid_text(n, 160) and n.isprintable() for n in phrases)):
+            return {"ok": False, "error": "invalid_criteria", "schema_version": schema_version}
     if angles is not None and (not isinstance(angles, list) or len(angles) > 2 or not all(
             valid_text(a, 96) and a.isprintable() and all(w.upper() not in {"AND", "OR", "NOT"}
             and re.fullmatch(r"\w[\w-]*", w) for w in a.split()) for a in angles)):
@@ -671,10 +675,12 @@ def deep_research(
                           required_text=required_text, symbol=symbol, needs=requested, user_needs=requested, angles=public,
                           manual=ManualEntry.parse(subject) if (int(schema_version) > 1 and not terms and not target
                                   and platform in {"web", "supplied"} and not find and not version) else None)
-    return _execute(req, paper_reader, cognition or Cognition(), purpose)
+    saved_terms = tuple(dict.fromkeys(n.strip() for n in check_saved or ()))
+    return _execute(req, paper_reader, cognition or Cognition(), purpose, saved_terms=saved_terms)
 
 
-def _execute(req: ResearchRequest, paper_reader: Callable | None, cognition: Cognition, purpose: str | None):
+def _execute(req: ResearchRequest, paper_reader: Callable | None, cognition: Cognition, purpose: str | None,
+             *, saved_terms=()):
     binding = previous = None
     track, recall = req.track, req.recall
     if track is not None or recall is not None:
@@ -691,7 +697,8 @@ def _execute(req: ResearchRequest, paper_reader: Callable | None, cognition: Cog
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc) if type(exc) is ValueError else "unavailable_receipt"}
         if recall:
-            return {"ok": True, "query": req.question, "schema_version": 2, "tracking": history.recalled(recall, previous)}
+            saved = history.recalled(recall, previous, terms=saved_terms, budget=min(req.budget, req.limit))
+            return {"ok": True, "query": req.question, "schema_version": 2, "tracking": saved}
 
     def session():
         scoped = req
