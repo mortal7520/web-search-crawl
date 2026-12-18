@@ -124,6 +124,7 @@ def test_never_reinterpret_explicit_scope_or_increase_allowance(run, kind):
         opts["max_reads"] = 0
     else:
         opts.pop("needs")
+        q = "how to survey tides"
     data = json.loads(research(q, **opts))
     assert run["reads"] == ([] if kind == "no_budget" else [WORD])
     assert run["queries"] == ([] if kind == "supplied" else [q])
@@ -179,3 +180,24 @@ def test_name_only_hit_cannot_block_site_search_after_a_directory(run):
     data = json.loads(research(Q, needs=[TERM], max_reads=2, rounds=2))
     assert run["queries"] == [Q, "site:coastwatch.example " + Q]
     assert run["reads"] == [HOME, GUIDE] and data["research"]["criteria"][0]["state"] == "located"
+
+@pytest.mark.parametrize("weak", ["How to use the word with in a sentence.", "A visitor survey on the shop floor."])
+@pytest.mark.parametrize("limit", [1, 2])
+def test_plain_named_research_needs_more_than_one_common_word(run, weak, limit):
+    run["pages"][WORD] = weak
+    data = json.loads(research(Q, max_reads=limit, rounds=1))
+    assert run["reads"] == run["first"][:limit] and not data["citations"]
+    assert data["evidence"]["unmatched_reads"] == run["reads"]
+    assert not data["ok"] and data["error"] == "topic_unverified"
+
+
+@pytest.mark.parametrize("body", [
+    "The survey of tides is available under the coastal observatory's old name.",
+    "观测站使用CoastWatch收集数据，测量前需校准。",
+    "Gebruik de CoastWatch toepassing voor deze gegevens.",
+])
+def test_plain_research_keeps_the_subject_across_scripts_or_two_related_cues(run, body):
+    run["pages"][WORD] = body
+    data = json.loads(research(Q, max_reads=1, rounds=1))
+    assert data["citations"][0]["url"] == WORD
+    assert data["research"]["entailment"] == "unverified_without_model"

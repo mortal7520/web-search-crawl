@@ -155,27 +155,27 @@ class ResearchPlan:
     def check_topic(self, step: Decision, fresh, result):
         """If all previews missed every cue, test one body before committing the rest."""
         t, req = self.task, self.request
-        if (not t.rounds and step.action == "discover" and req.platform == "web"
-                and req.purpose == "locate" and req.user_needs and not req.sites
-                and self.allows_suggestions(step) and not (self.work or t.catalogue or t.subjects or t.publishers or t.focus)):
-            name = web_project_name(t.question.split())
-            if name.isalpha():
-                # An explicit checklist asks for text. Do not redirect it to
-                # the repository index just because all previews are weak.
-                t.named_subject = name
+        if (t.rounds or step.action != "discover" or req.platform != "web" or req.sites
+                or self.work or t.catalogue or t.publishers or t.subjects or t.focus
+                or not self.allows_suggestions(step)):
+            return
+        name = web_project_name(t.question.split())
+        if not name.isalpha():
+            return
+        if req.purpose == "locate" and (req.user_needs or len(t.topic) >= 2):
+            t.named_subject = name
+            if req.user_needs:
+                # An explicit checklist asks for text. Weak previews alone
+                # are not a reason to switch to the repository index.
                 return
-        if (t.rounds or step.action != "discover" or req.rounds < 2 or req.platform != "web"
-                or req.sites or self.work or t.catalogue or t.publishers or t.subjects or t.focus
-                or not self.allow_directory or not self.allows_suggestions(step)
-                or req.read_ceiling == 1 or not step.read_limit
+        if (req.rounds < 2 or not self.allow_directory or req.read_ceiling == 1 or not step.read_limit
                 or len(t.topic) < 2 or len(set(fresh)) < 2 or t.targets or t.records
                 or any(url not in t.previews or t.hints.get(url) for url in fresh)):
             return
         channels = set(result.get("source_reports") or ()) | set(result.get("pending_sources") or ())
-        if not channels.intersection({"firstparty:github", "github"}):
-            name = web_project_name(t.question.split())
-            if name.isalpha() and not any(name.casefold() in u.casefold() for u in fresh):
-                t.frontier.project_probe = name
+        if (not channels.intersection({"firstparty:github", "github"})
+                and not any(name.casefold() in u.casefold() for u in fresh)):
+            t.frontier.project_probe = name
 
     def _named_retry(self, cap: int) -> Decision | None:
         """Use an already indexed lead first. Never query a checklist or follow a menu URL."""
