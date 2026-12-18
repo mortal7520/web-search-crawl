@@ -137,6 +137,21 @@ wsc research "WAL" --source "https://sqlite.org/wal.html" --need "same host" --r
 
 `tracking.basis` 保存条件和判断引用的原句、位置、来源、提取摘要及获知时间。它不保存自由撰写的决策理由。将 `D1` 等判断编号与当次输出一同保留。可在有依据的主张上给出 `effective_period`，仅接受在引文中唯一出现的适用期原句，含义仍需核对。观察时间不能替代生效时间。后续的新发现按组替代旧判断，原收据仍可回看。遇到读取失败或本轮没有新判断时，沿用旧依据。`tracking.recheck` 将正文未变、原句仍在但上下文变更、原句未找到和未能重新读取分开。后面三种均提醒复核，不能自动推翻旧判断。存证仅限显式开启的任务，默认不安排后台追踪。
 
+#### 在已存材料里追加查词
+
+有时先前的原文仍在，只是摘录没有命中新条件。保留原来的问题、平台、来源、`--need` 和 `--angle`，在 `--recall` 后用 `--check-saved` 查当时的正文。最多 8 条，每条最长 160 个字符，区分大小写。
+
+```shell
+wsc research "工具选型" --source "https://exa.ai/docs/websets/quickstart" --source "https://docs.parallel.ai/findall-api/findall-quickstart" --track new --cognition off
+wsc research "工具选型" --source "https://exa.ai/docs/websets/quickstart" --source "https://docs.parallel.ai/findall-api/findall-quickstart" --recall RECEIPT_ID --check-saved "criteria" --check-saved "basis" --brief
+```
+
+第一条会联网。把第二条的 `RECEIPT_ID` 换成第一条的 `tracking.ref`。命令行的 `--check-saved` 和专用 stdio 的 `research` 参数 `check_saved` 都只查本地，不调用模型，不刷新网页或重写原收据。普通网页、公开仓库研究与普通指定来源可查归档正文。版本、手册、精确目标等专门核验和范围信息不足的旧记录仍只回看原证据。
+
+`tracking.inspection` 给出实际查过的页数和总页数。`complete` 仅表示存证里的每一份正文都已检查。命中、链接文字和未定位的词，分别看 `tracking.changes[].inspection` 中的 `anchors`、锚点的 `role` 和 `unlocated`。每个锚点的 `citation` 是本次回看来源从 1 开始的序号，按同项 `after.url` 与 `after.sha256` 回查。原文位置从零开始，右端不含。没有可展示的原句时不能推断原件没有此条件，找到字面也不能确认含义。
+
+本地查词只用一轮，沿用本次 `--limit`、`--max-fetch` 与总读取上限，额度耗尽的来源标为 `budget`。未归档、原文不可用、正文摘要变化与范围限制均保留原因，不会触发网络补读。
+
 ## 如何读结果
 
 ### 从外文题名追查同名记录
