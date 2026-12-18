@@ -567,10 +567,10 @@ class EvidenceGraph:
                 if self.frontier.exploring and (alternative := self.frontier.new_host(pending)):
                     take(alternative, "unread_host")
                     break
-                # A failed first read leaves no evidence to diversify. Keep
-                # rank, subject to the existing live host-pressure fallback.
+                # After failure, protect a ranked topic lead. Without a cue,
+                # another provider still gives an independent route to try.
                 alternative = None
-                if providers and (self.originals or chosen or self.frontier.exploring):
+                if providers and (self.originals or chosen or self.frontier.exploring or not self.hints.get(url)):
                     alternative = next((u for u in pending if candidate_key(u) not in self.seen
                                         and set(self.discovery[u]["sources"]) - providers), None)
                 first = alternative or url
