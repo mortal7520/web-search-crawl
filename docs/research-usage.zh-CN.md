@@ -16,6 +16,16 @@ wsc research "marimo" --platform github --max-fetch 1 --rounds 2 --max-reads 2
 - 不加 `--brief` 可取得原有 JSON 和新增的 `research`。用 `anchors[].citation` 对齐 `artifacts[].citation` 及 `citations[].index`。网页偏移按该版提取文本从零计数，右端不含。先核 `text_sha256` 再切片。预览最多 6000 个字符，不能据此判定原文缺失。
 - `research.cognition.steps` 列出各步采用或跳过的渠道。确定性模式只核位置和直接属性，`entailment=unverified_without_model`。语义判词按主张记录。应用条件、冲突和推断单列。没有可信的额外发现时 `findings` 为空。
 
+### 只知道项目名，怎样查公开仓库
+
+```shell
+wsc research "Local Deep Research" --platform github --purpose locate --limit 6 --rounds 2 --max-reads 4 --cognition off
+```
+
+查看 `rounds[0].source_reports`。本机可用的 `gh` 优先。当它要求登录（`github.state=login_required`），明确选择 GitHub 的普通关键词查询可在首轮访问一次 [GitHub 公开仓库目录](https://docs.github.com/en/rest/search/search#search-repositories)。这次请求向 GitHub 发送查询词和候选条数，不带账号凭据。设置了 `GH_HOST`、使用站点限定或 `owner/repo` 等写法时跳过该请求。网页模式自动转查仓库也不会触发它。
+
+公开目录的状态单列在 `github:public`，其中 `empty` 表示未返回条目，`restricted` 表示本次请求受限。目录查询不占正文读取次数。仓库名匹配和分叉信息只帮助选读。同名项目、空壳仓库和复刻项目都可能上榜，需打开正文，回到原仓库核实作者、代码、许可和依赖。
+
 ### 为什么不同渠道收到的词序会不同
 
 普通研究问题包含一个可辨认的英文项目名时，例如 `how to reconcile datasets in OpenRefine`，原问题交给 DDGS，OpenSERP 的 Bing 路线可以把项目名放在开头。只在已启用两路、允许发现原件、至少取两条候选、不带站点或检索运算符、由 3 至 10 个英文单词组成时采用。识别不确定时保留原词序。此变化不增加检索请求和阅读预算。
