@@ -66,7 +66,7 @@ _PAPER_INTENT_RE = re.compile(
 def _cache_key(q: str, plat: str, limit: int, engines: tuple[str, ...]) -> str:
     version = "v11" if plat == "github" else "v10" if "directory" in engines else "v6"
     if "research_pool" in engines:
-        version = "v12"
+        version = "v13"
     raw = f"{version}|reports1|{q}|{plat}|{int(limit)}|{','.join(engines)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -186,17 +186,22 @@ def federated_search(
         task_map["mcporter:open-websearch"] = lambda: search_mcporter(q, limit, "open-websearch.search", cancel_event=cancel_ev)
     if "exa" in engines:
         task_map["mcporter:exa"] = lambda: search_mcporter(q, limit, "exa.web_search_exa", cancel_event=cancel_ev)
+    project = auxiliary = ""
+    terms = q.split()
+    if "firstparty" in engines and _research_pool and limit >= 2 and not sites and not index:
+        project = web_project_name(terms)
+    alternate = q
     if "openserp" in engines:
-        # Use one existing OpenSERP route, not a second copy of the same query.
+        # Vary only one existing route. DDGS keeps the original question.
+        # Keep explicit syntax and names outside Bing's ten-term window intact.
+        if (project and project.isalpha() and q.isascii() and 3 <= len(terms) <= 10
+                and project != terms[0] and "ddgs" in task_map and "ddgs" not in skip_sources):
+            alternate = " ".join([project, *(w for w in terms if w != project)])
         engine = "baidu" if re.search(r"[\u3400-\u9fff]", q) else "bing"
-        task_map["openserp"] = lambda: search_openserp(q, depth, engine=engine, cancel_event=cancel_ev)
+        task_map["openserp"] = lambda: search_openserp(alternate, depth, engine=engine, cancel_event=cancel_ev)
     if "tailnet" in engines:
         task_map["tailnet"] = lambda: search_tailnet_searxng(q, limit)
-    project = auxiliary = ""
     if "firstparty" in engines:
-        terms = q.split()
-        if _research_pool and limit >= 2 and not sites and not index:
-            project = web_project_name(terms)
         if _CODE_INTENT_RE.search(q) and (not sites or matches_site("github.com", sites)):
             task_map["firstparty:github"] = lambda: search_github(q, min(limit, 6), cancel_event=cancel_ev, source="firstparty:github")
         elif project.isalpha() and cross_script_context(project, terms):
@@ -224,6 +229,8 @@ def federated_search(
 
     grouped, deduped, pending_sources, stop = _collect(task_map, ordered_names, sites, bucket, limit, cancel_ev,
                                                      reports=reports, auxiliary=auxiliary)
+    if alternate != q and "openserp" in task_map:
+        reports["openserp"]["query_order"] = "name_first"
     ranked, rr = rerank(q, deduped, top_k=limit)
     ranked = preserve_title(q, deduped, ranked)
     if _research_pool and not sites and not index and len(q.split()) > 1:

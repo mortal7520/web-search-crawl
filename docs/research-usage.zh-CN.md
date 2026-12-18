@@ -16,6 +16,12 @@ wsc research "marimo" --platform github --max-fetch 1 --rounds 2 --max-reads 2
 - 不加 `--brief` 可取得原有 JSON 和新增的 `research`。用 `anchors[].citation` 对齐 `artifacts[].citation` 及 `citations[].index`。网页偏移按该版提取文本从零计数，右端不含。先核 `text_sha256` 再切片。预览最多 6000 个字符，不能据此判定原文缺失。
 - `research.cognition.steps` 列出各步采用或跳过的渠道。确定性模式只核位置和直接属性，`entailment=unverified_without_model`。语义判词按主张记录。应用条件、冲突和推断单列。没有可信的额外发现时 `findings` 为空。
 
+### 为什么不同渠道收到的词序会不同
+
+普通研究问题包含一个可辨认的英文项目名时，例如 `how to reconcile datasets in OpenRefine`，原问题交给 DDGS，OpenSERP 的 Bing 路线可以把项目名放在开头。只在已启用两路、允许发现原件、至少取两条候选、不带站点或检索运算符、由 3 至 10 个英文单词组成时采用。识别不确定时保留原词序。此变化不增加检索请求和阅读预算。
+
+看 `rounds[].source_reports.openserp.query_order`。出现 `name_first` 表示为这一路选择了名称在前的词序。渠道状态仍需单独查看，缺少结果不会被当成已取回原文。项目名和站点相同只说明值得查。直接搜索、站内查找和固定来源的读取维持原路径。
+
 ### 怎样核查一句有条件的话
 
 ```shell
