@@ -363,13 +363,13 @@ class EvidenceGraph:
     def _topic_title(self, diverse, pending):
         """Compare only the next two competing routes. Never search the tail for a keyword match."""
         if (diverse not in self.previews or diverse in self.targets or diverse in self.records
-                or len(self.hints[diverse]) != 1 or self.frontier.pressure
-                or not set(self.discovery[diverse]["sources"]) - self.attempted):
+                or self.frontier.exploring or self.frontier.pressure or len(self.hints[diverse]) != 1
+                or self.previews[diverse][0].casefold() not in self.topic):
             return
         covered = set().union(*self.excerpts.values())
         if len(covered) < 2 or covered == self.topic:
             return
-        choices = iter(pending)
+        choices = (url for url in pending if candidate_key(url) not in self.seen)
         first, second = next(choices, None), next(choices, None)
         if diverse not in (first, second):
             return
@@ -549,16 +549,16 @@ class EvidenceGraph:
             if candidate_key(url) in self.seen:
                 continue
             if len(chosen) + 1 == cap:
-                host = self.frontier.exploring and self.frontier.new_host(pending)
-                alternative = host or (providers and next(
-                    (u for u in pending if candidate_key(u) not in self.seen
-                     and set(self.discovery[u]["sources"]) - providers), None))
+                if self.frontier.exploring and (alternative := self.frontier.new_host(pending)):
+                    take(alternative, "unread_host")
+                    break
+                alternative = providers and next((u for u in pending if candidate_key(u) not in self.seen
+                                                 and set(self.discovery[u]["sources"]) - providers), None)
                 first = alternative or url
-                if reserved and alternative and (lead := self._topic_title(first, pending)):
-                    take(lead, "topic_title")
-                elif host:
-                    take(host, "unread_host")
-                elif reserved and (option := self._different_preview(first, pending)):
+                lead = reserved and alternative and self._topic_title(first, pending)
+                if lead:
+                    first = lead
+                if reserved and (option := self._different_preview(first, pending)):
                     other, source = option
                     take(other, "different_preview")
                     self.discovery[other].update(repeated_rank=self.discovery[first]["rank"], repeated_in=source)
@@ -568,7 +568,8 @@ class EvidenceGraph:
                     take(other, "read_feedback")
                     self.discovery[other]["after_failure"] = cause
                 else:
-                    take(first, "additional_provider" if first != url else "")
+                    reason = "additional_provider" if first != url else ""
+                    take(first, "topic_title" if lead else reason)
                 break
             take(url)
         return chosen

@@ -38,9 +38,9 @@ def collect(monkeypatch, *, second="Playlist", third="HLS media playlist sequenc
     return [(x["input_url"], x["reason"]) for x in r["reads"]["attempts"]]
 
 
-@pytest.mark.parametrize("purpose", ["locate", "discover"])
-def test_fusion_does_not_make_a_generic_new_channel_compulsory(monkeypatch, purpose):
-    assert collect(monkeypatch, purpose=purpose) == [(A, "rank"), (B, "topic_title")]
+def test_focus_protects_a_topic_title_and_exploration_preserves_the_new_host(monkeypatch):
+    assert collect(monkeypatch, purpose="locate") == [(A, "rank"), (B, "topic_title")]
+    assert collect(monkeypatch, purpose="discover") == [(A, "rank"), (C, "unread_host")]
 
 
 @pytest.mark.parametrize("case", [
@@ -63,6 +63,9 @@ def test_original_order_and_stronger_witnesses_survive(monkeypatch, case):
     {"second": "再生リストの規則"},
     {"second": "", "second_preview": "Playlist"},
     {"second": "Видеоряд"},
+    {"second": "HLS 再生リスト"},
+    {"second": "HLS 播放列表"},
+    {"second": "A Playlist for beginners"},
 ])
 def test_another_language_or_missing_title_is_not_a_generic_match(monkeypatch, extra):
     assert [url for url, _ in collect(monkeypatch, **extra)] == [A, C]
@@ -81,3 +84,22 @@ def test_a_new_channel_can_be_the_useful_one(monkeypatch):
     useful = "HLS playlist media sequence rules"
     assert [url for url, _ in collect(monkeypatch, second=useful, third="Playlist")] == [A, C]
     assert [url for url, _ in collect(monkeypatch, reads=1)] == [A]
+
+
+def test_duplicate_evidence_still_yields_to_an_unread_source():
+    from wsc.search.observation import EvidenceGraph
+
+    graph = EvidenceGraph(TOPIC)
+    title = "Guide to HLS playlist media sequence"
+    text = "An HLS playlist lists segments in a certain order, with a duration for each one."
+    other = "A change in HLS playlist media sequence can signal a different starting point."
+    new = "https://index.example/detailed"
+    for rank, (url, heading, excerpt, provider) in enumerate([
+        (A, title, text, "guide"), (C, "Playlist", "", "dictionary"), (B, title, text, "guide"),
+        (new, "Timing rules", other, "dictionary"),
+    ], 1):
+        graph.offer(dict(url=url, title=heading, snippet=excerpt, source=provider), TOPIC, rank, 1)
+    assert graph.plan([A], 1) == [A]
+    graph.observe(dict(url=A, input_url=A, title=title, markdown=text, links=[], status=200))
+    assert graph.plan([A, C, B, new], 1, reserved=True) == [new]
+    assert graph.discovery[new]["reason"] == "different_preview"
